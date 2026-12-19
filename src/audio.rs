@@ -124,15 +124,24 @@ pub struct StreamResampler {
     to: u32,
     position: f64,
     buffer: Vec<f32>,
+    /// Anti-aliasing filter used when downsampling; linear interpolation
+    /// alone lets high frequencies fold into the speech band.
+    low_pass: Option<LowPass>,
 }
 
 impl StreamResampler {
     pub fn new(from: u32, to: u32) -> Self {
+        let low_pass = if from > to {
+            Some(LowPass::new(from, to))
+        } else {
+            None
+        };
         Self {
             from,
             to,
             position: 0.0,
             buffer: Vec::new(),
+            low_pass,
         }
     }
 
@@ -144,7 +153,11 @@ impl StreamResampler {
             return samples.to_vec();
         }
 
-        self.buffer.extend_from_slice(samples);
+        let filtered = match &mut self.low_pass {
+            Some(filter) => filter.filter(samples),
+            None => samples.to_vec(),
+        };
+        self.buffer.extend_from_slice(&filtered);
         let ratio = self.from as f64 / self.to as f64;
         let mut out = Vec::new();
 
@@ -164,6 +177,80 @@ impl StreamResampler {
         }
 
         out
+    }
+}
+
+/// One biquad low-pass stage (RBJ cookbook coefficients). Two chained stages
+/// give a 4th-order response with 24 dB/octave, enough to keep microphone
+/// frequencies above the target Nyquist from folding into the speech band.
+#[derive(Debug)]
+struct Biquad {
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+    x1: f32,
+    x2: f32,
+    y1: f32,
+    y2: f32,
+}
+
+impl Biquad {
+    fn new(source_rate: u32, cutoff: f32) -> Self {
+        let q = std::f32::consts::SQRT_2 / 2.0; // Butterworth
+        let w0 = 2.0 * std::f32::consts::PI * (cutoff / source_rate as f32);
+        let cos_w0 = w0.cos();
+        let alpha = w0.sin() / (2.0 * q);
+        let a0 = 1.0 + alpha;
+        Self {
+            b0: ((1.0 - cos_w0) / 2.0) / a0,
+            b1: (1.0 - cos_w0) / a0,
+            b2: ((1.0 - cos_w0) / 2.0) / a0,
+            a1: (-2.0 * cos_w0) / a0,
+            a2: (1.0 - alpha) / a0,
+            x1: 0.0,
+            x2: 0.0,
+            y1: 0.0,
+            y2: 0.0,
+        }
+    }
+
+    fn step(&mut self, x: f32) -> f32 {
+        let y = self.b0 * x + self.b1 * self.x1 + self.b2 * self.x2
+            - self.a1 * self.y1
+            - self.a2 * self.y2;
+        self.x2 = self.x1;
+        self.x1 = x;
+        self.y2 = self.y1;
+        self.y1 = y;
+        y
+    }
+}
+
+#[derive(Debug)]
+struct LowPass {
+    stages: [Biquad; 2],
+}
+
+impl LowPass {
+    /// Cutoff just under the target Nyquist: keeps the speech band intact
+    /// while damping everything that would alias.
+    fn new(from: u32, to: u32) -> Self {
+        let cutoff = (to as f32 / 2.0) * 0.86;
+        Self {
+            stages: [Biquad::new(from, cutoff), Biquad::new(from, cutoff)],
+        }
+    }
+
+    fn filter(&mut self, samples: &[f32]) -> Vec<f32> {
+        samples
+            .iter()
+            .map(|&sample| {
+                let first = self.stages[0].step(sample);
+                self.stages[1].step(first)
+            })
+            .collect()
     }
 }
 
@@ -205,5 +292,42 @@ mod tests {
             out.extend(resampler.push(chunk));
         }
         assert!(out.len() >= 15_900 && out.len() <= 16_100, "{}", out.len());
+    }
+
+    #[test]
+    fn streaming_resampler_suppresses_aliasing() {
+        // 12 kHz at 48 kHz sample rate folds down to 4 kHz when decimated to
+        // 16 kHz; the anti-alias filter must suppress it, while a 1 kHz tone
+        // (speech band) passes nearly untouched.
+        let make = |freq: f32| -> Vec<f32> {
+            (0..48_000)
+                .map(|i| (2.0 * std::f32::consts::PI * freq * i as f32 / 48_000.0).sin())
+                .collect()
+        };
+        let run = |input: &[f32]| -> Vec<f32> {
+            let mut resampler = StreamResampler::new(48_000, 16_000);
+            let mut out = Vec::new();
+            for chunk in input.chunks(480) {
+                out.extend(resampler.push(chunk));
+            }
+            // Skip the filter's transient ramp-up.
+            out.into_iter().skip(1_000).collect::<Vec<f32>>()
+        };
+        let peak =
+            |samples: &[f32]| -> f32 { samples.iter().fold(0.0f32, |max, v| max.max(v.abs())) };
+
+        let aliased = run(&make(12_000.0));
+        assert!(
+            peak(&aliased) < 0.1,
+            "12 kHz tone should be damped, got {}",
+            peak(&aliased)
+        );
+
+        let low = run(&make(1_000.0));
+        assert!(
+            peak(&low) > 0.9,
+            "1 kHz tone should pass, got {}",
+            peak(&low)
+        );
     }
 }

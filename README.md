@@ -232,5 +232,5 @@ cargo test --bin local-voice-ui
 - 声纹是「打分 + 阈值」的粗门控，不做真正的说话人分离/聚类（Cindy 也是同一套 campplus embedding）。
 - 声纹模型没有 HuggingFace 同 sha256 镜像，`models download --source hf` 会跳过它，需要 `models import` 或 `models pull`。
 - 按住说话的全局钩子只在 Windows 实现；其它平台 `HoldListener::start` 直接返回错误。
-- 光标输入用 `SendInput`，如果目标窗口是管理员权限而本程序不是，Windows 的 UIPI 会拦截，界面会提示「无法输入到光标」；此时可以关掉该开关，从结果区复制。
+- 光标输入用 `SendInput`（`KEYEVENTF_UNICODE`）。提权窗口（管理员终端、管理员 IDE 等）只有同等级进程才能注入输入，所以 UI 启动时若未提权会自动用 `runas` 以管理员身份重启；UAC 被拒时继续以普通权限运行，托盘菜单也提供「以管理员身份重启」，输入到提权窗口时会提示。
 - 模型需要自己提供下载地址：`models download` 按 `<base>/voice-models/<sha256>.<ext>` 取文件，仓库不附带 240MB 权重。

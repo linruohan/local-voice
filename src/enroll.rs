@@ -187,7 +187,7 @@ where
                     for channel in 0..channels {
                         sum += f32::from_sample(data[base + channel]);
                     }
-                    mixed.push(sum / channels as f32);
+                    mixed.push((sum / channels as f32).clamp(-1.0, 1.0));
                 }
                 let _ = sender.send(mixed);
             },

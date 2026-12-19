@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -14,6 +15,32 @@ pub const VAD_MIN_SPEECH: f32 = 0.25;
 pub const VAD_MAX_SPEECH: f32 = 20.0;
 pub const VAD_WINDOW_SIZE: i32 = 512;
 pub const VAD_BUFFER_SECONDS: f32 = 30.0;
+
+/// Single-word clips come out of the VAD trimmed too tight and the ASR
+/// mis-recognizes them ("hi" -> "はい" etc.). A little silence on both sides,
+/// as in natural speech, restores accuracy; longer clips are left untouched.
+pub const SHORT_CLIP_SECONDS: f32 = 1.0;
+pub const PAD_LEAD_SECONDS: f32 = 0.2;
+pub const PAD_TRAIL_SECONDS: f32 = 0.5;
+
+/// Captures shorter than this are a single short utterance ("hello", "hi").
+/// They are transcribed whole, with their natural pauses, instead of being
+/// cut into tight VAD fragments that the ASR mis-recognizes.
+pub const SHORT_UTTERANCE_SECONDS: f32 = 4.0;
+
+/// Pad a short clip with silence for the ASR. Long clips are borrowed back
+/// without copying, so the hot path pays nothing.
+pub fn padded_for_asr(samples: &[f32], sample_rate: u32) -> Cow<'_, [f32]> {
+    let seconds = samples.len() as f32 / sample_rate.max(1) as f32;
+    if samples.is_empty() || seconds >= SHORT_CLIP_SECONDS {
+        return Cow::Borrowed(samples);
+    }
+    let lead = (PAD_LEAD_SECONDS * sample_rate as f32) as usize;
+    let trail = (PAD_TRAIL_SECONDS * sample_rate as f32) as usize;
+    let mut out = vec![0.0f32; lead + samples.len() + trail];
+    out[lead..lead + samples.len()].copy_from_slice(samples);
+    Cow::Owned(out)
+}
 
 /// The VAD tuning used across the app, as one bundle for `Vad::new`.
 pub const VAD_PARAMS: VadParams = VadParams {
@@ -48,6 +75,33 @@ pub struct Engine {
     recognizer: Recognizer,
     vad: Option<Vad>,
     extractor: Option<SpeakerExtractor>,
+}
+
+/// The recognition-side pieces of an `Engine` (everything except the VAD).
+/// They can be moved to a dedicated transcription thread while the VAD stays
+/// with the audio thread, so inference never blocks audio consumption.
+pub struct RecognitionParts {
+    pub recognizer: Recognizer,
+    pub extractor: Option<SpeakerExtractor>,
+}
+
+impl RecognitionParts {
+    pub fn transcribe_buffer(&self, samples: &[f32], sample_rate: u32) -> Result<String> {
+        if samples.is_empty() {
+            return Ok(String::new());
+        }
+        let input = padded_for_asr(samples, sample_rate);
+        let mut pieces = Vec::new();
+        for span in chunker::split(&input, sample_rate as usize) {
+            let window = &input[span.start..span.end];
+            let result = self.recognizer.transcribe(window, sample_rate as i32)?;
+            let cleaned = chunker::clean_text(&result.text);
+            if !cleaned.is_empty() {
+                pieces.push(cleaned);
+            }
+        }
+        Ok(chunker::join_pieces(&pieces))
+    }
 }
 
 pub struct EngineOptions<'a> {
@@ -119,8 +173,12 @@ impl Engine {
         let speech = if use_vad {
             match &self.vad {
                 Some(vad) => {
-                    vad.reset();
-                    gate::extract_speech(vad, samples)
+                    if duration < SHORT_UTTERANCE_SECONDS {
+                        vec![samples.to_vec()]
+                    } else {
+                        vad.reset();
+                        gate::extract_speech(vad, samples)
+                    }
                 }
                 None => vec![samples.to_vec()],
             }
@@ -143,7 +201,9 @@ impl Engine {
                 if let Some(embedding) = extractor.embed(&clip) {
                     let value = print.score(&embedding);
                     score = Some(value);
-                    if value < thresholds.threshold {
+                    if value < thresholds.threshold
+                        && gate::enough_speech_for_gate(&clip, sample_rate)
+                    {
                         rejected = true;
                     }
                 }
@@ -165,8 +225,9 @@ impl Engine {
             let mut text_pieces = Vec::new();
             let mut lang = None;
 
-            for span in chunker::split(&clip, sample_rate as usize) {
-                let window = &clip[span.start..span.end];
+            let input = padded_for_asr(&clip, sample_rate);
+            for span in chunker::split(&input, sample_rate as usize) {
+                let window = &input[span.start..span.end];
                 let result = self.recognizer.transcribe(window, sample_rate as i32)?;
                 let cleaned = chunker::clean_text(&result.text);
                 if lang.is_none() {
@@ -209,8 +270,24 @@ impl Engine {
     pub fn extractor(&self) -> Option<&SpeakerExtractor> {
         self.extractor.as_ref()
     }
-}
 
+    /// Runtime version string, surfaced to the UI without a second DLL load.
+    pub fn sherpa_version(&self) -> Option<String> {
+        Some(self.sherpa.version())
+    }
+
+    /// Split the engine: recognition parts move to the transcription thread,
+    /// the VAD stays with the audio-consumption thread.
+    pub fn into_parts(self) -> (RecognitionParts, Option<Vad>) {
+        (
+            RecognitionParts {
+                recognizer: self.recognizer,
+                extractor: self.extractor,
+            },
+            self.vad,
+        )
+    }
+}
 pub fn default_threads() -> i32 {
     let count = std::thread::available_parallelism()
         .map(|value| value.get())
@@ -218,20 +295,18 @@ pub fn default_threads() -> i32 {
     count.clamp(1, 4) as i32
 }
 
-impl Engine {
-    pub fn transcribe_buffer(&self, samples: &[f32], sample_rate: u32) -> Result<String> {
-        if samples.is_empty() {
-            return Ok(String::new());
-        }
-        let mut pieces = Vec::new();
-        for span in chunker::split(samples, sample_rate as usize) {
-            let window = &samples[span.start..span.end];
-            let result = self.recognizer.transcribe(window, sample_rate as i32)?;
-            let cleaned = chunker::clean_text(&result.text);
-            if !cleaned.is_empty() {
-                pieces.push(cleaned);
-            }
-        }
-        Ok(chunker::join_pieces(&pieces))
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_clips_are_padded_for_asr() {
+        let clip = vec![0.5f32; 8_000]; // 0.5s at 16 kHz
+        let padded = padded_for_asr(&clip, 16_000);
+        assert_eq!(padded.len(), 8_000 + 3_200 + 8_000);
+        assert!(padded[..3_200].iter().all(|value| *value == 0.0));
+        assert_eq!(&padded[3_200..11_200], &clip[..]);
+        let long = vec![0.5f32; 32_000];
+        assert!(matches!(padded_for_asr(&long, 16_000), Cow::Borrowed(_)));
     }
 }

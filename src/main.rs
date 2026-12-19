@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::{Arc, RwLock};
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
@@ -676,7 +677,10 @@ fn mic_mode(
     config.threads = threads;
     config.voiceprint = voiceprint;
     config.strictness = limits;
-    config.dictionary = Dictionary::load(&Dictionary::path_in(store.home()));
+    config.dictionary = Arc::new(RwLock::new(Dictionary::load(&Dictionary::path_in(
+        store.home(),
+    ))));
+    config.use_vad = true;
 
     let spec = match &hold_key {
         Some(value) => Some(KeySpec::parse(value)?),
@@ -696,6 +700,7 @@ fn mic_mode(
             }
             Event::Error(message) => eprintln!("error: {message}"),
             Event::Stopped => eprintln!("[stopped]"),
+            Event::Version(_) => {}
         },
     ));
 

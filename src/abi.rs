@@ -661,6 +661,10 @@ pub struct SpeakerExtractor {
     ptr: *const c_void,
 }
 
+// The extractor is owned and used by a single recognition thread, same
+// lifecycle guarantee as `Recognizer`.
+unsafe impl Send for SpeakerExtractor {}
+
 impl SpeakerExtractor {
     pub fn new(sherpa: &Arc<Sherpa>, model: &Path) -> Result<Self> {
         let model_c = cstring_path(model)?;

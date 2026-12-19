@@ -2,11 +2,12 @@
 
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 
 use cpui::{App, AppControl, Bitmap, Color, IconName, Options, Ui, Waker, Window};
 use cpui_desktop::{Acquired, SingleInstance, Tray, TrayEvent, TrayItem, TrayMenu};
-use local_voice::abi::{resolve_lib_dir, Sherpa};
+use local_voice::abi::{abi_offsets_ok, resolve_lib_dir};
 use local_voice::audio::TARGET_RATE;
 use local_voice::config::{settings_path, Settings};
 use local_voice::dictionary::{Change, Dictionary};
@@ -29,6 +30,13 @@ const PASSAGES: [&str; 3] = [
 ];
 const MENU_OPEN: &str = "open";
 const MENU_QUIT: &str = "quit";
+const MENU_RESTART_ELEVATED: &str = "restart-elevated";
+/// Keep only the most recent characters of the recognition history, so the
+/// learning diff and the UI stay fast during long sessions.
+const MAX_HISTORY_CHARS: usize = 4_000;
+/// After this much silence following a manual edit, auto-learn writes the
+/// difference into the dictionary without needing the button.
+const AUTO_LEARN_DELAY: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Section {
@@ -107,6 +115,8 @@ struct VoiceApp {
     saved: bool,
     new_term: String,
     new_variant: String,
+    last_edit: Option<Instant>,
+    session_signature: String,
 }
 
 impl VoiceApp {
@@ -115,10 +125,9 @@ impl VoiceApp {
         let store = Store::with_models_dir(home.clone(), settings.models_path(&home));
         let dictionary = Dictionary::load(&Dictionary::path_in(&home));
         let lib_dir = resolve_lib_dir(None).ok();
-        let sherpa_version = lib_dir
-            .as_ref()
-            .and_then(|dir| Sherpa::load(dir).ok())
-            .map(|sherpa| sherpa.version());
+        // The sherpa version is reported by the session once the engine has
+        // loaded; no extra DLL load at startup.
+        let sherpa_version = None;
         let models = store
             .statuses()
             .into_iter()
@@ -169,8 +178,18 @@ impl VoiceApp {
             saved: true,
             new_term: String::new(),
             new_variant: String::new(),
+            last_edit: None,
+            session_signature: String::new(),
         };
         app.settings.clamp();
+        if !abi_offsets_ok() {
+            app.model_problem = Some(
+                "sherpa DLL 与程序的结构定义不匹配，请用 scripts/fetch-sherpa.ps1 重新获取"
+                    .to_string(),
+            );
+            app.status = "DLL 版本不匹配".to_string();
+        }
+        app.session_signature = app.session_signature();
         app
     }
 
@@ -200,6 +219,7 @@ impl VoiceApp {
                 self.saved = true;
                 self.status = "设置已保存".to_string();
                 self.reset_hotkey();
+                self.check_session_signature();
             }
             Err(error) => self.status = format!("保存失败：{error}"),
         }
@@ -208,8 +228,12 @@ impl VoiceApp {
     fn save_dictionary(&mut self) {
         match self.dictionary.save(&Dictionary::path_in(&self.home)) {
             Ok(()) => {
-                self.status = "词库已保存".to_string();
-                self.reset_session();
+                // Hot-swap into the running session: corrections apply to the
+                // very next partial/segment without reloading any model.
+                if let Some(session) = &self.session {
+                    session.set_dictionary(self.dictionary.clone());
+                }
+                self.status = "词库已保存，已实时生效".to_string();
             }
             Err(error) => self.status = format!("词库保存失败：{error}"),
         }
@@ -223,6 +247,68 @@ impl VoiceApp {
         self.corrected_dirty = false;
     }
 
+    /// Auto-learn: once the user has left the correction box alone for a
+    /// moment, write the accepted differences into the dictionary. A button
+    /// for the same action still exists; this just removes the need to click
+    /// it. Classified feedback matches the manual flow.
+    fn poll_auto_learn(&mut self) {
+        if !self.dictionary.auto_learn || !self.corrected_dirty || self.last.is_empty() {
+            return;
+        }
+        let Some(edited_at) = self.last_edit else {
+            return;
+        };
+        if edited_at.elapsed() < AUTO_LEARN_DELAY {
+            return;
+        }
+        let outcome = self.dictionary.learn_outcome(&self.last, &self.corrected);
+        if !outcome.applied.is_empty() {
+            self.status = format!("已自动学习 {}", summarize_changes(&outcome.applied));
+            self.save_dictionary();
+            self.sync_corrected_to_last();
+        } else if !outcome.known.is_empty() {
+            self.status = format!(
+                "这处差别词库已经记过了：{}",
+                summarize_changes(&outcome.known)
+            );
+            self.sync_corrected_to_last();
+        } else {
+            // Nothing learnable (punctuation-only edits, for example); sync
+            // quietly instead of nagging.
+            self.sync_corrected_to_last();
+        }
+    }
+
+    /// Settings that require rebuilding the engine session when they change;
+    /// the dictionary is deliberately excluded because it hot-swaps.
+    fn session_signature(&self) -> String {
+        let thresholds = self.settings.gate_thresholds();
+        let thresholds = format!("{}/{}", thresholds.threshold, thresholds.continue_threshold);
+        format!(
+            "{}|{}|{}|{}|{}|{}",
+            self.settings.device_name().unwrap_or_default(),
+            self.settings.language_hint().unwrap_or_default(),
+            self.settings.threads,
+            self.settings
+                .voiceprint()
+                .map(|path| path.display().to_string())
+                .unwrap_or_default(),
+            thresholds,
+            self.settings.use_vad,
+        )
+    }
+
+    /// Rebuild the session when engine-relevant settings changed since the
+    /// last check; otherwise device/language/threads changes would silently
+    /// keep using the old session.
+    fn check_session_signature(&mut self) {
+        let signature = self.session_signature();
+        if signature != self.session_signature {
+            self.session_signature = signature;
+            self.reset_session();
+        }
+    }
+
     fn session_config(&self) -> SessionConfig {
         SessionConfig {
             home: self.home.clone(),
@@ -233,7 +319,8 @@ impl VoiceApp {
             threads: self.settings.threads.max(1),
             voiceprint: self.settings.voiceprint(),
             strictness: self.settings.gate_thresholds(),
-            dictionary: self.dictionary.clone(),
+            dictionary: Arc::new(RwLock::new(self.dictionary.clone())),
+            use_vad: self.settings.use_vad,
         }
     }
 
@@ -242,6 +329,10 @@ impl VoiceApp {
             if !session.is_finished() {
                 return;
             }
+        }
+        if let Some(problem) = &self.model_problem {
+            self.status = problem.clone();
+            return;
         }
         if !self.store.all_present() {
             self.status = "模型不完整，去「模型」里补齐".to_string();
@@ -310,6 +401,11 @@ impl VoiceApp {
             self.reset_hotkey();
             return;
         }
+        // A registered listener stays valid until something explicitly resets
+        // it; re-parsing here would leak memory every frame.
+        if self.hotkey.is_some() {
+            return;
+        }
         let spec = match KeySpec::parse(&self.settings.hold_key) {
             Ok(spec) => spec,
             Err(error) => {
@@ -317,9 +413,6 @@ impl VoiceApp {
                 return;
             }
         };
-        if self.hotkey_name.as_deref() == Some(spec.label()) && self.hotkey.is_some() {
-            return;
-        }
         self.hotkey = None;
         self.hotkey_events = None;
         let (sender, receiver) = mpsc::channel();
@@ -368,7 +461,12 @@ impl VoiceApp {
                 Event::Partial(text) => self.partial = text,
                 Event::Final(text) => {
                     if self.mic_source && self.settings.type_at_cursor && !text.is_empty() {
-                        if let Err(error) = insert::type_text(&text) {
+                        if insert::foreground_blocks_typing() {
+                            log_line(&self.home, "typing blocked: target window is elevated");
+                            self.status =
+                                "目标窗口以管理员身份运行，请在托盘菜单选择「以管理员身份重启」"
+                                    .to_string();
+                        } else if let Err(error) = insert::type_text(&text) {
                             log_line(&self.home, &format!("typing failed: {error:#}"));
                             self.status = format!("无法输入到光标：{error}");
                         }
@@ -378,27 +476,23 @@ impl VoiceApp {
                             // 用户改过但还没学习，不要把手改覆盖掉。
                             self.corrected_dirty = true;
                         }
-                        if self.last.is_empty() {
-                            self.last = text.clone();
-                        } else {
-                            self.last = format!("{}\n{}", self.last, text);
-                        }
+                        append_history(&mut self.last, &text);
                         if self.corrected_dirty {
-                            if self.corrected.is_empty() {
-                                self.corrected = text.clone();
-                            } else {
-                                self.corrected = format!("{}\n{}", self.corrected, text);
-                            }
+                            append_history(&mut self.corrected, &text);
                         } else {
                             self.corrected = self.last.clone();
                         }
                         self.corrected_mirror = self.corrected.clone();
+                        self.last_edit = Some(Instant::now());
                     }
                     self.partial.clear();
                 }
                 Event::Error(message) => {
                     log_line(&self.home, &format!("error: {message}"));
                     self.status = message;
+                }
+                Event::Version(version) => {
+                    self.sherpa_version = Some(version);
                 }
                 Event::Stopped => {
                     log_line(&self.home, "capture stopped");
@@ -572,10 +666,13 @@ impl VoiceApp {
     }
 
     fn menu(&self) -> TrayMenu {
-        TrayMenu::new()
-            .item(TrayItem::new(MENU_OPEN, "打开设置"))
-            .separator()
-            .item(TrayItem::new(MENU_QUIT, "退出"))
+        let menu = TrayMenu::new().item(TrayItem::new(MENU_OPEN, "打开设置"));
+        let menu = if insert::is_elevated() {
+            menu
+        } else {
+            menu.item(TrayItem::new(MENU_RESTART_ELEVATED, "以管理员身份重启"))
+        };
+        menu.separator().item(TrayItem::new(MENU_QUIT, "退出"))
     }
 
     fn sync_tray_menu(&mut self) {
@@ -629,6 +726,7 @@ impl App for VoiceApp {
         self.waker = Some(ui.waker());
         self.poll_events();
         self.poll_background();
+        self.poll_auto_learn();
 
         ui.column().fill().children(|ui| {
             ui.row().fill().items_start().children(|ui| {
@@ -767,7 +865,7 @@ impl App for VoiceApp {
             app.open_window(
                 indicator_window(),
                 Options::new("")
-                    .size(80, 80)
+                    .size(45, 45)
                     .position(x as i32 + 16, y as i32 + 16)
                     .decorations(false)
                     .transparent(true)
@@ -792,6 +890,19 @@ impl App for VoiceApp {
             match event {
                 TrayEvent::Clicked => self.open_settings(app),
                 TrayEvent::Menu(id) if id == MENU_OPEN => self.open_settings(app),
+                TrayEvent::Menu(id) if id == MENU_RESTART_ELEVATED => {
+                    self.release();
+                    // Let go of the single-instance claim first so the
+                    // elevated relaunch can take over.
+                    self.instance = None;
+                    match insert::restart_elevated() {
+                        Ok(()) => {
+                            app.quit();
+                            return;
+                        }
+                        Err(error) => self.status = format!("{error}"),
+                    }
+                }
                 TrayEvent::Menu(id) if id == MENU_QUIT => {
                     self.release();
                     app.quit();
@@ -818,8 +929,8 @@ impl VoiceApp {
             .items_center()
             .justify_center()
             .children(|ui| {
-                ui.icon(IconName::VolumeHigh)
-                    .size(80)
+                ui.icon(IconName::Mic)
+                    .size(45)
                     .text_color(Color::hex(0x22C55E));
             });
     }
@@ -881,6 +992,7 @@ impl VoiceApp {
         }
         if self.settings.save(&settings_path(&self.home)).is_ok() {
             self.saved = true;
+            self.check_session_signature();
         }
     }
 
@@ -910,7 +1022,7 @@ impl VoiceApp {
                         }
                     });
                 ui.field("断句")
-                    .description("先用 silero VAD 把语音切成句子，再逐段识别")
+                    .description("边说边断句，逐句出字；关闭后松开按键一次性识别整段（最长 30 秒）")
                     .children(|ui| {
                         if ui.switch(&mut self.settings.use_vad, "启用 VAD").changed() {
                             self.saved = false;
@@ -1084,9 +1196,12 @@ impl VoiceApp {
             });
 
             ui.separator();
-            ui.text("错词纠偏：改好下面的文本，让词库记住这处差别")
+            ui.text("错词纠偏：改好下面的文本，词库记住这处差别（停顿两秒后自动学习）")
                 .muted();
-            ui.text_input(&mut self.corrected).w_fill();
+            if ui.text_input(&mut self.corrected).w_fill().changed() {
+                self.corrected_dirty = true;
+                self.last_edit = Some(Instant::now());
+            }
             ui.row().gap(8).children(|ui| {
                 if ui.button("学习这处修改").clicked() {
                     let outcome = self.dictionary.learn_outcome(&self.last, &self.corrected);
@@ -1313,6 +1428,31 @@ impl VoiceApp {
     }
 }
 
+/// Append one recognized sentence to a history buffer, keeping it within
+/// `MAX_HISTORY_CHARS` so the learning diff and the UI stay fast.
+fn append_history(buffer: &mut String, text: &str) {
+    if buffer.is_empty() {
+        *buffer = text.to_string();
+    } else {
+        buffer.push('\n');
+        buffer.push_str(text);
+    }
+    truncate_history(buffer);
+}
+
+fn truncate_history(buffer: &mut String) {
+    let count = buffer.chars().count();
+    if count <= MAX_HISTORY_CHARS {
+        return;
+    }
+    let mut trimmed: String = buffer.chars().skip(count - MAX_HISTORY_CHARS).collect();
+    // Restart at the next line so the tail does not begin mid-sentence.
+    if let Some(position) = trimmed.find('\n') {
+        trimmed = trimmed[position + 1..].to_string();
+    }
+    *buffer = trimmed;
+}
+
 fn summarize_changes(changes: &[Change]) -> String {
     let mut seen: Vec<(&str, &str)> = Vec::new();
     let mut parts: Vec<String> = Vec::new();
@@ -1404,6 +1544,14 @@ fn mic_icon() -> Bitmap {
 }
 
 fn main() -> Result<(), cpui::Error> {
+    // Typing into an administrator window (an elevated terminal, an admin
+    // IDE, ...) needs the same integrity level: Windows silently drops input
+    // injected from a lower one. Relaunch through the UAC prompt when
+    // possible; if the user declines, keep running unelevated (typing into
+    // elevated windows shows a hint, and the tray menu offers a retry).
+    if !insert::is_elevated() && insert::restart_elevated().is_ok() {
+        return Ok(());
+    }
     let instance = match SingleInstance::acquire(APP_ID) {
         Ok(Acquired::Held(instance)) => Some(instance),
         Ok(Acquired::Forwarded) => return Ok(()),

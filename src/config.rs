@@ -101,7 +101,9 @@ impl Settings {
     }
 
     pub fn clamp(&mut self) {
-        self.threads = self.threads.clamp(1, 8);
+        // SenseVoice small int8 gains little beyond 4 threads; keep the
+        // settings file, the UI slider and default_threads() consistent.
+        self.threads = self.threads.clamp(1, 4);
         if !matches!(self.strictness.as_str(), "relaxed" | "standard" | "strict") {
             self.strictness = "standard".to_string();
         }

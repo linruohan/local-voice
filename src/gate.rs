@@ -35,6 +35,41 @@ pub fn thresholds(strictness: &str) -> Result<GateThresholds> {
     }
 }
 
+/// Speaker embeddings need about a second of speech to be trustworthy: a
+/// single short word scores low even from the owner's own voice, so the
+/// voiceprint gate only applies once a clip carries this much speech.
+pub const GATE_MIN_SPEECH_SECONDS: f32 = 1.0;
+
+/// Duration of audible speech inside a clip (seconds): 20 ms energy frames
+/// above a relative floor, so silence padding does not inflate the number.
+pub fn active_speech_seconds(samples: &[f32], sample_rate: u32) -> f32 {
+    if samples.is_empty() || sample_rate == 0 {
+        return 0.0;
+    }
+    let frame = (sample_rate as usize / 50).max(1);
+    let rms: Vec<f32> = samples
+        .chunks(frame)
+        .map(|chunk| {
+            let sum: f32 = chunk.iter().map(|value| value * value).sum();
+            (sum / chunk.len() as f32).sqrt()
+        })
+        .collect();
+    let peak = rms.iter().cloned().fold(0.0f32, f32::max);
+    if peak <= f32::EPSILON {
+        return 0.0;
+    }
+    let floor = (peak * 0.1).max(0.003);
+    let active = rms.iter().filter(|value| **value >= floor).count();
+    active as f32 * frame as f32 / sample_rate as f32
+}
+
+/// Whether a clip holds enough speech for the speaker-embedding gate to be
+/// meaningful. Short single-word clips skip the gate instead of being
+/// rejected on a noisy score.
+pub fn enough_speech_for_gate(samples: &[f32], sample_rate: u32) -> bool {
+    active_speech_seconds(samples, sample_rate) >= GATE_MIN_SPEECH_SECONDS
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Voiceprint {
     pub version: u32,
@@ -236,5 +271,18 @@ mod tests {
         assert_eq!(thresholds("relaxed").unwrap().threshold, 0.42);
         assert_eq!(thresholds("strict").unwrap().continue_threshold, 0.45);
         assert!(thresholds("loose").is_err());
+    }
+
+    #[test]
+    fn short_clips_skip_the_voiceprint_gate() {
+        let rate = 16_000u32;
+        let short = vec![0.1f32; rate as usize / 2];
+        assert!(!enough_speech_for_gate(&short, rate));
+        let long = vec![0.1f32; rate as usize * 2];
+        assert!(enough_speech_for_gate(&long, rate));
+        // Silence padding must not make a short word look like enough speech.
+        let mut padded = vec![0.0f32; rate as usize];
+        padded[..rate as usize / 4].copy_from_slice(&vec![0.1f32; rate as usize / 4]);
+        assert!(!enough_speech_for_gate(&padded, rate));
     }
 }

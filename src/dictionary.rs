@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -13,7 +14,49 @@ pub struct Entry {
     pub hits: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Pre-expanded correction pairs, rebuilt only when the dictionary content
+/// changes, so the recognition path stops re-collecting, cloning and sorting
+/// all variants on every partial (every ~450 ms while speaking).
+#[derive(Debug)]
+struct CompiledCorrections {
+    data_version: u64,
+    /// Sorted longest pattern first, so the longest variant wins.
+    pairs: Vec<CompiledPair>,
+}
+
+#[derive(Debug)]
+struct CompiledPair {
+    /// Variant pre-expanded into chars, avoiding a per-call collect.
+    pattern: Box<[char]>,
+    term: String,
+    /// ASCII variants need the word-boundary check around the match.
+    ascii: bool,
+}
+
+impl CompiledCorrections {
+    fn build(data_version: u64, entries: &[Entry]) -> Self {
+        let mut pairs: Vec<CompiledPair> = Vec::new();
+        for entry in entries {
+            for variant in &entry.variants {
+                if variant.is_empty() || variant == &entry.term {
+                    continue;
+                }
+                pairs.push(CompiledPair {
+                    pattern: variant.chars().collect(),
+                    term: entry.term.clone(),
+                    ascii: variant.is_ascii(),
+                });
+            }
+        }
+        pairs.sort_by_key(|pair| std::cmp::Reverse(pair.pattern.len()));
+        Self {
+            data_version,
+            pairs,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Dictionary {
     #[serde(default = "default_version")]
     pub version: u32,
@@ -23,6 +66,28 @@ pub struct Dictionary {
     pub auto_learn: bool,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// Bumped on every content mutation so the compiled index can detect
+    /// staleness without walking all entries.
+    #[serde(skip, default)]
+    data_version: u64,
+    /// Lazily built correction index shared across recognition calls.
+    #[serde(skip, default)]
+    compiled: RwLock<Option<Arc<CompiledCorrections>>>,
+}
+
+impl Clone for Dictionary {
+    fn clone(&self) -> Self {
+        Self {
+            version: self.version,
+            entries: self.entries.clone(),
+            auto_learn: self.auto_learn,
+            enabled: self.enabled,
+            data_version: self.data_version,
+            // Each copy compiles against its own content; sharing the index
+            // across copies would go stale independently.
+            compiled: RwLock::new(None),
+        }
+    }
 }
 
 fn default_version() -> u32 {
@@ -53,6 +118,8 @@ impl Default for Dictionary {
             entries: Vec::new(),
             auto_learn: true,
             enabled: true,
+            data_version: 0,
+            compiled: RwLock::new(None),
         }
     }
 }
@@ -83,6 +150,35 @@ impl Dictionary {
         }
     }
 
+    /// Call after any direct or indirect content mutation so the compiled
+    /// index is rebuilt on the next correction.
+    fn mark_dirty(&mut self) {
+        self.data_version = self.data_version.wrapping_add(1);
+    }
+
+    /// Compiled correction pairs, reused across calls until the content
+    /// changes; doubles as the lock-up for the recognition thread.
+    fn compiled_index(&self) -> Arc<CompiledCorrections> {
+        {
+            let read = self
+                .compiled
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(index) = read.as_ref() {
+                if index.data_version == self.data_version {
+                    return Arc::clone(index);
+                }
+            }
+        }
+        let index = Arc::new(CompiledCorrections::build(self.data_version, &self.entries));
+        let mut write = self
+            .compiled
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *write = Some(Arc::clone(&index));
+        index
+    }
+
     /// Older versions stored several variants as one string ("杰森，jason");
     /// split those apart so the variants match real text again.
     pub fn normalize_variants(&mut self) {
@@ -100,6 +196,7 @@ impl Dictionary {
             }
             entry.variants = variants;
         }
+        self.mark_dirty();
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -131,6 +228,7 @@ impl Dictionary {
             variants: Vec::new(),
             hits: 0,
         });
+        self.mark_dirty();
         true
     }
 
@@ -165,17 +263,26 @@ impl Dictionary {
             return false;
         }
         entry.variants.push(variant.to_string());
+        self.mark_dirty();
         true
     }
 
     pub fn remove(&mut self, term: &str) -> bool {
         let before = self.entries.len();
         self.entries.retain(|entry| entry.term != term);
-        self.entries.len() != before
+        let removed = self.entries.len() != before;
+        if removed {
+            self.mark_dirty();
+        }
+        removed
     }
 
     pub fn clear(&mut self) {
+        let was_empty = self.entries.is_empty();
         self.entries.clear();
+        if !was_empty {
+            self.mark_dirty();
+        }
     }
 
     pub fn variant_count(&self) -> usize {
@@ -191,18 +298,10 @@ impl Dictionary {
             return (text.to_string(), 0);
         }
 
-        let mut pairs: Vec<(&str, &str)> = Vec::new();
-        for entry in &self.entries {
-            for variant in &entry.variants {
-                if !variant.is_empty() && variant != &entry.term {
-                    pairs.push((variant.as_str(), entry.term.as_str()));
-                }
-            }
-        }
-        if pairs.is_empty() {
+        let compiled = self.compiled_index();
+        if compiled.pairs.is_empty() {
             return (text.to_string(), 0);
         }
-        pairs.sort_by_key(|left| std::cmp::Reverse(left.0.chars().count()));
 
         let source: Vec<char> = text.chars().collect();
         let mut out = String::with_capacity(text.len());
@@ -211,9 +310,9 @@ impl Dictionary {
 
         while index < source.len() {
             let mut matched = false;
-            for (variant, term) in &pairs {
-                let pattern: Vec<char> = variant.chars().collect();
-                if pattern.is_empty() || index + pattern.len() > source.len() {
+            for pair in &compiled.pairs {
+                let pattern = &pair.pattern;
+                if index + pattern.len() > source.len() {
                     continue;
                 }
                 let matches = source[index..index + pattern.len()]
@@ -223,13 +322,13 @@ impl Dictionary {
                 if !matches {
                     continue;
                 }
-                if variant.is_ascii()
+                if pair.ascii
                     && (is_word_char(before(&source, index))
                         || is_word_char(source.get(index + pattern.len()).copied()))
                 {
                     continue;
                 }
-                out.push_str(term);
+                out.push_str(&pair.term);
                 index += pattern.len();
                 replacements += 1;
                 matched = true;
@@ -255,7 +354,14 @@ impl Dictionary {
             return LearnOutcome::default();
         }
 
-        let changes = diff_changes(heard, corrected);
+        // The LCS table is O(n*m); with the 4000-character UI history an
+        // unrestricted diff would allocate tens of MB per edit, so cap the
+        // compared text. Unaligned tails simply produce fewer learnable
+        // changes after the is_learnable filter.
+        let heard = tail_chars(heard, LEARN_MAX_CHARS);
+        let corrected = tail_chars(corrected, LEARN_MAX_CHARS);
+
+        let changes = diff_changes(&heard, &corrected);
         let mut outcome = LearnOutcome::default();
         for change in changes {
             if !is_learnable(&change) {
@@ -287,6 +393,17 @@ impl Dictionary {
     }
 }
 
+/// Maximum characters fed into the learning diff per side.
+const LEARN_MAX_CHARS: usize = 1_200;
+
+fn tail_chars(value: &str, max: usize) -> String {
+    let count = value.chars().count();
+    if count <= max {
+        return value.to_string();
+    }
+    value.chars().skip(count - max).collect()
+}
+
 fn before(source: &[char], index: usize) -> Option<char> {
     if index == 0 {
         None
@@ -295,9 +412,12 @@ fn before(source: &[char], index: usize) -> Option<char> {
     }
 }
 
+/// Only ASCII word characters count as word boundaries: CJK must not block a
+/// replacement, because SenseVoice output glues English words directly to
+/// Chinese text ("这是一个jason文件").
 fn is_word_char(value: Option<char>) -> bool {
     value
-        .map(|ch| ch.is_alphanumeric() || ch == '_')
+        .map(|ch| ch.is_ascii_alphanumeric() || ch == '_')
         .unwrap_or(false)
 }
 
@@ -433,6 +553,36 @@ mod tests {
         assert_eq!(dictionary.correct("库伯内提斯和杰森"), "Kubernetes和JSON");
         assert_eq!(dictionary.correct("jsonx 不动"), "jsonx 不动");
         assert_eq!(dictionary.correct("用 json 吧"), "用 JSON 吧");
+    }
+
+    #[test]
+    fn compiled_index_refreshes_after_mutations() {
+        // The correction index is cached; mutations must invalidate it.
+        let mut dictionary = Dictionary::default();
+        assert_eq!(dictionary.correct("jason"), "jason");
+        dictionary.add_variant("JSON", "jason");
+        assert_eq!(dictionary.correct("jason"), "JSON");
+        // A clone starts from the same content but must rebuild its own index.
+        let cloned = dictionary.clone();
+        assert_eq!(cloned.correct("这是jason"), "这是JSON");
+        dictionary.remove("JSON");
+        assert_eq!(dictionary.correct("jason"), "jason");
+        // The clone keeps its own content; removing above must not affect it.
+        assert_eq!(cloned.correct("jason"), "JSON");
+        dictionary.add_variant("JSON", "jason");
+        dictionary.clear();
+        assert_eq!(dictionary.correct("jason"), "jason");
+    }
+
+    #[test]
+    fn corrects_english_glued_to_cjk() {
+        // SenseVoice often emits English words without surrounding spaces.
+        let mut dictionary = Dictionary::default();
+        dictionary.add_variant("JSON", "jason");
+        dictionary.add_variant("Rust", "拉斯特");
+        assert_eq!(dictionary.correct("这是一个jason文件"), "这是一个JSON文件");
+        assert_eq!(dictionary.correct("用jason吧"), "用JSON吧");
+        assert_eq!(dictionary.correct("这是jasonx文件"), "这是jasonx文件");
     }
 
     #[test]
