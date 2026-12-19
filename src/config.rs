@@ -20,6 +20,7 @@ pub struct Settings {
     pub wav_path: String,
     pub hold_key: String,
     pub hold_to_talk: bool,
+    pub models_dir: String,
 }
 
 impl Default for Settings {
@@ -35,6 +36,7 @@ impl Default for Settings {
             wav_path: String::new(),
             hold_key: "F8".to_string(),
             hold_to_talk: true,
+            models_dir: String::new(),
         }
     }
 }
@@ -82,6 +84,15 @@ impl Settings {
             None
         } else {
             Some(name.to_string())
+        }
+    }
+
+    pub fn models_path(&self, home: &Path) -> PathBuf {
+        let value = self.models_dir.trim();
+        if value.is_empty() {
+            home.join("models")
+        } else {
+            PathBuf::from(value)
         }
     }
 

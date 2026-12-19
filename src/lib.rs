@@ -3,6 +3,7 @@ pub mod audio;
 pub mod chunker;
 pub mod config;
 pub mod dictionary;
+pub mod enroll;
 pub mod hf;
 pub mod hotkey;
 pub mod gate;

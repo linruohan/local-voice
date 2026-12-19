@@ -74,7 +74,7 @@ local-voice mic [--device <name>] [--voiceprint <json>] [--strictness ...] [--ho
 local-voice chunk <wav>
 ```
 
-全局参数：`--home <dir>`（默认 `%LOCALAPPDATA%\local-voice`）、`--lib-dir <dir>`（默认 `./libs`，也认 `SHERPA_ONNX_LIB_DIR`）。
+全局参数：`--home <dir>`（默认 `%LOCALAPPDATA%\local-voice`）、`--models-dir <dir>`（覆盖模型目录）、`--lib-dir <dir>`（默认 `./libs`，也认 `SHERPA_ONNX_LIB_DIR`）。
 
 `transcribe --json` 输出逐段结果，带每段的起止时间、语言、声纹分和被丢弃的秒数：
 
@@ -139,23 +139,27 @@ local-voice models pull <repo> <file> [--sha256 <hash>]   # 任意模型文件
 两个环境细节：走系统代理时要读 `HTTPS_PROXY`/`HTTP_PROXY`（ureq 不会自动读），根证书用 Windows 证书库（`rustls-native-certs`），否则公司代理的中间证书会报 `UnknownIssuer`。`HF_ENDPOINT` 可以切到镜像站。
 ## 桌面界面（CPUI 0.4）
 
-除了命令行，同一套离线链路还提供了一个常驻托盘 + 设置页的图形程序，界面用 [CPUI](https://github.com/DEEIX-AI/cpui)（CPU 渲染的即时模式 UI）写成：
+除了命令行，同一套离线链路还提供了一个常驻托盘的图形程序，界面用 [CPUI](https://github.com/DEEIX-AI/cpui)（CPU 渲染的即时模式 UI）写成：
 
 ```powershell
 cargo run --bin local-voice-ui
 ```
 
-- 启动后打开设置窗口，同时把图标放进通知区域；关掉窗口只收起界面，程序继续留在托盘。
-- 托盘菜单：打开设置 / 开始听写（听写中变成停止听写）/ 退出。左键点图标即打开设置。
-- 设置页分九块：识别（语言、线程数、VAD 断句）、按住说话（开关、自定义按键、是否已生效）、个人词库（开关、自动学习、增删词条、学习这处修改、按词库重写）、声纹（开关、voiceprint.json、严格度）、麦克风（设备名、sherpa-onnx 版本）、模型（文件状态与目录）、测试（填 WAV 直接识别）、结果（实时草稿和已确认文本）、状态栏。
-- 修改后点「保存设置」写入 `%LOCALAPPDATA%\local-voice\settings.json`，下次启动自动读取。
+- **不显示控制台**：二进制带 `windows_subsystem = "windows"`，双击或从终端启动都只留托盘图标。
+- **启动即后台**：只创建托盘和全局按键监听，不开窗口；从托盘菜单「打开设置」或再启动一次程序（单实例会把激活转过来）才显示设置页。
+- **左右布局**：左边是固定导航（识别 / 按住说话 / 个人词库 / 声纹 / 麦克风 / 模型 / 测试 / 关于），右边是当前分区的主视图，顶部固定「开始听写 / 保存设置」，底部状态栏。
+- **声纹录入**：和 Cindy 一样在界面里录 3 段（每段 ≥2 秒，可重录），点「生成并保存声纹」后在后台跑 VAD 抽语音 → campplus 提特征 → 自一致校验 → 写 `voiceprint.json`，成功后自动打开声纹门控并把路径填好。
+- **设备列表**：麦克风和声纹录音都用 `cpal` 枚举出来的输入设备下拉框，默认「系统默认」，可刷新。
+- **模型目录**：可在界面里改成任意路径；启动时先在配置的目录（默认 `%LOCALAPPDATA%\local-voice\models`）找，缺哪个就点「下载缺失模型」从 HuggingFace 拉，下载过程显示百分比，**下载完自动整体 sha256 校验一遍**再刷新状态。
+- 托盘菜单：打开设置 / 开始听写（听写中变停止听写）/ 退出。关掉窗口只收起界面，程序继续留在托盘。\n- 没有控制台可看，诊断写进 `%LOCALAPPDATA%\\local-voice\\app.log`：托盘就绪、按键注册、按键按下/抬起、录音开始/结束、错误。
 
 听写在后台线程里跑：模型加载、麦克风采集（cpal）、VAD 断句、每 450ms 出一次草稿、句子结束后按声纹门控决定是否采纳，结果通过 channel + `Waker` 回到 UI 线程，界面不阻塞。
 
 界面结构：
 
 ```text
-src/bin/ui.rs      App 实现：托盘、设置页、后台会话与事件泵
+src/bin/ui.rs      App 实现：左导航 + 右主视图、托盘、后台下载/录入/会话
+src/enroll.rs      输入设备枚举、录制到 16k PCM、生成声纹
 src/config.rs      Settings（serde），settings.json 读写
 src/mic.rs         Session::start(config, emit) 后台听写会话，CLI 与 UI 共用
 ```
@@ -168,7 +172,8 @@ CPUI 是即时模式：`ui()` 每帧重新声明界面，控件直接写状态�
 cargo test --bin local-voice-ui
 ```
 
-覆盖：六个分区标题、开始听写/保存设置按钮、VAD 开关、语言下拉、线程滑杆；切换 VAD 会标记未保存；点保存会真的写出 `settings.json`。
+覆盖：左侧 8 个导航项、默认分区的控件、切到词库/声纹/模型分区后的按钮与输入框、添加词条落盘、保存设置写入自定义模型目录。
+
 ## 模型清单
 
 | 角色 | 文件 | 大小 | sha256 |
@@ -199,7 +204,8 @@ cargo test --bin local-voice-ui
 - 换一个发音人（同一段声纹库）：声纹分 0.35，整段被丢弃，`rejected_seconds` 3.39。
 - 210s 长音频：VAD 断成 20 句，切窗 8 段，端到端 6.7s（约 31 倍实时）。
 - `cargo test`：12 个单元测试全过（切分、拼接、标签清理、重采样、余弦、ABI 尺寸）。
-- 桌面版：启动后 `update` 建好托盘图标，设置窗口正常绘制；关闭窗口后进程仍在托盘运行；`cargo test --bin local-voice-ui` 5 项全过（分区、按钮、开关、添加词条、学习纠偏落盘）。
+- 桌面版：启动后只有托盘（`EnumWindows` 里仅 10×10 的托盘窗口，没有设置窗口），再次启动会单实例转发并弹出 930×690 设置页；截图 OCR 确认左侧 8 项导航与右侧「识别」分区同时存在；`cargo test --bin local-voice-ui` 6 项全过（导航、分区切换、声纹录入、模型下载入口、词条落盘、保存设置）。
+- 后台按住说话：无窗口状态下按配置键，`app.log` 依次记录 `key down` → `正在监听：Microphone ...（48000 Hz）` → `key up` → `capture stopped`。
 - 按住说话：`mic --hold-key F8` 里用合成 F8 按下/抬起验证——按下打印 `正在监听：Microphone ...（48000 Hz）`，松开打印 `[stopped]`；界面版同样在按下时打开麦克风。
 - HuggingFace：`models search` / `models files` 走通；`models download --source hf` 在全新目录下载 228 MB SenseVoice + 词表 + VAD（142 s），三个 sha256 全部校验通过，声纹模型按预期提示无镜像。
 ## 限制

@@ -88,11 +88,21 @@ pub fn asset(role: Role) -> &'static Asset {
 
 pub struct Store {
     home: PathBuf,
+    models: PathBuf,
 }
 
 impl Store {
     pub fn new(home: impl Into<PathBuf>) -> Self {
-        Self { home: home.into() }
+        let home = home.into();
+        let models = home.join("models");
+        Self { home, models }
+    }
+
+    pub fn with_models_dir(home: impl Into<PathBuf>, models: impl Into<PathBuf>) -> Self {
+        Self {
+            home: home.into(),
+            models: models.into(),
+        }
     }
 
     pub fn resolve(explicit: Option<&Path>) -> Result<Self> {
@@ -115,12 +125,12 @@ impl Store {
         &self.home
     }
 
-    pub fn models_dir(&self) -> PathBuf {
-        self.home.join("models")
+    pub fn models_dir(&self) -> &Path {
+        &self.models
     }
 
     pub fn path(&self, asset: &Asset) -> PathBuf {
-        let mut dir = self.models_dir();
+        let mut dir = self.models_dir().to_path_buf();
         if !asset.subdir.is_empty() {
             dir = dir.join(asset.subdir);
         }

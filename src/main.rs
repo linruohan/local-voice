@@ -26,6 +26,9 @@ struct Cli {
     #[arg(long, global = true)]
     lib_dir: Option<PathBuf>,
 
+    #[arg(long, global = true)]
+    models_dir: Option<PathBuf>,
+
     #[command(subcommand)]
     command: Command,
 }
@@ -149,8 +152,12 @@ fn main() -> ExitCode {
 
 fn run() -> Result<()> {
     let cli = Cli::parse();
-    let store = Store::resolve(cli.home.as_deref())?;
-    let home = store.home().to_path_buf();
+    let resolved = Store::resolve(cli.home.as_deref())?;
+    let home = resolved.home().to_path_buf();
+    let store = match cli.models_dir.as_deref() {
+        Some(dir) => Store::with_models_dir(home.clone(), dir),
+        None => resolved,
+    };
 
     match cli.command {
         Command::Doctor { json } => doctor(&store, cli.lib_dir.as_deref(), json),

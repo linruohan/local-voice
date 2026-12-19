@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::thread::JoinHandle;
+use std::io::Write;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
@@ -46,10 +47,12 @@ pub struct SessionConfig {
     pub voiceprint: Option<PathBuf>,
     pub strictness: GateThresholds,
     pub dictionary: Dictionary,
+    pub models_dir: PathBuf,
 }
 
 impl SessionConfig {
     pub fn new(home: PathBuf) -> Self {
+        let models_dir = home.join("models");
         Self {
             home,
             lib_dir: None,
@@ -62,6 +65,7 @@ impl SessionConfig {
                 continue_threshold: 0.4,
             },
             dictionary: Dictionary::default(),
+            models_dir,
         }
     }
 }
@@ -146,7 +150,7 @@ where
 {
     emit(Event::Status("正在加载模型…".to_string()));
 
-    let store = Store::new(config.home.clone());
+    let store = Store::with_models_dir(config.home.clone(), config.models_dir.clone());
     let voiceprint = match &config.voiceprint {
         Some(path) => Some(Voiceprint::load(path)?),
         None => None,
@@ -424,7 +428,7 @@ where
                 let _ = sender.send(mixed);
             },
             move |error| {
-                eprintln!("microphone error: {error}");
+                let _ = writeln!(std::io::stderr(), "microphone error: {error}");
                 let _ = error_sender.send(Vec::new());
             },
             None,
