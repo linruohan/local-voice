@@ -18,6 +18,8 @@ pub struct Settings {
     pub strictness: String,
     pub device: String,
     pub wav_path: String,
+    pub hold_key: String,
+    pub hold_to_talk: bool,
 }
 
 impl Default for Settings {
@@ -31,6 +33,8 @@ impl Default for Settings {
             strictness: "standard".to_string(),
             device: String::new(),
             wav_path: String::new(),
+            hold_key: "F8".to_string(),
+            hold_to_talk: true,
         }
     }
 }

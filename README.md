@@ -57,11 +57,20 @@ cargo run -- doctor
 
 ```text
 local-voice doctor [--json]
-local-voice models status|verify|import <dir>|download [--base-url <url>]
-local-voice transcribe <wav> [--language auto|zh|en|ja|ko|yue] [--json] [--no-vad]
+local-voice models status|verify|import <dir>
+local-voice models download [--source cdn|hf] [--base-url <url>]
+local-voice models search <query> [--limit N]
+local-voice models files <repo>
+local-voice models pull <repo> <file> [--sha256 <hash>]
+local-voice dict list|clear
+local-voice dict add <term> [--variant <wrong>]...
+local-voice dict remove <term>
+local-voice dict learn "<heard>" "<corrected>"
+local-voice dict correct "<text>"
+local-voice transcribe <wav> [--language auto|zh|en|ja|ko|yue] [--json] [--no-vad] [--no-dict]
                            [--voiceprint <json>] [--strictness relaxed|standard|strict]
 local-voice enroll --out <json> <clip1.wav> <clip2.wav> <clip3.wav>
-local-voice mic [--device <name>] [--voiceprint <json>] [--strictness ...]
+local-voice mic [--device <name>] [--voiceprint <json>] [--strictness ...] [--hold-key F8]
 local-voice chunk <wav>
 ```
 
@@ -82,6 +91,52 @@ local-voice chunk <wav>
 
 `mic` 是流式体验：VAD 说话时每 450ms 用当前累积音频做一次离线解码，显示实时草稿；一句结束（VAD 判定静音）后输出最终文本。
 
+## 个人词库与错词纠偏
+
+识别结果出来后按词库做一次确定性的字符串替换，专治同音错词、专有名词被拆开这类问题。
+
+- 词条是「正确写法」，每种错法（variant）都指向它；匹配时**长错法优先**，ASCII 词按词边界判断，所以 `jsonx` 不会被 `json → JSON` 误伤，中文则按子串替换。
+- 词库存在 `%LOCALAPPDATA%\local-voice\dictionary.json`，`enabled` 关掉后原样透传。
+- 学习：把识别文本和改好的文本交给 `dict learn`（或界面上的「学习这处修改」），用字符级 LCS 对齐出替换段，只收「两边都有实义字符、长度 ≤ 12、互不包含」的片段，避免把整句改动学成垃圾词条。
+
+```powershell
+local-voice dict add JSON --variant 杰森 --variant 杰生
+local-voice dict learn "把这个杰森存一下" "把这个 JSON 存一下"   # 学到 杰森→JSON
+local-voice dict correct "再把这个杰森拿来"                        # 再把这个JSON拿来
+local-voice dict list
+```
+
+界面里还能看到词条列表、逐条删除、开关「启用纠偏 / 自动学习」，以及「按词库重写」把当前结果重新过一遍词库。
+
+## 按住说话
+
+默认按住 **F8** 说话，松开立刻停止；按键全局生效，任意窗口都行。按键可以在设置页里改（`hold_key`），支持 F1–F24、Ctrl/Alt/Shift 的左右键、Space、CapsLock、Insert，或单个字母/数字。
+
+- Windows 上用的是 `WH_KEYBOARD_LL` 全局低级键盘钩子（`src/hotkey.rs`），能拿到按下和抬起两个事件；`GlobalShortcuts` 那类注册热键只有按下、没有抬起，做不到「按住说话」。
+- 模型常驻：会话线程启动时把 SenseVoice + VAD 加载好并等指令，按下才开麦克风，松开立即关流，所以不需要每句重载模型。`mic --hold-key F8` 是命令行版本。
+- 在命令行里松开后会打印 `[stopped]`；界面里按住时徽标变「听写中」，松开变「就绪」。
+
+## HuggingFace 模型
+
+模型可以直接从 HuggingFace 取，仓库里不带 240 MB 权重：
+
+```powershell
+local-voice models search sensevoice --limit 10     # 搜模型
+local-voice models files csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17
+local-voice models download --source hf             # 按内置的 repo/file 映射下载并校验 sha256
+local-voice models pull <repo> <file> [--sha256 <hash>]   # 任意模型文件
+```
+
+内置映射（都用 sha256 校验过，与 Cindy 的模型文件逐字节一致）：
+
+| 资产 | repo | file |
+| --- | --- | --- |
+| SenseVoice int8 | `csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17` | `model.int8.onnx` |
+| 词表 | 同上 | `tokens.txt` |
+| silero VAD | `R4kSo1997/sherpa-onnx-silero-vad-v5` | `silero_vad.onnx` |
+| 声纹模型 | —（HF 上没有同 sha256 的镜像） | 用 `models import` 或 `models pull` |
+
+两个环境细节：走系统代理时要读 `HTTPS_PROXY`/`HTTP_PROXY`（ureq 不会自动读），根证书用 Windows 证书库（`rustls-native-certs`），否则公司代理的中间证书会报 `UnknownIssuer`。`HF_ENDPOINT` 可以切到镜像站。
 ## 桌面界面（CPUI 0.4）
 
 除了命令行，同一套离线链路还提供了一个常驻托盘 + 设置页的图形程序，界面用 [CPUI](https://github.com/DEEIX-AI/cpui)（CPU 渲染的即时模式 UI）写成：
@@ -92,7 +147,7 @@ cargo run --bin local-voice-ui
 
 - 启动后打开设置窗口，同时把图标放进通知区域；关掉窗口只收起界面，程序继续留在托盘。
 - 托盘菜单：打开设置 / 开始听写（听写中变成停止听写）/ 退出。左键点图标即打开设置。
-- 设置页分七块：识别（语言、线程数、VAD 断句）、声纹（开关、voiceprint.json、严格度）、麦克风（设备名、sherpa-onnx 版本）、模型（四个模型文件状态与模型目录）、测试（填一个 WAV 直接识别）、结果（实时草稿和已确认文本）、状态栏。
+- 设置页分九块：识别（语言、线程数、VAD 断句）、按住说话（开关、自定义按键、是否已生效）、个人词库（开关、自动学习、增删词条、学习这处修改、按词库重写）、声纹（开关、voiceprint.json、严格度）、麦克风（设备名、sherpa-onnx 版本）、模型（文件状态与目录）、测试（填 WAV 直接识别）、结果（实时草稿和已确认文本）、状态栏。
 - 修改后点「保存设置」写入 `%LOCALAPPDATA%\local-voice\settings.json`，下次启动自动读取。
 
 听写在后台线程里跑：模型加载、麦克风采集（cpal）、VAD 断句、每 450ms 出一次草稿、句子结束后按声纹门控决定是否采纳，结果通过 channel + `Waker` 回到 UI 线程，界面不阻塞。
@@ -144,10 +199,14 @@ cargo test --bin local-voice-ui
 - 换一个发音人（同一段声纹库）：声纹分 0.35，整段被丢弃，`rejected_seconds` 3.39。
 - 210s 长音频：VAD 断成 20 句，切窗 8 段，端到端 6.7s（约 31 倍实时）。
 - `cargo test`：12 个单元测试全过（切分、拼接、标签清理、重采样、余弦、ABI 尺寸）。
-- 桌面版：启动后 `update` 建好托盘图标（日志 `tray icon ready`），770×670 设置窗口正常绘制；关闭窗口后进程仍在托盘运行；`cargo test --bin local-voice-ui` 3 项全过。
+- 桌面版：启动后 `update` 建好托盘图标，设置窗口正常绘制；关闭窗口后进程仍在托盘运行；`cargo test --bin local-voice-ui` 5 项全过（分区、按钮、开关、添加词条、学习纠偏落盘）。
+- 按住说话：`mic --hold-key F8` 里用合成 F8 按下/抬起验证——按下打印 `正在监听：Microphone ...（48000 Hz）`，松开打印 `[stopped]`；界面版同样在按下时打开麦克风。
+- HuggingFace：`models search` / `models files` 走通；`models download --source hf` 在全新目录下载 228 MB SenseVoice + 词表 + VAD（142 s），三个 sha256 全部校验通过，声纹模型按预期提示无镜像。
 ## 限制
 
 - 只做了 Windows x64 的动态库加载；macOS 上 Cindy 用的是系统 `SFSpeechRecognizer`，本项目不涉及。
 - 没有做 Cindy 里的 LLM 润色（`refinementEnabled`）和个人词库学习——那两步依赖云端模型和会话状态，属于识别之后的产品逻辑。
 - 声纹是「打分 + 阈值」的粗门控，不做真正的说话人分离/聚类（Cindy 也是同一套 campplus embedding）。
+- 声纹模型没有 HuggingFace 同 sha256 镜像，`models download --source hf` 会跳过它，需要 `models import` 或 `models pull`。
+- 按住说话的全局钩子只在 Windows 实现；其它平台 `HoldListener::start` 直接返回错误。
 - 模型需要自己提供下载地址：`models download` 按 `<base>/voice-models/<sha256>.<ext>` 取文件，仓库不附带 240MB 权重。

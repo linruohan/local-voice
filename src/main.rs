@@ -6,15 +6,18 @@ use clap::{Parser, Subcommand};
 use local_voice::abi::{resolve_lib_dir, Sherpa, SpeakerExtractor, Vad};
 use local_voice::audio::{read_wav, to_target_rate, TARGET_RATE};
 use local_voice::chunker;
+use local_voice::dictionary::Dictionary;
 use local_voice::gate::{self, thresholds, Voiceprint};
-use local_voice::mic;
+use local_voice::hf;
+use local_voice::hotkey::{HoldEvent, HoldListener, KeySpec};
+use local_voice::mic::{Event, Session, SessionConfig};
 use local_voice::models::{asset, Role, Store, ASSETS};
 use local_voice::pipeline::{default_threads, Engine, EngineOptions};
 
 #[derive(Parser)]
 #[command(
     name = "local-voice",
-    about = "Offline voice input: SenseVoice ASR, silero VAD and speaker gate on sherpa-onnx"
+    about = "Offline voice input: SenseVoice ASR, silero VAD, speaker gate, personal dictionary"
 )]
 struct Cli {
     #[arg(long, global = true)]
@@ -37,6 +40,10 @@ enum Command {
         #[command(subcommand)]
         command: ModelsCommand,
     },
+    Dict {
+        #[command(subcommand)]
+        command: DictCommand,
+    },
     Transcribe {
         wav: PathBuf,
         #[arg(long, default_value = "auto")]
@@ -45,6 +52,8 @@ enum Command {
         json: bool,
         #[arg(long)]
         no_vad: bool,
+        #[arg(long)]
+        no_dict: bool,
         #[arg(long)]
         voiceprint: Option<PathBuf>,
         #[arg(long, default_value = "standard")]
@@ -70,6 +79,8 @@ enum Command {
         strictness: String,
         #[arg(long)]
         threads: Option<i32>,
+        #[arg(long)]
+        hold_key: Option<String>,
     },
     Chunk {
         wav: PathBuf,
@@ -86,7 +97,44 @@ enum ModelsCommand {
     Download {
         #[arg(long)]
         base_url: Option<String>,
+        #[arg(long, default_value = "cdn", value_name = "cdn|hf")]
+        source: String,
     },
+    Search {
+        query: String,
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+    },
+    Files {
+        repo: String,
+    },
+    Pull {
+        repo: String,
+        file: String,
+        #[arg(long)]
+        sha256: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum DictCommand {
+    List,
+    Add {
+        term: String,
+        #[arg(long = "variant")]
+        variants: Vec<String>,
+    },
+    Remove {
+        term: String,
+    },
+    Learn {
+        heard: String,
+        corrected: String,
+    },
+    Correct {
+        text: String,
+    },
+    Clear,
 }
 
 fn main() -> ExitCode {
@@ -102,15 +150,18 @@ fn main() -> ExitCode {
 fn run() -> Result<()> {
     let cli = Cli::parse();
     let store = Store::resolve(cli.home.as_deref())?;
+    let home = store.home().to_path_buf();
 
     match cli.command {
         Command::Doctor { json } => doctor(&store, cli.lib_dir.as_deref(), json),
         Command::Models { command } => models(&store, command),
+        Command::Dict { command } => dict(&home, command),
         Command::Transcribe {
             wav,
             language,
             json,
             no_vad,
+            no_dict,
             voiceprint,
             strictness,
             threads,
@@ -121,6 +172,7 @@ fn run() -> Result<()> {
             &language,
             json,
             !no_vad,
+            no_dict,
             voiceprint.as_deref(),
             &strictness,
             threads.unwrap_or_else(default_threads),
@@ -142,24 +194,17 @@ fn run() -> Result<()> {
             voiceprint,
             strictness,
             threads,
-        } => {
-            let strictness = thresholds(&strictness)?;
-            let print = match voiceprint.as_deref() {
-                Some(path) => Some(Voiceprint::load(path)?),
-                None => None,
-            };
-            let normalized = chunker::normalize_language(&language);
-            let engine = Engine::new(EngineOptions {
-                lib_dir: cli.lib_dir.as_deref(),
-                store: &store,
-                language: normalized.as_deref(),
-                threads: threads.unwrap_or_else(default_threads),
-                need_vad: true,
-                need_speaker: print.is_some(),
-            })?;
-            let _ = strictness;
-            mic::run(&engine, device.as_deref())
-        }
+            hold_key,
+        } => mic_mode(
+            &store,
+            cli.lib_dir.as_deref(),
+            device,
+            &language,
+            voiceprint,
+            &strictness,
+            threads.unwrap_or_else(default_threads),
+            hold_key,
+        ),
         Command::Chunk { wav } => chunk_report(&wav),
     }
 }
@@ -187,6 +232,8 @@ fn doctor(store: &Store, lib_dir: Option<&Path>, json: bool) -> Result<()> {
         .map(|(asset, installed)| (asset.file, installed, asset.bytes))
         .collect();
 
+    let dictionary = Dictionary::load(&Dictionary::path_in(store.home()));
+
     if json {
         let payload = serde_json::json!({
             "home": store.home().display().to_string(),
@@ -195,6 +242,8 @@ fn doctor(store: &Store, lib_dir: Option<&Path>, json: bool) -> Result<()> {
             "sherpa_version": version,
             "abi_ok": local_voice::abi::abi_offsets_ok(),
             "threads": default_threads(),
+            "dictionary_terms": dictionary.entries.len(),
+            "dictionary_variants": dictionary.variant_count(),
             "models": statuses.iter().map(|(file, installed, bytes)| serde_json::json!({
                 "file": file,
                 "installed": installed,
@@ -224,6 +273,11 @@ fn doctor(store: &Store, lib_dir: Option<&Path>, json: bool) -> Result<()> {
         }
     );
     println!("threads     {}", default_threads());
+    println!(
+        "dictionary  {} terms, {} variants",
+        dictionary.entries.len(),
+        dictionary.variant_count()
+    );
     println!();
     for asset in ASSETS.iter() {
         let installed = store.is_installed(asset);
@@ -246,7 +300,7 @@ fn doctor(store: &Store, lib_dir: Option<&Path>, json: bool) -> Result<()> {
         }
     }
     if !store.all_present() {
-        println!("hint: run `local-voice models import <dir>` or `local-voice models download --base-url <url>`");
+        println!("hint: `local-voice models download --source hf`, `models import <dir>` or `models pull <repo> <file>`");
     }
 
     Ok(())
@@ -290,14 +344,108 @@ fn models(store: &Store, command: ModelsCommand) -> Result<()> {
             }
             Ok(())
         }
-        ModelsCommand::Download { base_url } => {
-            let base = base_url
-                .or_else(|| std::env::var("LOCAL_VOICE_CDN").ok())
-                .context("pass --base-url or set LOCAL_VOICE_CDN")?;
+        ModelsCommand::Download { base_url, source } => {
+            match source.trim().to_ascii_lowercase().as_str() {
+                "hf" | "huggingface" => {
+                    let mut current = String::new();
+                    let downloaded = store.download_hf(|file, done, total| {
+                        if current != file {
+                            current = file.to_string();
+                            eprintln!();
+                        }
+                        let percent = if total > 0 {
+                            done as f64 * 100.0 / total as f64
+                        } else {
+                            0.0
+                        };
+                        eprint!(
+                            "\r{file:<44} {:>6.1}%  {}/{}",
+                            percent,
+                            human_bytes(done),
+                            human_bytes(total)
+                        );
+                    })?;
+                    eprintln!();
+                    if downloaded.is_empty() {
+                        println!("all models already installed");
+                    } else {
+                        for file in downloaded {
+                            println!("downloaded {file} from HuggingFace");
+                        }
+                    }
+                    Ok(())
+                }
+                _ => {
+                    let base = base_url
+                        .or_else(|| std::env::var("LOCAL_VOICE_CDN").ok())
+                        .context("pass --base-url or set LOCAL_VOICE_CDN")?;
+                    let mut current = String::new();
+                    let downloaded = store.download(&base, |file, done, total| {
+                        if current != file {
+                            current = file.to_string();
+                            eprintln!();
+                        }
+                        let percent = if total > 0 {
+                            done as f64 * 100.0 / total as f64
+                        } else {
+                            0.0
+                        };
+                        eprint!(
+                            "\r{file:<44} {:>6.1}%  {}/{}",
+                            percent,
+                            human_bytes(done),
+                            human_bytes(total)
+                        );
+                    })?;
+                    eprintln!();
+                    if downloaded.is_empty() {
+                        println!("all models already installed");
+                    } else {
+                        for file in downloaded {
+                            println!("downloaded {file}");
+                        }
+                    }
+                    Ok(())
+                }
+            }
+        }
+        ModelsCommand::Search { query, limit } => {
+            let results = hf::search(&query, limit)?;
+            if results.is_empty() {
+                println!("no HuggingFace model matched {query}");
+                return Ok(());
+            }
+            println!("{:<58} {:>10} {:>7}  {}", "repo", "downloads", "likes", "task");
+            for model in results {
+                println!(
+                    "{:<58} {:>10} {:>7}  {}",
+                    model.id, model.downloads, model.likes, model.pipeline_tag
+                );
+            }
+            println!("\nfiles of a repo: local-voice models files <repo>");
+            Ok(())
+        }
+        ModelsCommand::Files { repo } => {
+            hf::check_repo(&repo)?;
+            let files = hf::files(&repo)?;
+            if files.is_empty() {
+                println!("{repo} lists no files");
+                return Ok(());
+            }
+            for file in files {
+                println!("{:>12}  {}", human_bytes(file.size), file.path);
+            }
+            Ok(())
+        }
+        ModelsCommand::Pull {
+            repo,
+            file,
+            sha256,
+        } => {
             let mut current = String::new();
-            let downloaded = store.download(&base, |file, done, total| {
-                if current != file {
-                    current = file.to_string();
+            let path = store.pull(&repo, &file, sha256.as_deref(), |name, done, total| {
+                if current != name {
+                    current = name.to_string();
                     eprintln!();
                 }
                 let percent = if total > 0 {
@@ -306,20 +454,88 @@ fn models(store: &Store, command: ModelsCommand) -> Result<()> {
                     0.0
                 };
                 eprint!(
-                    "\r{file:<44} {:>6.1}%  {}/{}",
+                    "\r{name:<44} {:>6.1}%  {}/{}",
                     percent,
                     human_bytes(done),
                     human_bytes(total)
                 );
             })?;
             eprintln!();
-            if downloaded.is_empty() {
-                println!("all models already installed");
-            } else {
-                for file in downloaded {
-                    println!("downloaded {file}");
-                }
+            println!("{}", path.display());
+            println!("sha256 {}", local_voice::models::sha256_file(&path)?);
+            Ok(())
+        }
+    }
+}
+
+fn dict(home: &Path, command: DictCommand) -> Result<()> {
+    let path = Dictionary::path_in(home);
+    let mut dictionary = Dictionary::load(&path);
+
+    match command {
+        DictCommand::List => {
+            if dictionary.entries.is_empty() {
+                println!("dictionary is empty ({})", path.display());
+                return Ok(());
             }
+            for entry in &dictionary.entries {
+                let variants = if entry.variants.is_empty() {
+                    "-".to_string()
+                } else {
+                    entry.variants.join(", ")
+                };
+                println!("{:<24} <- {}  ({} hits)", entry.term, variants, entry.hits);
+            }
+            println!(
+                "\n{} terms, {} variants, auto-learn {}",
+                dictionary.entries.len(),
+                dictionary.variant_count(),
+                if dictionary.auto_learn { "on" } else { "off" }
+            );
+            Ok(())
+        }
+        DictCommand::Add { term, variants } => {
+            if !dictionary.add_term(&term) && dictionary.term(&term).is_none() {
+                bail!("cannot add {term}");
+            }
+            for variant in &variants {
+                dictionary.add_variant(&term, variant);
+            }
+            dictionary.save(&path)?;
+            println!("saved {term} -> {}", path.display());
+            Ok(())
+        }
+        DictCommand::Remove { term } => {
+            if dictionary.remove(&term) {
+                dictionary.save(&path)?;
+                println!("removed {term}");
+            } else {
+                println!("no entry named {term}");
+            }
+            Ok(())
+        }
+        DictCommand::Learn { heard, corrected } => {
+            let changes = dictionary.learn(&heard, &corrected);
+            if changes.is_empty() {
+                println!("nothing to learn from these two strings");
+                return Ok(());
+            }
+            dictionary.save(&path)?;
+            for change in changes {
+                println!("learned {} -> {}", change.from, change.to);
+            }
+            Ok(())
+        }
+        DictCommand::Correct { text } => {
+            let (corrected, replacements) = dictionary.correct_counted(&text);
+            println!("{corrected}");
+            eprintln!("{replacements} replacement(s)");
+            Ok(())
+        }
+        DictCommand::Clear => {
+            dictionary.clear();
+            dictionary.save(&path)?;
+            println!("dictionary cleared");
             Ok(())
         }
     }
@@ -333,6 +549,7 @@ fn transcribe(
     language: &str,
     json: bool,
     use_vad: bool,
+    no_dict: bool,
     voiceprint: Option<&Path>,
     strictness: &str,
     threads: i32,
@@ -343,6 +560,11 @@ fn transcribe(
         None => None,
     };
     let normalized = chunker::normalize_language(language);
+    let dictionary = if no_dict {
+        Dictionary::default()
+    } else {
+        Dictionary::load(&Dictionary::path_in(store.home()))
+    };
 
     let clip = read_wav(wav)?;
     let samples = to_target_rate(&clip);
@@ -356,7 +578,13 @@ fn transcribe(
         need_speaker: print.is_some(),
     })?;
 
-    let report = engine.transcribe(&samples, TARGET_RATE, use_vad, print.as_ref(), limits)?;
+    let mut report = engine.transcribe(&samples, TARGET_RATE, use_vad, print.as_ref(), limits)?;
+    if dictionary.enabled {
+        for segment in report.segments.iter_mut() {
+            segment.text = dictionary.correct(&segment.text);
+        }
+        report.text = dictionary.correct(&report.text);
+    }
 
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
@@ -422,6 +650,68 @@ fn enroll(
         voiceprint.clips
     );
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mic_mode(
+    store: &Store,
+    lib_dir: Option<&Path>,
+    device: Option<String>,
+    language: &str,
+    voiceprint: Option<PathBuf>,
+    strictness: &str,
+    threads: i32,
+    hold_key: Option<String>,
+) -> Result<()> {
+    let limits = thresholds(strictness)?;
+    let normalized = chunker::normalize_language(language);
+
+    let mut config = SessionConfig::new(store.home().to_path_buf());
+    config.lib_dir = lib_dir.map(|path| path.to_path_buf());
+    config.device = device;
+    config.language = normalized;
+    config.threads = threads;
+    config.voiceprint = voiceprint;
+    config.strictness = limits;
+    config.dictionary = Dictionary::load(&Dictionary::path_in(store.home()));
+
+    let spec = match &hold_key {
+        Some(value) => Some(KeySpec::parse(value)?),
+        None => None,
+    };
+
+    let session = std::sync::Arc::new(Session::start(config, spec.is_none(), |event| match event {
+        Event::Ready => eprintln!("ready"),
+        Event::Status(message) => eprintln!("{message}"),
+        Event::Partial(text) => eprint!("\r{text:<80}"),
+        Event::Final(text) => {
+            eprint!("\r{:<80}\r", "");
+            println!("{text}");
+        }
+        Event::Error(message) => eprintln!("error: {message}"),
+        Event::Stopped => eprintln!("[stopped]"),
+    }));
+
+    let mut listener = None;
+    match spec {
+        Some(spec) => {
+            let pressed = std::sync::Arc::clone(&session);
+            listener = Some(HoldListener::start(spec, move |event| match event {
+                HoldEvent::Down => pressed.press(),
+                HoldEvent::Up => pressed.release(),
+            })?);
+            println!(
+                "hold {} to talk, release to stop, Ctrl+C to quit",
+                spec.label()
+            );
+        }
+        None => println!("listening, Ctrl+C to quit"),
+    }
+    let _keep_alive = &listener;
+
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
 }
 
 fn chunk_report(wav: &Path) -> Result<()> {

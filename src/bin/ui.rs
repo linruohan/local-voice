@@ -1,14 +1,17 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
 
 use cpui::{App, AppControl, Bitmap, Options, Ui, Waker, Window};
 use cpui_desktop::{Tray, TrayEvent, TrayItem, TrayMenu};
 use local_voice::abi::{resolve_lib_dir, Sherpa};
 use local_voice::audio::{read_wav, to_target_rate, TARGET_RATE};
 use local_voice::config::{settings_path, Settings};
-use local_voice::gate::{thresholds, Voiceprint};
+use local_voice::dictionary::Dictionary;
+use local_voice::gate::Voiceprint;
+use local_voice::hotkey::{HoldEvent, HoldListener, KeySpec};
 use local_voice::mic::{Event, Session, SessionConfig};
-use local_voice::models::{Store, ASSETS};
+use local_voice::models::Store;
 use local_voice::pipeline::{Engine, EngineOptions};
 
 const APP_ID: &str = "dev.cindy.LocalVoice";
@@ -17,32 +20,42 @@ const MENU_OPEN: &str = "open";
 const MENU_START: &str = "start";
 const MENU_STOP: &str = "stop";
 const MENU_QUIT: &str = "quit";
+const VISIBLE_TERMS: usize = 8;
 
 struct VoiceApp {
     home: PathBuf,
     settings: Settings,
+    dictionary: Dictionary,
     store: Store,
     lib_dir: Option<PathBuf>,
     sherpa_version: Option<String>,
     models: Vec<(&'static str, bool)>,
     tray: Option<Tray>,
     tray_tried: bool,
-    tray_running: Option<bool>,
-    session: Option<Session>,
+    tray_recording: Option<bool>,
+    session: Option<Arc<Session>>,
     receiver: Option<Receiver<Event>>,
     waker: Option<Waker>,
-    listening: bool,
+    hotkey: Option<HoldListener>,
+    hotkey_events: Option<Receiver<HoldEvent>>,
+    hotkey_name: Option<String>,
+    recording: bool,
+    ready: bool,
     partial: String,
     last: String,
+    corrected: String,
     status: String,
     saved: bool,
     opened_once: bool,
+    new_term: String,
+    new_variant: String,
 }
 
 impl VoiceApp {
     fn new(home: PathBuf) -> Self {
-        let store = Store::new(home.join("models"));
+        let store = Store::new(home.clone());
         let settings = Settings::load(&settings_path(&home));
+        let dictionary = Dictionary::load(&Dictionary::path_in(&home));
         let lib_dir = resolve_lib_dir(None).ok();
         let sherpa_version = lib_dir
             .as_ref()
@@ -57,22 +70,30 @@ impl VoiceApp {
         let mut app = Self {
             home,
             settings,
+            dictionary,
             store,
             lib_dir,
             sherpa_version,
             models,
             tray: None,
             tray_tried: false,
-            tray_running: None,
+            tray_recording: None,
             session: None,
             receiver: None,
             waker: None,
-            listening: false,
+            hotkey: None,
+            hotkey_events: None,
+            hotkey_name: None,
+            recording: false,
+            ready: false,
             partial: String::new(),
             last: String::new(),
+            corrected: String::new(),
             status: "空闲".to_string(),
             saved: true,
             opened_once: false,
+            new_term: String::new(),
+            new_variant: String::new(),
         };
         app.settings.clamp();
         app
@@ -87,14 +108,25 @@ impl VoiceApp {
             .collect();
     }
 
-    fn save(&mut self) {
+    fn save_settings(&mut self) {
         self.settings.clamp();
         match self.settings.save(&settings_path(&self.home)) {
             Ok(()) => {
                 self.saved = true;
                 self.status = "设置已保存".to_string();
+                self.reset_hotkey();
             }
             Err(error) => self.status = format!("保存失败：{error}"),
+        }
+    }
+
+    fn save_dictionary(&mut self) {
+        match self.dictionary.save(&Dictionary::path_in(&self.home)) {
+            Ok(()) => {
+                self.status = "词库已保存".to_string();
+                self.reset_session();
+            }
+            Err(error) => self.status = format!("词库保存失败：{error}"),
         }
     }
 
@@ -107,12 +139,15 @@ impl VoiceApp {
             threads: self.settings.threads.max(1),
             voiceprint: self.settings.voiceprint(),
             strictness: self.settings.gate_thresholds(),
+            dictionary: self.dictionary.clone(),
         }
     }
 
-    fn start_listening(&mut self) {
-        if self.listening {
-            return;
+    fn ensure_session(&mut self) {
+        if let Some(session) = &self.session {
+            if !session.is_finished() {
+                return;
+            }
         }
         if !self.store.all_present() {
             self.status = "模型不完整，先在「模型」一节检查".to_string();
@@ -121,93 +156,92 @@ impl VoiceApp {
         let (sender, receiver) = mpsc::channel();
         let waker = self.waker.clone();
         let config = self.session_config();
-        let session = Session::start(config, move |event| {
+        let session = Session::start(config, false, move |event| {
             let _ = sender.send(event);
             if let Some(waker) = &waker {
                 waker.wake();
             }
         });
-        self.session = Some(session);
+        self.session = Some(Arc::new(session));
         self.receiver = Some(receiver);
-        self.listening = true;
-        self.partial.clear();
-        self.status = "正在准备…".to_string();
+        self.ready = false;
+        self.status = "正在加载模型…".to_string();
     }
 
-    fn stop_listening(&mut self) {
-        if let Some(mut session) = self.session.take() {
-            session.stop();
-        }
+    fn reset_session(&mut self) {
+        self.hotkey = None;
+        self.hotkey_name = None;
+        self.session = None;
         self.receiver = None;
-        self.listening = false;
-        self.partial.clear();
+        self.ready = false;
+        self.recording = false;
+    }
+
+    fn reset_hotkey(&mut self) {
+        self.hotkey = None;
+        self.hotkey_events = None;
+        self.hotkey_name = None;
+    }
+
+    fn press(&mut self) {
+        self.ensure_session();
+        let Some(session) = &self.session else {
+            return;
+        };
+        if !self.ready {
+            self.status = "模型还在加载，稍等一下".to_string();
+            return;
+        }
+        session.press();
+        self.recording = true;
+        self.status = "正在听…".to_string();
+    }
+
+    fn release(&mut self) {
+        if let Some(session) = &self.session {
+            session.release();
+        }
+        self.recording = false;
         self.status = "已停止".to_string();
     }
 
-    fn transcribe_file(&mut self, path: PathBuf) {
-        if self.listening {
-            self.status = "正在听写，先停止再试".to_string();
+    fn ensure_hotkey(&mut self) {
+        if !self.settings.hold_to_talk {
+            self.reset_hotkey();
             return;
         }
+        let spec = match KeySpec::parse(&self.settings.hold_key) {
+            Ok(spec) => spec,
+            Err(error) => {
+                self.status = format!("按键无法识别：{error}");
+                return;
+            }
+        };
+        if self.hotkey_name.as_deref() == Some(spec.label()) && self.hotkey.is_some() {
+            return;
+        }
+        self.hotkey = None;
+        self.hotkey_events = None;
         let (sender, receiver) = mpsc::channel();
         let waker = self.waker.clone();
-        let mut config = self.session_config();
-        config.device = None;
-        let voiceprint = self.settings.voiceprint();
-        let use_voiceprint = voiceprint.is_some();
-        let strictness = config.strictness;
-        let store = Store::new(self.home.join("models"));
-        let language = config.language.clone();
-        let threads = config.threads;
-        let lib_dir = config.lib_dir.clone();
-
-        let _ = sender.send(Event::Status(format!(
-            "识别 {}",
-            path.file_name()
-                .map(|name| name.to_string_lossy().to_string())
-                .unwrap_or_default()
-        )));
-        if let Some(waker) = &waker {
-            waker.wake();
-        }
-
-        std::thread::spawn(move || {
-            let result = (|| -> anyhow::Result<String> {
-                let clip = read_wav(&path)?;
-                let samples = to_target_rate(&clip);
-                let print = match voiceprint {
-                    Some(path) => Some(Voiceprint::load(&path)?),
-                    None => None,
-                };
-                let mut engine = Engine::new(EngineOptions {
-                    lib_dir: lib_dir.as_deref(),
-                    store: &store,
-                    language: language.as_deref(),
-                    threads: threads.max(1),
-                    need_vad: true,
-                    need_speaker: use_voiceprint,
-                })?;
-                let report =
-                    engine.transcribe(&samples, TARGET_RATE, true, print.as_ref(), strictness)?;
-                Ok(report.text)
-            })();
-
-            match result {
-                Ok(text) => {
-                    let _ = sender.send(Event::Final(text));
-                }
-                Err(error) => {
-                    let _ = sender.send(Event::Error(format!("{error:#}")));
-                }
-            }
-            let _ = sender.send(Event::Stopped);
+        let result = HoldListener::start(spec, move |event| {
+            let _ = sender.send(event);
             if let Some(waker) = &waker {
                 waker.wake();
             }
         });
-
-        self.receiver = Some(receiver);
-        self.partial.clear();
+        match result {
+            Ok(listener) => {
+                self.hotkey = Some(listener);
+                self.hotkey_events = Some(receiver);
+                self.hotkey_name = Some(spec.label().to_string());
+                self.status = format!("按住 {} 说话", spec.label());
+            }
+            Err(error) => {
+                self.status = format!("无法注册按键：{error}");
+                self.hotkey_name = None;
+            }
+        }
     }
 
     fn poll_events(&mut self) {
@@ -218,35 +252,29 @@ impl VoiceApp {
         while let Ok(event) = receiver.try_recv() {
             events.push(event);
         }
-        if events.is_empty() {
-            return;
-        }
-        let mut stopped = false;
         for event in events {
             match event {
+                Event::Ready => {
+                    self.ready = true;
+                    self.status = "就绪".to_string();
+                }
                 Event::Status(message) => self.status = message,
                 Event::Partial(text) => self.partial = text,
                 Event::Final(text) => {
                     if !text.is_empty() {
                         if self.last.is_empty() {
-                            self.last = text;
+                            self.last = text.clone();
                         } else {
                             self.last = format!("{}\n{}", self.last, text);
                         }
+                        self.corrected = self.last.clone();
                     }
                     self.partial.clear();
                 }
                 Event::Error(message) => self.status = message,
-                Event::Stopped => stopped = true,
-            }
-        }
-        if stopped {
-            self.receiver = None;
-            if let Some(session) = &self.session {
-                if session.is_finished() {
-                    self.session = None;
-                    self.listening = false;
-                    if self.status.starts_with("正在监听") {
+                Event::Stopped => {
+                    self.recording = false;
+                    if self.status.starts_with("正在听") {
                         self.status = "已停止".to_string();
                     }
                 }
@@ -258,7 +286,7 @@ impl VoiceApp {
         let mut menu = TrayMenu::new()
             .item(TrayItem::new(MENU_OPEN, "打开设置"))
             .separator();
-        if self.listening {
+        if self.recording {
             menu = menu.item(TrayItem::new(MENU_STOP, "停止听写"));
         } else {
             menu = menu.item(TrayItem::new(MENU_START, "开始听写"));
@@ -270,11 +298,11 @@ impl VoiceApp {
         let Some(tray) = &self.tray else {
             return;
         };
-        if self.tray_running == Some(self.listening) {
+        if self.tray_recording == Some(self.recording) {
             return;
         }
         tray.set_menu(&self.menu());
-        self.tray_running = Some(self.listening);
+        self.tray_recording = Some(self.recording);
     }
 
     fn open_settings(&self, app: &mut AppControl<'_>) {
@@ -282,8 +310,8 @@ impl VoiceApp {
             WINDOW,
             Options::new("本地语音输入")
                 .app_id(APP_ID)
-                .size(760, 640)
-                .min_size(560, 480)
+                .size(780, 680)
+                .min_size(600, 500)
                 .icon(mic_icon()),
         );
     }
@@ -292,12 +320,14 @@ impl VoiceApp {
         ui.row().gap(10).w_fill().children(|ui| {
             ui.column().gap(2).children(|ui| {
                 ui.title("本地语音输入");
-                ui.text("SenseVoice Small · silero VAD · 声纹门控，全部在本机运行")
+                ui.text("SenseVoice Small · silero VAD · 声纹门控 · 个人词库，全部在本机运行")
                     .muted();
             });
             ui.spacer();
-            if self.listening {
-                ui.badge("监听中").success();
+            if self.recording {
+                ui.badge("听写中").danger();
+            } else if self.ready {
+                ui.badge("就绪").success();
             } else {
                 ui.badge("空闲");
             }
@@ -306,15 +336,15 @@ impl VoiceApp {
 
     fn section_actions(&mut self, ui: &mut Ui<'_>) {
         ui.row().gap(8).children(|ui| {
-            if self.listening {
+            if self.recording {
                 if ui.button("停止听写").danger().clicked() {
-                    self.stop_listening();
+                    self.release();
                 }
             } else if ui.button("开始听写").primary().clicked() {
-                self.start_listening();
+                self.press();
             }
             if ui.button("保存设置").clicked() {
-                self.save();
+                self.save_settings();
             }
             if ui.button("重新检测模型").clicked() {
                 self.refresh_models();
@@ -360,6 +390,46 @@ impl VoiceApp {
         });
     }
 
+    fn section_hold_to_talk(&mut self, ui: &mut Ui<'_>) {
+        ui.card().p(16).gap(12).w_fill().children(|ui| {
+            ui.heading("按住说话");
+            ui.text("按下开始录音，松开立刻停止；按键全局生效，不用切窗口。")
+                .muted();
+            ui.form().children(|ui| {
+                ui.field("启用").children(|ui| {
+                    if ui
+                        .switch(&mut self.settings.hold_to_talk, "按住说话")
+                        .changed()
+                    {
+                        self.saved = false;
+                        self.reset_hotkey();
+                    }
+                });
+                ui.field("按键")
+                    .description("F1–F24、Ctrl、Alt、Shift、Space、CapsLock 或单个字母")
+                    .children(|ui| {
+                        if ui
+                            .text_input(&mut self.settings.hold_key)
+                            .placeholder("F8")
+                            .changed()
+                        {
+                            self.saved = false;
+                            self.reset_hotkey();
+                        }
+                    });
+            });
+            let label = self
+                .hotkey_name
+                .clone()
+                .unwrap_or_else(|| self.settings.hold_key.clone());
+            if self.hotkey.is_some() {
+                ui.text(format!("当前按键：{label}（已生效）"));
+            } else {
+                ui.text("按键尚未生效，检查按键名或保存设置").muted();
+            }
+        });
+    }
+
     fn section_voiceprint(&mut self, ui: &mut Ui<'_>) {
         ui.card().p(16).gap(12).w_fill().children(|ui| {
             ui.heading("声纹");
@@ -389,12 +459,107 @@ impl VoiceApp {
                     self.saved = false;
                 }
             });
-            let hint = match self.settings.strictness.as_str() {
-                "relaxed" => "阈值 0.42，环境嘈杂时更容易通过",
-                "strict" => "阈值 0.55，只接受高度相似的声音",
-                _ => "阈值 0.50，默认",
-            };
-            ui.text(hint).muted();
+        });
+    }
+
+    fn section_dictionary(&mut self, ui: &mut Ui<'_>) {
+        ui.card().p(16).gap(12).w_fill().children(|ui| {
+            ui.row().w_fill().children(|ui| {
+                ui.heading("个人词库");
+                ui.spacer();
+                ui.text(format!(
+                    "{} 词 / {} 种错法",
+                    self.dictionary.entries.len(),
+                    self.dictionary.variant_count()
+                ))
+                .muted();
+            });
+            ui.text("把「杰森」改成「JSON」这类同音错词，识别后就地替换。")
+                .muted();
+            ui.row().gap(16).children(|ui| {
+                if ui.switch(&mut self.dictionary.enabled, "启用纠偏").changed() {
+                    self.save_dictionary();
+                }
+                if ui
+                    .switch(&mut self.dictionary.auto_learn, "自动学习")
+                    .changed()
+                {
+                    self.save_dictionary();
+                }
+            });
+
+            ui.row().gap(8).w_fill().children(|ui| {
+                ui.text_input(&mut self.new_term).placeholder("词条，如 JSON");
+                ui.text_input(&mut self.new_variant)
+                    .placeholder("常见错法，如 杰森（可留空）");
+                if ui.button("添加").clicked() {
+                    let term = self.new_term.trim().to_string();
+                    let variant = self.new_variant.trim().to_string();
+                    if term.is_empty() {
+                        self.status = "先填词条".to_string();
+                    } else {
+                        self.dictionary.add_term(&term);
+                        if !variant.is_empty() {
+                            self.dictionary.add_variant(&term, &variant);
+                        }
+                        self.new_term.clear();
+                        self.new_variant.clear();
+                        self.save_dictionary();
+                    }
+                }
+            });
+
+            if self.dictionary.entries.is_empty() {
+                ui.text("还没有词条").muted();
+            } else {
+                let entries = self.dictionary.entries.clone();
+                let mut remove: Option<String> = None;
+                for entry in entries.iter().take(VISIBLE_TERMS) {
+                    ui.row().gap(8).w_fill().children(|ui| {
+                        ui.text(&entry.term);
+                        ui.text(if entry.variants.is_empty() {
+                            "—".to_string()
+                        } else {
+                            entry.variants.join(" / ")
+                        })
+                        .muted();
+                        ui.spacer();
+                        if ui.button("删除").small().clicked() {
+                            remove = Some(entry.term.clone());
+                        }
+                    });
+                }
+                if entries.len() > VISIBLE_TERMS {
+                    ui.text(format!("还有 {} 条…", entries.len() - VISIBLE_TERMS))
+                        .muted();
+                }
+                if let Some(term) = remove {
+                    self.dictionary.remove(&term);
+                    self.save_dictionary();
+                }
+            }
+
+            ui.separator();
+            ui.text("错词纠偏：改好下面的文本，让词库记住这处差别").muted();
+            ui.text_input(&mut self.corrected).w_fill();
+            ui.row().gap(8).children(|ui| {
+                if ui.button("学习这处修改").clicked() {
+                    let changes = self.dictionary.learn(&self.last, &self.corrected);
+                    if changes.is_empty() {
+                        self.status = "没有可以学习的新差别".to_string();
+                    } else {
+                        let summary: Vec<String> = changes
+                            .iter()
+                            .map(|change| format!("{}→{}", change.from, change.to))
+                            .collect();
+                        self.status = format!("学到 {}", summary.join("，"));
+                        self.save_dictionary();
+                    }
+                }
+                if ui.button("按词库重写").clicked() {
+                    self.corrected = self.dictionary.correct(&self.last);
+                }
+            });
         });
     }
 
@@ -436,7 +601,7 @@ impl VoiceApp {
                     }
                 });
             }
-            ui.text("缺失时运行：local-voice models import \"%APPDATA%\\Cindy\\voice-models\"")
+            ui.text("下载：local-voice models download --source hf（HuggingFace）")
                 .muted();
         });
     }
@@ -473,6 +638,7 @@ impl VoiceApp {
                 ui.spacer();
                 if ui.button("清空").small().clicked() {
                     self.last.clear();
+                    self.corrected.clear();
                     self.partial.clear();
                 }
             });
@@ -498,6 +664,71 @@ impl VoiceApp {
                 .muted();
         });
     }
+
+    fn transcribe_file(&mut self, path: PathBuf) {
+        if self.recording {
+            self.status = "正在听写，先停止再试".to_string();
+            return;
+        }
+        let (sender, receiver) = mpsc::channel();
+        let waker = self.waker.clone();
+        let store = Store::new(self.home.clone());
+        let language = self.settings.language_hint();
+        let threads = self.settings.threads.max(1);
+        let lib_dir = self.lib_dir.clone();
+        let voiceprint = self.settings.voiceprint();
+        let use_voiceprint = voiceprint.is_some();
+        let strictness = self.settings.gate_thresholds();
+        let dictionary = self.dictionary.clone();
+
+        let _ = sender.send(Event::Status(format!(
+            "识别 {}",
+            path.file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_default()
+        )));
+        if let Some(waker) = &waker {
+            waker.wake();
+        }
+
+        std::thread::spawn(move || {
+            let result = (|| -> anyhow::Result<String> {
+                let clip = read_wav(&path)?;
+                let samples = to_target_rate(&clip);
+                let print = match voiceprint {
+                    Some(path) => Some(Voiceprint::load(&path)?),
+                    None => None,
+                };
+                let mut engine = Engine::new(EngineOptions {
+                    lib_dir: lib_dir.as_deref(),
+                    store: &store,
+                    language: language.as_deref(),
+                    threads,
+                    need_vad: true,
+                    need_speaker: use_voiceprint,
+                })?;
+                let report =
+                    engine.transcribe(&samples, TARGET_RATE, true, print.as_ref(), strictness)?;
+                Ok(dictionary.correct(&report.text))
+            })();
+
+            match result {
+                Ok(text) => {
+                    let _ = sender.send(Event::Final(text));
+                }
+                Err(error) => {
+                    let _ = sender.send(Event::Error(format!("{error:#}")));
+                }
+            }
+            let _ = sender.send(Event::Stopped);
+            if let Some(waker) = &waker {
+                waker.wake();
+            }
+        });
+
+        self.receiver = Some(receiver);
+        self.partial.clear();
+    }
 }
 
 impl App for VoiceApp {
@@ -506,22 +737,24 @@ impl App for VoiceApp {
         self.poll_events();
 
         ui.scroll().fill().p(20).gap(14).children(|ui| {
-                    self.section_header(ui);
-                    self.section_actions(ui);
-                    self.section_recognition(ui);
-                    self.section_voiceprint(ui);
-                    self.section_microphone(ui);
-                    self.section_models(ui);
-                    self.section_test(ui);
-                    self.section_output(ui);
+            self.section_header(ui);
+            self.section_actions(ui);
+            self.section_recognition(ui);
+            self.section_hold_to_talk(ui);
+            self.section_dictionary(ui);
+            self.section_voiceprint(ui);
+            self.section_microphone(ui);
+            self.section_models(ui);
+            self.section_test(ui);
+            self.section_output(ui);
             ui.separator();
             self.status_bar(ui);
         });
     }
 
     fn close_requested(&mut self, _window: Window) -> bool {
-        if self.listening {
-            self.stop_listening();
+        if self.recording {
+            self.release();
         }
         true
     }
@@ -537,16 +770,31 @@ impl App for VoiceApp {
             self.tray_tried = true;
             match Tray::new(APP_ID, &mic_icon()) {
                 Ok(tray) => {
-                    eprintln!("tray icon ready");
                     tray.wake_with(app.waker());
                     tray.set_tooltip("本地语音输入");
                     tray.set_menu(&self.menu());
-                    self.tray_running = Some(false);
+                    self.tray_recording = Some(false);
                     self.tray = Some(tray);
                 }
                 Err(error) => {
                     eprintln!("tray unavailable: {error}");
                     self.status = format!("托盘不可用：{error}");
+                }
+            }
+        }
+
+        self.ensure_session();
+        self.ensure_hotkey();
+
+        if let Some(receiver) = &self.hotkey_events {
+            let mut held = Vec::new();
+            while let Ok(event) = receiver.try_recv() {
+                held.push(event);
+            }
+            for event in held {
+                match event {
+                    HoldEvent::Down => self.press(),
+                    HoldEvent::Up => self.release(),
                 }
             }
         }
@@ -562,12 +810,12 @@ impl App for VoiceApp {
                 TrayEvent::Clicked => self.open_settings(app),
                 TrayEvent::Menu(id) if id == MENU_OPEN => self.open_settings(app),
                 TrayEvent::Menu(id) if id == MENU_START => {
-                    self.start_listening();
+                    self.press();
                     self.open_settings(app);
                 }
-                TrayEvent::Menu(id) if id == MENU_STOP => self.stop_listening(),
+                TrayEvent::Menu(id) if id == MENU_STOP => self.release(),
                 TrayEvent::Menu(id) if id == MENU_QUIT => {
-                    self.stop_listening();
+                    self.release();
                     app.quit();
                     return;
                 }
@@ -629,7 +877,6 @@ fn main() -> Result<(), cpui::Error> {
     let home = Store::resolve(None)
         .map(|store| store.home().to_path_buf())
         .unwrap_or_else(|_| PathBuf::from("."));
-    eprintln!("starting local-voice-ui home={}", home.display());
     let app = VoiceApp::new(home);
     cpui::run_in_background(
         Options::new("本地语音输入").app_id(APP_ID).icon(mic_icon()),
@@ -637,17 +884,10 @@ fn main() -> Result<(), cpui::Error> {
     )
 }
 
-#[allow(dead_code)]
-fn defaults_match_cli() -> bool {
-    thresholds("standard").is_ok()
-        && ASSETS.iter().all(|asset| !asset.file.is_empty())
-        && Path::new(".").exists()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cpui_test::{Harness, Role};
+    use cpui_test::{Harness, Role, Setup};
 
     fn temp_home(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("local-voice-ui-{tag}-{}", std::process::id()));
@@ -656,13 +896,22 @@ mod tests {
     }
 
     fn harness(tag: &str) -> Harness<VoiceApp> {
-        Harness::new(VoiceApp::new(temp_home(tag)))
+        Harness::with(Setup::new().size(780, 2400), VoiceApp::new(temp_home(tag)))
     }
 
     #[test]
     fn settings_sections_render() {
         let harness = harness("sections");
-        for heading in ["识别", "声纹", "麦克风", "模型", "测试", "结果"] {
+        for heading in [
+            "识别",
+            "按住说话",
+            "个人词库",
+            "声纹",
+            "麦克风",
+            "模型",
+            "测试",
+            "结果",
+        ] {
             assert!(
                 harness.find(Role::Heading, heading).is_some(),
                 "missing heading {heading}"
@@ -670,9 +919,9 @@ mod tests {
         }
         assert!(harness.find(Role::Button, "开始听写").is_some());
         assert!(harness.find(Role::Button, "保存设置").is_some());
-        assert!(harness.find(Role::Switch, "启用 VAD").is_some());
-        assert!(harness.find(Role::ComboBox, "语言").is_some());
-        assert!(harness.find(Role::Slider, "线程数").is_some());
+        assert!(harness.find(Role::Button, "添加").is_some());
+        assert!(harness.find(Role::Switch, "按住说话").is_some());
+        assert!(harness.find(Role::Switch, "启用纠偏").is_some());
     }
 
     #[test]
@@ -688,11 +937,42 @@ mod tests {
     #[test]
     fn saving_writes_settings_json() {
         let home = temp_home("save");
-        let mut harness = Harness::new(VoiceApp::new(home.clone()));
+        let mut harness =
+            Harness::with(Setup::new().size(780, 2400), VoiceApp::new(home.clone()));
         harness.click(Role::Button, "保存设置");
         let path = settings_path(&home);
         assert!(path.is_file(), "expected {}", path.display());
         let text = std::fs::read_to_string(&path).unwrap_or_default();
+        assert!(text.contains("hold_key"));
         assert!(text.contains("strictness"));
+    }
+
+    #[test]
+    fn adding_a_dictionary_term_persists_it() {
+        let home = temp_home("dict");
+        let mut harness =
+            Harness::with(Setup::new().size(780, 2400), VoiceApp::new(home.clone()));
+        harness.app.new_term = "JSON".to_string();
+        harness.app.new_variant = "杰森".to_string();
+        harness.click(Role::Button, "添加");
+        let saved = Dictionary::load(&Dictionary::path_in(&home));
+        assert_eq!(saved.entries.len(), 1);
+        assert_eq!(saved.entries[0].term, "JSON");
+        assert_eq!(saved.entries[0].variants, vec!["杰森".to_string()]);
+    }
+
+    #[test]
+    fn learning_from_an_edit_updates_the_dictionary() {
+        let home = temp_home("learn");
+        let mut harness =
+            Harness::with(Setup::new().size(780, 2400), VoiceApp::new(home.clone()));
+        harness.app.last = "把这个杰森存一下".to_string();
+        harness.app.corrected = "把这个 JSON 存一下".to_string();
+        harness.click(Role::Button, "学习这处修改");
+        let saved = Dictionary::load(&Dictionary::path_in(&home));
+        assert!(saved
+            .entries
+            .iter()
+            .any(|entry| entry.term == "JSON" && entry.variants.contains(&"杰森".to_string())));
     }
 }

@@ -226,7 +226,12 @@ pub fn resolve_lib_dir(explicit: Option<&Path>) -> Result<PathBuf> {
 
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            for candidate in [dir.join("libs"), dir.join("..").join("libs"), dir.to_path_buf()] {
+            for candidate in [
+                dir.join("libs"),
+                dir.join("..").join("libs"),
+                dir.join("..").join("..").join("libs"),
+                dir.to_path_buf(),
+            ] {
                 if candidate.join("sherpa-onnx-c-api.dll").is_file() {
                     return Ok(candidate);
                 }

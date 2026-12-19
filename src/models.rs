@@ -1,7 +1,6 @@
 use std::fs;
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use sha2::{Digest, Sha256};
@@ -33,6 +32,8 @@ pub struct Asset {
     pub bytes: u64,
     pub ext: &'static str,
     pub subdir: &'static str,
+    pub hf_repo: Option<&'static str>,
+    pub hf_file: Option<&'static str>,
 }
 
 pub const ASSETS: [Asset; 4] = [
@@ -43,6 +44,8 @@ pub const ASSETS: [Asset; 4] = [
         bytes: 239_233_841,
         ext: "onnx",
         subdir: "asr",
+        hf_repo: Some("csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"),
+        hf_file: Some("model.int8.onnx"),
     },
     Asset {
         role: Role::AsrTokens,
@@ -51,6 +54,8 @@ pub const ASSETS: [Asset; 4] = [
         bytes: 315_894,
         ext: "txt",
         subdir: "asr",
+        hf_repo: Some("csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"),
+        hf_file: Some("tokens.txt"),
     },
     Asset {
         role: Role::Vad,
@@ -59,6 +64,8 @@ pub const ASSETS: [Asset; 4] = [
         bytes: 643_854,
         ext: "onnx",
         subdir: "",
+        hf_repo: Some("R4kSo1997/sherpa-onnx-silero-vad-v5"),
+        hf_file: Some("silero_vad.onnx"),
     },
     Asset {
         role: Role::Speaker,
@@ -67,6 +74,8 @@ pub const ASSETS: [Asset; 4] = [
         bytes: 28_281_164,
         ext: "onnx",
         subdir: "",
+        hf_repo: None,
+        hf_file: None,
     },
 ];
 
@@ -241,6 +250,101 @@ impl Store {
         Ok(downloaded)
     }
 
+    pub fn download_hf<F>(&self, mut progress: F) -> Result<Vec<String>>
+    where
+        F: FnMut(&str, u64, u64),
+    {
+        let mut downloaded = Vec::new();
+        let mut missing = Vec::new();
+
+        for asset in ASSETS.iter() {
+            if self.is_installed(asset) {
+                continue;
+            }
+            let (Some(repo), Some(file)) = (asset.hf_repo, asset.hf_file) else {
+                missing.push(asset.file);
+                continue;
+            };
+
+            let url = crate::hf::resolve_url(repo, file);
+            let target = self.path(asset);
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent)?;
+            }
+
+            let part = target.with_extension(format!("{}.part", asset.ext));
+            let digest = fetch_to_file(&url, &part, asset.bytes, |done, total| {
+                progress(asset.file, done, total)
+            })
+            .with_context(|| format!("cannot download {url}"))?;
+
+            if digest != asset.sha256 {
+                let _ = fs::remove_file(&part);
+                bail!(
+                    "checksum mismatch for {} from HuggingFace: expected {}, got {}",
+                    asset.file,
+                    asset.sha256,
+                    digest
+                );
+            }
+
+            fs::rename(&part, &target)
+                .with_context(|| format!("cannot move {} into place", target.display()))?;
+            fs::write(self.marker(asset), b"ok")?;
+            downloaded.push(asset.file.to_string());
+        }
+
+        if downloaded.is_empty() && !missing.is_empty() {
+            bail!(
+                "no HuggingFace mirror for: {}; use `models import <dir>` or `models pull`",
+                missing.join(", ")
+            );
+        }
+        if !missing.is_empty() {
+            eprintln!(
+                "note: {} has no HuggingFace mirror and was skipped",
+                missing.join(", ")
+            );
+        }
+
+        Ok(downloaded)
+    }
+
+    pub fn pull<F>(
+        &self,
+        repo: &str,
+        file: &str,
+        expected_sha: Option<&str>,
+        mut progress: F,
+    ) -> Result<PathBuf>
+    where
+        F: FnMut(&str, u64, u64),
+    {
+        crate::hf::check_repo(repo)?;
+        let url = crate::hf::resolve_url(repo, file);
+        let name = file.rsplit('/').next().unwrap_or("model.bin");
+        let dir = self
+            .models_dir()
+            .join("hf")
+            .join(repo.replace('/', "__"));
+        fs::create_dir_all(&dir)?;
+        let target = dir.join(name);
+        let part = dir.join(format!("{name}.part"));
+
+        let digest = fetch_to_file(&url, &part, 0, |done, total| progress(name, done, total))
+            .with_context(|| format!("cannot download {url}"))?;
+
+        if let Some(expected) = expected_sha {
+            if !expected.eq_ignore_ascii_case(&digest) {
+                let _ = fs::remove_file(&part);
+                bail!("checksum mismatch: expected {expected}, got {digest}");
+            }
+        }
+
+        fs::rename(&part, &target)
+            .with_context(|| format!("cannot move {} into place", target.display()))?;
+        Ok(target)
+    }
     pub fn verify(&self) -> Result<Vec<(String, bool)>> {
         let mut results = Vec::new();
         for asset in ASSETS.iter() {
@@ -295,8 +399,8 @@ fn fetch_to_file<F>(url: &str, target: &Path, expected: u64, mut progress: F) ->
 where
     F: FnMut(u64, u64),
 {
-    let response = ureq::get(url)
-        .timeout(Duration::from_secs(30))
+    let response = crate::hf::agent()
+        .get(url)
         .call()
         .with_context(|| format!("request failed: {url}"))?;
 

@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -10,6 +10,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::Sample;
 
 use crate::audio::{StreamResampler, TARGET_RATE};
+use crate::dictionary::Dictionary;
 use crate::gate::{GateThresholds, Voiceprint};
 use crate::models::Store;
 use crate::pipeline::{default_threads, Engine, EngineOptions};
@@ -21,11 +22,19 @@ const PREVIEW_WIDTH: usize = 96;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
+    Ready,
     Status(String),
     Partial(String),
     Final(String),
     Error(String),
     Stopped,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Command {
+    Start,
+    Stop,
+    Exit,
 }
 
 pub struct SessionConfig {
@@ -36,6 +45,7 @@ pub struct SessionConfig {
     pub threads: i32,
     pub voiceprint: Option<PathBuf>,
     pub strictness: GateThresholds,
+    pub dictionary: Dictionary,
 }
 
 impl SessionConfig {
@@ -51,40 +61,54 @@ impl SessionConfig {
                 threshold: 0.5,
                 continue_threshold: 0.4,
             },
+            dictionary: Dictionary::default(),
         }
     }
 }
 
 pub struct Session {
-    stop: Arc<AtomicBool>,
+    commands: Sender<Command>,
+    recording: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
 
 impl Session {
-    pub fn start<F>(config: SessionConfig, emit: F) -> Session
+    pub fn start<F>(config: SessionConfig, auto_start: bool, emit: F) -> Session
     where
         F: Fn(Event) + Send + 'static,
     {
-        let stop = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&stop);
+        let (commands, receiver) = mpsc::channel::<Command>();
+        let recording = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&recording);
         let handle = std::thread::spawn(move || {
             let mut emit = emit;
-            if let Err(error) = run_worker(&config, &flag, &mut emit) {
+            if let Err(error) = worker(config, receiver, flag, &mut emit) {
                 emit(Event::Error(format!("{error:#}")));
             }
             emit(Event::Stopped);
         });
-        Self {
-            stop,
+        let session = Self {
+            commands,
+            recording,
             handle: Some(handle),
+        };
+        if auto_start {
+            session.press();
         }
+        session
     }
 
-    pub fn stop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
+    pub fn press(&self) {
+        let _ = self.commands.send(Command::Start);
+    }
+
+    pub fn release(&self) {
+        self.recording.store(false, Ordering::Relaxed);
+        let _ = self.commands.send(Command::Stop);
+    }
+
+    pub fn is_recording(&self) -> bool {
+        self.recording.load(Ordering::Relaxed)
     }
 
     pub fn is_finished(&self) -> bool {
@@ -93,24 +117,36 @@ impl Session {
             .map(|handle| handle.is_finished())
             .unwrap_or(true)
     }
-}
 
-impl Drop for Session {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+    pub fn shutdown(&mut self) {
+        let _ = self.commands.send(Command::Exit);
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
     }
 }
 
-fn run_worker<F>(config: &SessionConfig, stop: &AtomicBool, emit: &mut F) -> Result<()>
+impl Drop for Session {
+    fn drop(&mut self) {
+        let _ = self.commands.send(Command::Exit);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn worker<F>(
+    config: SessionConfig,
+    commands: Receiver<Command>,
+    recording: Arc<AtomicBool>,
+    emit: &mut F,
+) -> Result<()>
 where
     F: FnMut(Event),
 {
     emit(Event::Status("正在加载模型…".to_string()));
 
-    let store = Store::new(config.home.join("models"));
+    let store = Store::new(config.home.clone());
     let voiceprint = match &config.voiceprint {
         Some(path) => Some(Voiceprint::load(path)?),
         None => None,
@@ -123,21 +159,48 @@ where
         need_vad: true,
         need_speaker: voiceprint.is_some(),
     })?;
+    emit(Event::Ready);
 
-    let voiceprint2 = voiceprint.clone();
-    capture(
-        &engine,
-        config.device.as_deref(),
-        stop,
-        emit,
-        voiceprint2.as_ref(),
-        config.strictness,
-    )
+    loop {
+        let command = match commands.recv() {
+            Ok(command) => command,
+            Err(_) => break,
+        };
+        match command {
+            Command::Start => {
+                if recording.swap(true, Ordering::Relaxed) {
+                    continue;
+                }
+                let result = capture(
+                    &engine,
+                    config.device.as_deref(),
+                    &recording,
+                    emit,
+                    voiceprint.as_ref(),
+                    config.strictness,
+                    &config.dictionary,
+                );
+                recording.store(false, Ordering::Relaxed);
+                if let Err(error) = result {
+                    emit(Event::Error(format!("{error:#}")));
+                }
+                emit(Event::Stopped);
+            }
+            Command::Stop => {
+                recording.store(false, Ordering::Relaxed);
+            }
+            Command::Exit => break,
+        }
+    }
+
+    recording.store(false, Ordering::Relaxed);
+    Ok(())
 }
 
 pub fn run(engine: &Engine, device_name: Option<&str>) -> Result<()> {
-    let stop = AtomicBool::new(false);
+    let recording = AtomicBool::new(true);
     let mut emit = |event: Event| match event {
+        Event::Ready => {}
         Event::Status(message) => eprintln!("{message}"),
         Event::Partial(text) => print_partial(&text),
         Event::Final(text) => {
@@ -147,19 +210,29 @@ pub fn run(engine: &Engine, device_name: Option<&str>) -> Result<()> {
         Event::Error(message) => eprintln!("error: {message}"),
         Event::Stopped => {}
     };
-    capture(engine, device_name, &stop, &mut emit, None, GateThresholds {
-        threshold: 0.5,
-        continue_threshold: 0.4,
-    })
+    capture(
+        engine,
+        device_name,
+        &recording,
+        &mut emit,
+        None,
+        GateThresholds {
+            threshold: 0.5,
+            continue_threshold: 0.4,
+        },
+        &Dictionary::default(),
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn capture<F>(
     engine: &Engine,
     device_name: Option<&str>,
-    stop: &AtomicBool,
+    recording: &AtomicBool,
     emit: &mut F,
     voiceprint: Option<&Voiceprint>,
     strictness: GateThresholds,
+    dictionary: &Dictionary,
 ) -> Result<()>
 where
     F: FnMut(Event),
@@ -217,11 +290,7 @@ where
     let mut speaking = false;
     let mut printed_partial = false;
 
-    loop {
-        if stop.load(Ordering::Relaxed) {
-            break;
-        }
-
+    while recording.load(Ordering::Relaxed) {
         let raw = match receiver.recv_timeout(IDLE_TIMEOUT) {
             Ok(chunk) => chunk,
             Err(RecvTimeoutError::Timeout) => Vec::new(),
@@ -248,6 +317,7 @@ where
         if speaking && last_partial.elapsed() >= PARTIAL_INTERVAL {
             last_partial = Instant::now();
             if let Ok(text) = engine.transcribe_buffer(&partial_buffer, TARGET_RATE) {
+                let text = dictionary.correct(&text);
                 if !text.is_empty() {
                     emit(Event::Partial(text));
                     printed_partial = true;
@@ -265,7 +335,6 @@ where
                 continue;
             }
 
-            let mut chunk_text = String::new();
             let mut gate_rejected = false;
             if let Some(print) = voiceprint {
                 if let Some(extractor) = engine.extractor() {
@@ -280,24 +349,27 @@ where
                 }
             }
 
+            let mut text = String::new();
             if gate_rejected {
                 emit(Event::Status("声纹不匹配，已忽略这段".to_string()));
             } else {
-                chunk_text = engine.transcribe_buffer(&segment.samples, TARGET_RATE)?;
+                text = engine.transcribe_buffer(&segment.samples, TARGET_RATE)?;
+                text = dictionary.correct(&text);
             }
 
             if printed_partial {
                 emit(Event::Partial(String::new()));
                 printed_partial = false;
             }
-            if !chunk_text.is_empty() {
-                emit(Event::Final(chunk_text));
+            if !text.is_empty() {
+                emit(Event::Final(text));
             }
             partial_buffer.clear();
             speaking = false;
         }
     }
 
+    vad.reset();
     drop(stream);
     Ok(())
 }
@@ -359,10 +431,4 @@ where
         )
         .context("cannot open the microphone stream")?;
     Ok(stream)
-}
-
-pub fn drain(rx: &Receiver<Event>, out: &mut Vec<Event>) {
-    while let Ok(event) = rx.try_recv() {
-        out.push(event);
-    }
 }
