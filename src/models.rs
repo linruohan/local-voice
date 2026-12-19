@@ -79,6 +79,37 @@ pub const ASSETS: [Asset; 4] = [
     },
 ];
 
+fn migrate_legacy_home(home: &std::path::Path) {
+    if home.exists() {
+        return;
+    }
+    let Some(local) = std::env::var_os("LOCALAPPDATA") else {
+        return;
+    };
+    let legacy = PathBuf::from(local).join("local-voice");
+    if !legacy.is_dir() || legacy == home {
+        return;
+    }
+    if fs::rename(&legacy, home).is_ok() {
+        return;
+    }
+    let _ = copy_dir(&legacy, home);
+}
+
+fn copy_dir(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    fs::create_dir_all(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if entry.path().is_dir() {
+            copy_dir(&entry.path(), &target)?;
+        } else {
+            fs::copy(entry.path(), &target)?;
+        }
+    }
+    Ok(())
+}
+
 pub fn asset(role: Role) -> &'static Asset {
     ASSETS
         .iter()
@@ -114,11 +145,13 @@ impl Store {
                 return Ok(Self::new(PathBuf::from(value)));
             }
         }
-        let base = std::env::var_os("LOCALAPPDATA")
+        let base = std::env::var_os("APPDATA")
             .or_else(|| std::env::var_os("XDG_DATA_HOME"))
             .or_else(|| std::env::var_os("HOME"))
             .context("cannot determine a data directory; pass --home")?;
-        Ok(Self::new(PathBuf::from(base).join("local-voice")))
+        let home = PathBuf::from(base).join("local-voice");
+        migrate_legacy_home(&home);
+        Ok(Self::new(home))
     }
 
     pub fn home(&self) -> &Path {

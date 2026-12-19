@@ -1131,7 +1131,7 @@ impl VoiceApp {
     fn section_models(&mut self, ui: &mut Ui<'_>) {
         ui.card().p(16).gap(12).w_fill().children(|ui| {
             ui.field("模型目录")
-                .description("留空用默认 %LOCALAPPDATA%\\local-voice\\models")
+                .description("留空用默认 %APPDATA%\\local-voice\\models")
                 .children(|ui| {
                     if ui
                         .text_input(&mut self.settings.models_dir)

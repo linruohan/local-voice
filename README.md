@@ -74,7 +74,7 @@ local-voice mic [--device <name>] [--voiceprint <json>] [--strictness ...] [--ho
 local-voice chunk <wav>
 ```
 
-全局参数：`--home <dir>`（默认 `%LOCALAPPDATA%\local-voice`）、`--models-dir <dir>`（覆盖模型目录）、`--lib-dir <dir>`（默认 `./libs`，也认 `SHERPA_ONNX_LIB_DIR`）。
+全局参数：`--home <dir>`（默认 `%APPDATA%\local-voice`，也就是 `C:\Users\<你>\AppData\Roaming\local-voice`，模型、配置、词库、声纹、日志都在这里）、`--models-dir <dir>`（覆盖模型目录）、`--lib-dir <dir>`（默认 `./libs`，也认 `SHERPA_ONNX_LIB_DIR`）。
 
 `transcribe --json` 输出逐段结果，带每段的起止时间、语言、声纹分和被丢弃的秒数：
 
@@ -96,7 +96,7 @@ local-voice chunk <wav>
 识别结果出来后按词库做一次确定性的字符串替换，专治同音错词、专有名词被拆开这类问题。
 
 - 词条是「正确写法」，每种错法（variant）都指向它；匹配时**长错法优先**，ASCII 词按词边界判断，所以 `jsonx` 不会被 `json → JSON` 误伤，中文则按子串替换。
-- 词库存在 `%LOCALAPPDATA%\local-voice\dictionary.json`，`enabled` 关掉后原样透传。
+- 词库存在 `%APPDATA%\local-voice\dictionary.json`，`enabled` 关掉后原样透传。
 - 学习：把识别文本和改好的文本交给 `dict learn`（或界面上的「学习这处修改」），用字符级 LCS 对齐出替换段，只收「两边都有实义字符、长度 ≤ 12、互不包含」的片段，避免把整句改动学成垃圾词条。
 
 ```powershell
@@ -163,10 +163,10 @@ cargo run --bin local-voice-ui
 - **左右布局**：左边是固定导航（识别 / 按住说话 / 个人词库 / 声纹 / 模型 / 测试 / 关于），右边是当前分区的主视图，底部状态栏。听写只由按键触发，界面里没有开始按钮。
 - **声纹录入**：和 Cindy 一样给出 3 段朗读文字（「今天上午我先整理一下这周的工作安排…」等），每段最多 30 秒、≥2 秒，可重录；点「生成并保存声纹」后在后台跑 VAD 抽语音 → campplus 提特征 → 自一致校验 → 写 `voiceprint.json`，成功后自动打开声纹门控并把路径填好。
 - **设备列表**：麦克风和声纹录音都用 `cpal` 枚举出来的输入设备下拉框，默认「系统默认」，可刷新。
-- **模型目录**：可在界面里改成任意路径；启动时先在配置的目录（默认 `%LOCALAPPDATA%\local-voice\models`）找，缺哪个就点「下载缺失模型」从 HuggingFace 拉，下载过程显示百分比，**下载完自动整体 sha256 校验一遍**再刷新状态。
+- **模型目录**：可在界面里改成任意路径；启动时先在配置的目录（默认 `%APPDATA%\local-voice\models`）找，缺哪个就点「下载缺失模型」从 HuggingFace 拉，下载过程显示百分比，**下载完自动整体 sha256 校验一遍**再刷新状态。
 - 托盘菜单：打开设置 / 退出。关掉窗口只收起界面，程序继续留在托盘。
 - 设置改动即时写盘（`settings.json`），不点「保存设置」也不会丢。
-- 没有控制台可看，诊断写进 `%LOCALAPPDATA%\\local-voice\\app.log`：托盘就绪、按键注册、按键按下/抬起、录音开始/结束、错误。
+- 没有控制台可看，诊断写进 `%APPDATA%\\local-voice\\app.log`：托盘就绪、按键注册、按键按下/抬起、录音开始/结束、错误。
 
 听写在后台线程里跑：模型加载、麦克风采集（cpal）、VAD 断句、每 450ms 出一次草稿、句子结束后按声纹门控决定是否采纳，结果通过 channel + `Waker` 回到 UI 线程，界面不阻塞。
 
@@ -220,7 +220,8 @@ cargo test --bin local-voice-ui
 - 210s 长音频：VAD 断成 20 句，切窗 8 段，端到端 6.7s（约 31 倍实时）。
 - `cargo test`：12 个单元测试全过（切分、拼接、标签清理、重采样、余弦、ABI 尺寸）。
 - 桌面版：启动后只有托盘（`EnumWindows` 里仅 10×10 的托盘窗口，没有设置窗口），再次启动会单实例转发并弹出 930×690 设置页；截图 OCR 确认左侧 7 项导航（无「麦克风」）与右侧「识别」分区同时存在；`cargo test --bin local-voice-ui` 6 项全过（导航、分区切换、声纹录入、模型下载入口、词条落盘、保存设置）。
-- 后台按键：无窗口状态下按配置键，`app.log` 依次记录 `start capture` → `正在监听：Microphone ...（48000 Hz）` → `stop capture` → `capture stopped`；换成 `toggle` 模式后，第二次按下变成停止，只跑一个循环。\n- 光标话筒：按住按键时出现 20×20 窗口，位置 = 光标 + (16,16)（物理/逻辑像素按 DPI 换算），松开即消失；`PrintWindow` 采样到 313 个红色像素、中心是白色话筒图标。\n- 自动保存：把线程数改成 3 后不点保存，直接读 `settings.json` 已经是 `"threads": 3`。
+- 后台按键：无窗口状态下按配置键，`app.log` 依次记录 `start capture` → `正在监听：Microphone ...（48000 Hz）` → `stop capture` → `capture stopped`；换成 `toggle` 模式后，第二次按下变成停止，只跑一个循环。\n- 数据目录：默认从 `%LOCALAPPDATA%\\local-voice` 换成 `%APPDATA%\\local-voice`；首次启动时旧目录会被整体搬过去（同盘 rename，失败则递归复制），模型不用重新下载。
+- 光标话筒：按住按键时出现 20×20 窗口，位置 = 光标 + (16,16)（物理/逻辑像素按 DPI 换算），松开即消失；`PrintWindow` 采样到 313 个红色像素、中心是白色话筒图标。\n- 自动保存：把线程数改成 3 后不点保存，直接读 `settings.json` 已经是 `"threads": 3`。
 - 光标输出：`insert::type_text` 在记事本里输入 `hello 世界 123`，全选复制回来内容一致（12 个字符）；界面里识别完成会自动走这条路径（`type_at_cursor` 开关控制）。
 - 按住说话：`mic --hold-key F8` 里用合成 F8 按下/抬起验证——按下打印 `正在监听：Microphone ...（48000 Hz）`，松开打印 `[stopped]`；界面版同样在按下时打开麦克风。
 - HuggingFace：`models search` / `models files` 走通；`models download --source hf` 在全新目录下载 228 MB SenseVoice + 词表 + VAD（142 s），三个 sha256 全部校验通过，声纹模型按预期提示无镜像。
