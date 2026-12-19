@@ -834,8 +834,7 @@ impl VoiceApp {
                     self.model_problem = None;
                     self.status = "模型检测通过".to_string();
                 } else {
-                    self.model_problem =
-                        Some(format!("模型不完整或校验失败：{}", bad.join("，")));
+                    self.model_problem = Some(format!("模型不完整或校验失败：{}", bad.join("，")));
                     self.status = "模型检测失败".to_string();
                 }
             }
@@ -1284,7 +1283,6 @@ impl VoiceApp {
                 .muted();
         });
     }
-
 }
 
 fn cursor_position() -> (f32, f32) {
