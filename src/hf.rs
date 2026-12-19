@@ -105,10 +105,7 @@ pub fn resolve_url(repo: &str, file: &str) -> String {
         "{}/{}/resolve/main/{}",
         endpoint(),
         repo,
-        file.split('/')
-            .map(encode)
-            .collect::<Vec<_>>()
-            .join("/")
+        file.split('/').map(encode).collect::<Vec<_>>().join("/")
     )
 }
 
@@ -155,7 +152,14 @@ fn system_tls() -> Option<std::sync::Arc<rustls::ClientConfig>> {
 }
 
 fn proxy_from_env() -> Option<String> {
-    for name in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"] {
+    for name in [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ] {
         if let Ok(value) = std::env::var(name) {
             let value = value.trim();
             if !value.is_empty() {
@@ -167,7 +171,8 @@ fn proxy_from_env() -> Option<String> {
 }
 
 fn get(url: &str) -> Result<String> {
-    let response = agent().get(url)
+    let response = agent()
+        .get(url)
         .set("User-Agent", "local-voice")
         .call()
         .with_context(|| format!("request failed: {url}"))?;

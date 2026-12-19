@@ -151,7 +151,7 @@ pub fn normalize_language(language: &str) -> Option<String> {
         return None;
     }
     let head = value
-        .split(|c| c == '-' || c == '_')
+        .split(['-', '_'])
         .next()
         .unwrap_or("")
         .to_string();

@@ -199,7 +199,11 @@ impl Dictionary {
                 continue;
             }
             if self.add_variant(&change.to, &change.from) {
-                if let Some(entry) = self.entries.iter_mut().find(|entry| entry.term == change.to) {
+                if let Some(entry) = self
+                    .entries
+                    .iter_mut()
+                    .find(|entry| entry.term == change.to)
+                {
                     entry.hits += 1;
                 }
                 applied.push(change);
@@ -218,7 +222,9 @@ fn before(source: &[char], index: usize) -> Option<char> {
 }
 
 fn is_word_char(value: Option<char>) -> bool {
-    value.map(|ch| ch.is_alphanumeric() || ch == '_').unwrap_or(false)
+    value
+        .map(|ch| ch.is_alphanumeric() || ch == '_')
+        .unwrap_or(false)
 }
 
 fn is_learnable(change: &Change) -> bool {
@@ -236,11 +242,7 @@ fn is_learnable(change: &Change) -> bool {
     if change.to.contains(&change.from) || change.from.contains(&change.to) {
         return false;
     }
-    let informative = |value: &[char]| {
-        value
-            .iter()
-            .any(|ch| ch.is_alphanumeric() || is_cjk(*ch))
-    };
+    let informative = |value: &[char]| value.iter().any(|ch| ch.is_alphanumeric() || is_cjk(*ch));
     informative(&from) && informative(&to)
 }
 

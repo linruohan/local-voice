@@ -128,8 +128,7 @@ pub struct SpeechSegment {
     pub n: i32,
 }
 
-type FnCreateRecognizer =
-    unsafe extern "C" fn(config: *const RecognizerConfig) -> *const c_void;
+type FnCreateRecognizer = unsafe extern "C" fn(config: *const RecognizerConfig) -> *const c_void;
 type FnDestroyRecognizer = unsafe extern "C" fn(recognizer: *const c_void);
 type FnCreateOfflineStream = unsafe extern "C" fn(recognizer: *const c_void) -> *const c_void;
 type FnDestroyOfflineStream = unsafe extern "C" fn(stream: *const c_void);
@@ -139,7 +138,8 @@ type FnDecodeOfflineStream = unsafe extern "C" fn(recognizer: *const c_void, str
 type FnGetOfflineStreamResult = unsafe extern "C" fn(stream: *const c_void) -> *const c_void;
 type FnDestroyOfflineRecognizerResult = unsafe extern "C" fn(result: *const c_void);
 
-type FnCreateVad = unsafe extern "C" fn(config: *const VadConfig, buffer_seconds: f32) -> *const c_void;
+type FnCreateVad =
+    unsafe extern "C" fn(config: *const VadConfig, buffer_seconds: f32) -> *const c_void;
 type FnDestroyVad = unsafe extern "C" fn(vad: *const c_void);
 type FnVadAccept = unsafe extern "C" fn(vad: *const c_void, samples: *const f32, n: i32);
 type FnVadEmpty = unsafe extern "C" fn(vad: *const c_void) -> i32;
@@ -154,7 +154,8 @@ type FnCreateExtractor = unsafe extern "C" fn(config: *const SpeakerConfig) -> *
 type FnDestroyExtractor = unsafe extern "C" fn(extractor: *const c_void);
 type FnExtractorDim = unsafe extern "C" fn(extractor: *const c_void) -> i32;
 type FnExtractorStream = unsafe extern "C" fn(extractor: *const c_void) -> *const c_void;
-type FnExtractorReady = unsafe extern "C" fn(extractor: *const c_void, stream: *const c_void) -> i32;
+type FnExtractorReady =
+    unsafe extern "C" fn(extractor: *const c_void, stream: *const c_void) -> i32;
 type FnExtractorCompute =
     unsafe extern "C" fn(extractor: *const c_void, stream: *const c_void) -> *const f32;
 type FnDestroyEmbedding = unsafe extern "C" fn(embedding: *const f32);
@@ -305,7 +306,9 @@ impl Sherpa {
                 .get::<FnGetOfflineStreamResult>(b"SherpaOnnxGetOfflineStreamResult\0")
                 .context("symbol SherpaOnnxGetOfflineStreamResult missing")?;
             let destroy_result = *lib
-                .get::<FnDestroyOfflineRecognizerResult>(b"SherpaOnnxDestroyOfflineRecognizerResult\0")
+                .get::<FnDestroyOfflineRecognizerResult>(
+                    b"SherpaOnnxDestroyOfflineRecognizerResult\0",
+                )
                 .context("symbol SherpaOnnxDestroyOfflineRecognizerResult missing")?;
             let create_vad = *lib
                 .get::<FnCreateVad>(b"SherpaOnnxCreateVoiceActivityDetector\0")
@@ -448,10 +451,7 @@ impl Recognizer {
         config.set_i32(MODEL_NUM_THREADS_OFFSET, num_threads.max(1));
         config.set_i32(MODEL_DEBUG_OFFSET, 0);
         config.set_ptr(MODEL_PROVIDER_OFFSET, provider_c.as_ptr());
-        config.set_ptr(
-            SENSE_VOICE_MODEL_OFFSET,
-            model_c.as_ptr(),
-        );
+        config.set_ptr(SENSE_VOICE_MODEL_OFFSET, model_c.as_ptr());
         config.set_ptr(
             SENSE_VOICE_LANGUAGE_OFFSET,
             language_c
@@ -461,7 +461,6 @@ impl Recognizer {
         );
         config.set_i32(SENSE_VOICE_ITN_OFFSET, 1);
         config.set_ptr(DECODING_METHOD_OFFSET, decoding_c.as_ptr());
-
 
         let ptr = unsafe { (sherpa.create_recognizer)(&config) };
         if ptr.is_null() {
@@ -492,12 +491,7 @@ impl Recognizer {
         }
 
         unsafe {
-            (self.sherpa.accept)(
-                stream,
-                sample_rate,
-                samples.as_ptr(),
-                samples.len() as i32,
-            );
+            (self.sherpa.accept)(stream, sample_rate, samples.as_ptr(), samples.len() as i32);
             (self.sherpa.decode)(self.ptr, stream);
 
             let raw = (self.sherpa.get_result)(stream);
@@ -587,7 +581,10 @@ impl Vad {
 
         let ptr = unsafe { (sherpa.create_vad)(&config, buffer_seconds) };
         if ptr.is_null() {
-            bail!("failed to create voice activity detector ({})", model.display());
+            bail!(
+                "failed to create voice activity detector ({})",
+                model.display()
+            );
         }
 
         Ok(Self {
@@ -700,7 +697,12 @@ impl SpeakerExtractor {
             if stream.is_null() {
                 return None;
             }
-            (self.sherpa.online_accept)(stream, SAMPLE_RATE, samples.as_ptr(), samples.len() as i32);
+            (self.sherpa.online_accept)(
+                stream,
+                SAMPLE_RATE,
+                samples.as_ptr(),
+                samples.len() as i32,
+            );
             (self.sherpa.online_finished)(stream);
 
             let ready = (self.sherpa.extractor_ready)(self.ptr, stream) != 0;

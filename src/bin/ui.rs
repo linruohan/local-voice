@@ -13,6 +13,7 @@ use local_voice::dictionary::Dictionary;
 use local_voice::enroll::{self, Recorder};
 use local_voice::gate::Voiceprint;
 use local_voice::hotkey::{HoldEvent, HoldListener, KeySpec};
+use local_voice::insert;
 use local_voice::mic::{Event, Session, SessionConfig};
 use local_voice::models::Store;
 use local_voice::pipeline::{Engine, EngineOptions};
@@ -95,6 +96,7 @@ struct VoiceApp {
     hotkey_events: Option<Receiver<HoldEvent>>,
     hotkey_name: Option<String>,
     recording: bool,
+    mic_source: bool,
     ready: bool,
     partial: String,
     last: String,
@@ -149,6 +151,7 @@ impl VoiceApp {
             hotkey_events: None,
             hotkey_name: None,
             recording: false,
+            mic_source: false,
             ready: false,
             partial: String::new(),
             last: String::new(),
@@ -238,6 +241,7 @@ impl VoiceApp {
         });
         self.session = Some(Arc::new(session));
         self.receiver = Some(receiver);
+        self.mic_source = true;
         self.ready = false;
         self.status = "正在加载模型…".to_string();
     }
@@ -259,7 +263,7 @@ impl VoiceApp {
     }
 
     fn press(&mut self) {
-        log_line(&self.home, "key down");
+        log_line(&self.home, "start capture");
         self.ensure_session();
         let Some(session) = &self.session else {
             return;
@@ -274,7 +278,7 @@ impl VoiceApp {
     }
 
     fn release(&mut self) {
-        log_line(&self.home, "key up");
+        log_line(&self.home, "stop capture");
         if let Some(session) = &self.session {
             session.release();
         }
@@ -344,6 +348,12 @@ impl VoiceApp {
                 }
                 Event::Partial(text) => self.partial = text,
                 Event::Final(text) => {
+                    if self.mic_source && self.settings.type_at_cursor && !text.is_empty() {
+                        if let Err(error) = insert::type_text(&text) {
+                            log_line(&self.home, &format!("typing failed: {error:#}"));
+                            self.status = format!("无法输入到光标：{error}");
+                        }
+                    }
                     if !text.is_empty() {
                         if self.last.is_empty() {
                             self.last = text.clone();
@@ -420,7 +430,8 @@ impl VoiceApp {
         if self.downloading {
             return;
         }
-        let store = Store::with_models_dir(self.home.clone(), self.store.models_dir().to_path_buf());
+        let store =
+            Store::with_models_dir(self.home.clone(), self.store.models_dir().to_path_buf());
         let (sender, receiver) = mpsc::channel();
         let waker = self.waker.clone();
         let sender2 = sender.clone();
@@ -469,7 +480,8 @@ impl VoiceApp {
         }
         let (sender, receiver) = mpsc::channel();
         let waker = self.waker.clone();
-        let store = Store::with_models_dir(self.home.clone(), self.store.models_dir().to_path_buf());
+        let store =
+            Store::with_models_dir(self.home.clone(), self.store.models_dir().to_path_buf());
         let lib_dir = self.lib_dir.clone();
         let clips = self.clips.clone();
         let output = PathBuf::from(self.settings.voiceprint_path.trim());
@@ -485,7 +497,9 @@ impl VoiceApp {
         std::thread::spawn(move || {
             let message = match enroll::build_voiceprint(&store, lib_dir.as_deref(), &clips) {
                 Ok(result) => match result.voiceprint.save(&output) {
-                    Ok(()) => EnrollMsg::Done(output, result.voiceprint.dim, result.voiceprint.clips),
+                    Ok(()) => {
+                        EnrollMsg::Done(output, result.voiceprint.dim, result.voiceprint.clips)
+                    }
                     Err(error) => EnrollMsg::Failed(format!("{error:#}")),
                 },
                 Err(error) => EnrollMsg::Failed(format!("{error:#}")),
@@ -554,29 +568,25 @@ impl App for VoiceApp {
 
         ui.column().fill().children(|ui| {
             ui.row().fill().children(|ui| {
-                ui.column()
-                    .w(190)
-                    .p(12)
-                    .gap(2)
-                    .children(|ui| {
-                        ui.heading("本地语音输入").text_sm();
-                        ui.text("SenseVoice · 全本地").muted();
-                        ui.separator();
-                        let mut chosen = self.section;
-                        for section in Section::ALL {
-                            ui.sidebar_item(&mut chosen, section, section.label());
-                        }
-                        self.section = chosen;
-                        ui.spacer();
-                        if let Some(version) = &self.sherpa_version {
-                            ui.text(format!("sherpa {version}")).muted().text_sm();
-                        }
-                        if self.ready {
-                            ui.badge("就绪").success();
-                        } else {
-                            ui.badge("未就绪");
-                        }
-                    });
+                ui.column().w(190).p(12).gap(2).children(|ui| {
+                    ui.heading("本地语音输入").text_sm();
+                    ui.text("SenseVoice · 全本地").muted();
+                    ui.separator();
+                    let mut chosen = self.section;
+                    for section in Section::ALL {
+                        ui.sidebar_item(&mut chosen, section, section.label());
+                    }
+                    self.section = chosen;
+                    ui.spacer();
+                    if let Some(version) = &self.sherpa_version {
+                        ui.text(format!("sherpa {version}")).muted().text_sm();
+                    }
+                    if self.ready {
+                        ui.badge("就绪").success();
+                    } else {
+                        ui.badge("未就绪");
+                    }
+                });
 
                 ui.column().fill().children(|ui| {
                     ui.row().p(16).gap(10).w_fill().children(|ui| {
@@ -594,16 +604,20 @@ impl App for VoiceApp {
                         }
                     });
                     ui.separator();
-                    ui.scroll().h_fill().p(20).gap(14).children(|ui| match self.section {
-                        Section::Recognition => self.section_recognition(ui),
-                        Section::HoldKey => self.section_hold(ui),
-                        Section::Dictionary => self.section_dictionary(ui),
-                        Section::Voiceprint => self.section_voiceprint(ui),
-                        Section::Microphone => self.section_microphone(ui),
-                        Section::Models => self.section_models(ui),
-                        Section::Test => self.section_test(ui),
-                        Section::About => self.section_about(ui),
-                    });
+                    ui.scroll()
+                        .h_fill()
+                        .p(20)
+                        .gap(14)
+                        .children(|ui| match self.section {
+                            Section::Recognition => self.section_recognition(ui),
+                            Section::HoldKey => self.section_hold(ui),
+                            Section::Dictionary => self.section_dictionary(ui),
+                            Section::Voiceprint => self.section_voiceprint(ui),
+                            Section::Microphone => self.section_microphone(ui),
+                            Section::Models => self.section_models(ui),
+                            Section::Test => self.section_test(ui),
+                            Section::About => self.section_about(ui),
+                        });
                     ui.separator();
                     self.status_bar(ui);
                 });
@@ -655,10 +669,30 @@ impl App for VoiceApp {
             while let Ok(event) = receiver.try_recv() {
                 held.push(event);
             }
+            let toggling = self.settings.trigger_mode == "toggle";
             for event in held {
                 match event {
-                    HoldEvent::Down => self.press(),
-                    HoldEvent::Up => self.release(),
+                    HoldEvent::Down => {
+                        if toggling {
+                            let running = self
+                                .session
+                                .as_ref()
+                                .map(|session| session.is_recording())
+                                .unwrap_or(false);
+                            if running {
+                                self.release();
+                            } else {
+                                self.press();
+                            }
+                        } else {
+                            self.press();
+                        }
+                    }
+                    HoldEvent::Up => {
+                        if !toggling {
+                            self.release();
+                        }
+                    }
                 }
             }
         }
@@ -755,18 +789,32 @@ impl VoiceApp {
 
     fn section_hold(&mut self, ui: &mut Ui<'_>) {
         ui.card().p(16).gap(12).w_fill().children(|ui| {
-            ui.text("按下开始录音，松开立刻停止；按键全局生效，不用切窗口。")
+            ui.text("按键全局生效，任意窗口都能用。")
                 .muted();
             ui.form().children(|ui| {
                 ui.field("启用").children(|ui| {
                     if ui
-                        .switch(&mut self.settings.hold_to_talk, "按住说话")
+                        .switch(&mut self.settings.hold_to_talk, "按键触发听写")
                         .changed()
                     {
                         self.saved = false;
                         self.reset_hotkey();
                     }
                 });
+                ui.field("触发方式")
+                    .description("按住：按下说话、松开立刻识别；按一下：按一次开始，再按一次停止并识别")
+                    .children(|ui| {
+                        let changed = ui
+                            .segmented(&mut self.settings.trigger_mode)
+                            .children(|group| {
+                                group.item("hold".to_string(), "按住说话");
+                                group.item("toggle".to_string(), "按一下开关");
+                            });
+                        if changed {
+                            self.saved = false;
+                            self.reset_hotkey();
+                        }
+                    });
                 ui.field("按键")
                     .description("F1–F24、Ctrl、Alt、Shift、Space、CapsLock 或单个字母")
                     .children(|ui| {
@@ -779,13 +827,28 @@ impl VoiceApp {
                             self.reset_hotkey();
                         }
                     });
+                ui.field("输出")
+                    .description("识别完成后把文字输入到当前光标位置")
+                    .children(|ui| {
+                        if ui
+                            .switch(&mut self.settings.type_at_cursor, "输入到光标位置")
+                            .changed()
+                        {
+                            self.saved = false;
+                        }
+                    });
             });
             let label = self
                 .hotkey_name
                 .clone()
                 .unwrap_or_else(|| self.settings.hold_key.clone());
+            let mode = if self.settings.trigger_mode == "toggle" {
+                "按一下开关"
+            } else {
+                "按住说话"
+            };
             if self.hotkey.is_some() {
-                ui.text(format!("当前按键：{label}（已生效）"));
+                ui.text(format!("当前按键：{label}（{mode}，已生效）"));
             } else {
                 ui.text("按键尚未生效，检查按键名或保存设置").muted();
             }
@@ -806,7 +869,10 @@ impl VoiceApp {
             ui.text("把「杰森」改成「JSON」这类同音错词，识别后就地替换。")
                 .muted();
             ui.row().gap(16).children(|ui| {
-                if ui.switch(&mut self.dictionary.enabled, "启用纠偏").changed() {
+                if ui
+                    .switch(&mut self.dictionary.enabled, "启用纠偏")
+                    .changed()
+                {
                     self.save_dictionary();
                 }
                 if ui
@@ -818,7 +884,8 @@ impl VoiceApp {
             });
 
             ui.row().gap(8).w_fill().children(|ui| {
-                ui.text_input(&mut self.new_term).placeholder("词条，如 JSON");
+                ui.text_input(&mut self.new_term)
+                    .placeholder("词条，如 JSON");
                 ui.text_input(&mut self.new_variant)
                     .placeholder("常见错法，如 杰森（可留空）");
                 if ui.button("添加").clicked() {
@@ -865,7 +932,8 @@ impl VoiceApp {
             }
 
             ui.separator();
-            ui.text("错词纠偏：改好下面的文本，让词库记住这处差别").muted();
+            ui.text("错词纠偏：改好下面的文本，让词库记住这处差别")
+                .muted();
             ui.text_input(&mut self.corrected).w_fill();
             ui.row().gap(8).children(|ui| {
                 if ui.button("学习这处修改").clicked() {
@@ -895,9 +963,10 @@ impl VoiceApp {
             ui.switch(&mut self.settings.use_voiceprint, "启用声纹门控");
 
             ui.row().gap(8).w_fill().children(|ui| {
-                let options: Vec<(String, String)> = std::iter::once(("".to_string(), "系统默认".to_string()))
-                    .chain(self.devices.iter().map(|name| (name.clone(), name.clone())))
-                    .collect();
+                let options: Vec<(String, String)> =
+                    std::iter::once(("".to_string(), "系统默认".to_string()))
+                        .chain(self.devices.iter().map(|name| (name.clone(), name.clone())))
+                        .collect();
                 if ui.select(&mut self.settings.device, &options).changed() {
                     self.saved = false;
                 }
@@ -956,10 +1025,19 @@ impl VoiceApp {
 
             ui.row().gap(8).children(|ui| {
                 let ready = self.clips.len() == 3 && !self.enrolling;
-                if ui.button("生成并保存声纹").primary().disabled(!ready).clicked() {
+                if ui
+                    .button("生成并保存声纹")
+                    .primary()
+                    .disabled(!ready)
+                    .clicked()
+                {
                     self.start_enrollment();
                 }
-                if ui.button("清空录制").disabled(self.clips.is_empty()).clicked() {
+                if ui
+                    .button("清空录制")
+                    .disabled(self.clips.is_empty())
+                    .clicked()
+                {
                     self.clips.clear();
                     self.status = "已清空录制".to_string();
                 }
@@ -1012,7 +1090,8 @@ impl VoiceApp {
                         self.saved = false;
                     }
                 });
-            ui.text(self.store.models_dir().display().to_string()).muted();
+            ui.text(self.store.models_dir().display().to_string())
+                .muted();
 
             for (file, installed) in &self.models {
                 ui.row().gap(8).w_fill().children(|ui| {
@@ -1076,8 +1155,10 @@ impl VoiceApp {
         ui.card().p(16).gap(8).w_fill().children(|ui| {
             ui.text("全部在本机运行：SenseVoice-small int8 + silero VAD + 3D-Speaker 声纹。")
                 .muted();
-            ui.text(format!("配置目录：{}", self.home.display())).muted();
-            ui.text(format!("模型目录：{}", self.store.models_dir().display())).muted();
+            ui.text(format!("配置目录：{}", self.home.display()))
+                .muted();
+            ui.text(format!("模型目录：{}", self.store.models_dir().display()))
+                .muted();
             if let Some(version) = &self.sherpa_version {
                 ui.text(format!("sherpa-onnx {version}")).muted();
             }
@@ -1094,7 +1175,8 @@ impl VoiceApp {
         }
         let (sender, receiver) = mpsc::channel();
         let waker = self.waker.clone();
-        let store = Store::with_models_dir(self.home.clone(), self.store.models_dir().to_path_buf());
+        let store =
+            Store::with_models_dir(self.home.clone(), self.store.models_dir().to_path_buf());
         let language = self.settings.language_hint();
         let threads = self.settings.threads.max(1);
         let lib_dir = self.lib_dir.clone();
@@ -1149,6 +1231,7 @@ impl VoiceApp {
         });
 
         self.receiver = Some(receiver);
+        self.mic_source = false;
         self.partial.clear();
     }
 }
@@ -1181,7 +1264,7 @@ fn mic_icon() -> Bitmap {
             let fy = y as f32;
             let mut alpha = 0.0f32;
 
-            let capsule = fy >= 4.0 && fy <= 18.0 && (fx - 15.5).abs() <= 4.0;
+            let capsule = (4.0..=18.0).contains(&fy) && (fx - 15.5).abs() <= 4.0;
             if capsule {
                 alpha = 1.0;
             }
@@ -1195,8 +1278,8 @@ fn mic_icon() -> Bitmap {
                 alpha = 1.0;
             }
 
-            let stem = (fx - 15.5).abs() <= 1.0 && fy >= 25.0 && fy <= 28.0;
-            let base = (fx - 15.5).abs() <= 5.0 && fy >= 28.0 && fy <= 29.2;
+            let stem = (fx - 15.5).abs() <= 1.0 && (25.0..=28.0).contains(&fy);
+            let base = (fx - 15.5).abs() <= 5.0 && (28.0..=29.2).contains(&fy);
             if stem || base {
                 alpha = 1.0;
             }
@@ -1290,6 +1373,24 @@ mod tests {
         harness.frame();
         assert!(harness.find(Role::Button, "下载缺失模型").is_some());
         assert!(harness.find(Role::TextInput, "模型目录").is_some());
+    }
+
+    #[test]
+    fn trigger_mode_and_cursor_output_are_configured() {
+        let home = temp_home("trigger");
+        let mut harness = Harness::with(
+            Setup::new().size(920, 700),
+            VoiceApp::new(home.clone(), None),
+        );
+        harness.app.section = Section::HoldKey;
+        harness.frame();
+        assert!(harness.find(Role::Switch, "按键触发听写").is_some());
+        assert!(harness.find(Role::Switch, "输入到光标位置").is_some());
+        harness.app.settings.trigger_mode = "toggle".to_string();
+        harness.click(Role::Button, "保存设置");
+        let text = std::fs::read_to_string(settings_path(&home)).unwrap_or_default();
+        assert!(text.contains("\"trigger_mode\": \"toggle\""));
+        assert!(text.contains("\"type_at_cursor\": true"));
     }
 
     #[test]

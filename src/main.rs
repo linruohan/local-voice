@@ -84,6 +84,8 @@ enum Command {
         threads: Option<i32>,
         #[arg(long)]
         hold_key: Option<String>,
+        #[arg(long, default_value = "hold", value_name = "hold|toggle")]
+        trigger: String,
     },
     Chunk {
         wav: PathBuf,
@@ -202,6 +204,7 @@ fn run() -> Result<()> {
             strictness,
             threads,
             hold_key,
+            trigger,
         } => mic_mode(
             &store,
             cli.lib_dir.as_deref(),
@@ -211,6 +214,7 @@ fn run() -> Result<()> {
             &strictness,
             threads.unwrap_or_else(default_threads),
             hold_key,
+            &trigger,
         ),
         Command::Chunk { wav } => chunk_report(&wav),
     }
@@ -269,7 +273,9 @@ fn doctor(store: &Store, lib_dir: Option<&Path>, json: bool) -> Result<()> {
     }
     println!(
         "sherpa      {}",
-        version.clone().unwrap_or_else(|| "<unavailable>".to_string())
+        version
+            .clone()
+            .unwrap_or_else(|| "<unavailable>".to_string())
     );
     println!(
         "abi         {}",
@@ -343,7 +349,9 @@ fn models(store: &Store, command: ModelsCommand) -> Result<()> {
         ModelsCommand::Import { dir } => {
             let imported = store.import_dir(&dir)?;
             if imported.is_empty() {
-                println!("nothing to import; every asset is already installed or no checksum matched");
+                println!(
+                    "nothing to import; every asset is already installed or no checksum matched"
+                );
             } else {
                 for line in imported {
                     println!("imported {line}");
@@ -422,7 +430,10 @@ fn models(store: &Store, command: ModelsCommand) -> Result<()> {
                 println!("no HuggingFace model matched {query}");
                 return Ok(());
             }
-            println!("{:<58} {:>10} {:>7}  {}", "repo", "downloads", "likes", "task");
+            println!(
+                "{:<58} {:>10} {:>7}  task",
+                "repo", "downloads", "likes"
+            );
             for model in results {
                 println!(
                     "{:<58} {:>10} {:>7}  {}",
@@ -444,11 +455,7 @@ fn models(store: &Store, command: ModelsCommand) -> Result<()> {
             }
             Ok(())
         }
-        ModelsCommand::Pull {
-            repo,
-            file,
-            sha256,
-        } => {
+        ModelsCommand::Pull { repo, file, sha256 } => {
             let mut current = String::new();
             let path = store.pull(&repo, &file, sha256.as_deref(), |name, done, total| {
                 if current != name {
@@ -669,6 +676,7 @@ fn mic_mode(
     strictness: &str,
     threads: i32,
     hold_key: Option<String>,
+    trigger: &str,
 ) -> Result<()> {
     let limits = thresholds(strictness)?;
     let normalized = chunker::normalize_language(language);
@@ -687,30 +695,61 @@ fn mic_mode(
         None => None,
     };
 
-    let session = std::sync::Arc::new(Session::start(config, spec.is_none(), |event| match event {
-        Event::Ready => eprintln!("ready"),
-        Event::Status(message) => eprintln!("{message}"),
-        Event::Partial(text) => eprint!("\r{text:<80}"),
-        Event::Final(text) => {
-            eprint!("\r{:<80}\r", "");
-            println!("{text}");
-        }
-        Event::Error(message) => eprintln!("error: {message}"),
-        Event::Stopped => eprintln!("[stopped]"),
-    }));
+    let session = std::sync::Arc::new(Session::start(
+        config,
+        spec.is_none(),
+        |event| match event {
+            Event::Ready => eprintln!("ready"),
+            Event::Status(message) => eprintln!("{message}"),
+            Event::Partial(text) => eprint!("\r{text:<80}"),
+            Event::Final(text) => {
+                eprint!("\r{:<80}\r", "");
+                println!("{text}");
+            }
+            Event::Error(message) => eprintln!("error: {message}"),
+            Event::Stopped => eprintln!("[stopped]"),
+        },
+    ));
+
+    let toggling = match trigger.trim().to_ascii_lowercase().as_str() {
+        "toggle" => true,
+        "hold" | "" => false,
+        other => bail!("unknown trigger mode {other}; use hold or toggle"),
+    };
 
     let mut listener = None;
     match spec {
         Some(spec) => {
             let pressed = std::sync::Arc::clone(&session);
             listener = Some(HoldListener::start(spec, move |event| match event {
-                HoldEvent::Down => pressed.press(),
-                HoldEvent::Up => pressed.release(),
+                HoldEvent::Down => {
+                    if toggling {
+                        if pressed.is_recording() {
+                            pressed.release();
+                        } else {
+                            pressed.press();
+                        }
+                    } else {
+                        pressed.press();
+                    }
+                }
+                HoldEvent::Up => {
+                    if !toggling {
+                        pressed.release();
+                    }
+                }
             })?);
-            println!(
-                "hold {} to talk, release to stop, Ctrl+C to quit",
-                spec.label()
-            );
+            if toggling {
+                println!(
+                    "press {} to start, press again to stop, Ctrl+C to quit",
+                    spec.label()
+                );
+            } else {
+                println!(
+                    "hold {} to talk, release to stop, Ctrl+C to quit",
+                    spec.label()
+                );
+            }
         }
         None => println!("listening, Ctrl+C to quit"),
     }

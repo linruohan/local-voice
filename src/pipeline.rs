@@ -56,13 +56,8 @@ impl Engine {
 
         let model = options.store.require(Role::AsrModel)?;
         let tokens = options.store.require(Role::AsrTokens)?;
-        let recognizer = Recognizer::new(
-            &sherpa,
-            &model,
-            &tokens,
-            options.language,
-            options.threads,
-        )?;
+        let recognizer =
+            Recognizer::new(&sherpa, &model, &tokens, options.language, options.threads)?;
 
         let vad = if options.need_vad || options.need_speaker {
             let path = options.store.require(Role::Vad)?;

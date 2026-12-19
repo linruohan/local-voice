@@ -153,11 +153,10 @@ impl HoldListener {
                                         if !PRESSED.swap(true, Ordering::Relaxed) {
                                             callback(HoldEvent::Down);
                                         }
-                                    } else if message == WM_KEYUP || message == WM_SYSKEYUP {
-                                        if PRESSED.swap(false, Ordering::Relaxed) {
+                                    } else if (message == WM_KEYUP || message == WM_SYSKEYUP)
+                                        && PRESSED.swap(false, Ordering::Relaxed) {
                                             callback(HoldEvent::Up);
                                         }
-                                    }
                                 }
                             }
                         }

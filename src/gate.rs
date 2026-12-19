@@ -155,9 +155,9 @@ pub fn build_enrollment(
                 ENROLLMENT_MAX_CLIP_SECONDS
             );
         }
-        let embedding = extractor
-            .embed(clip)
-            .with_context(|| format!("cannot compute a speaker embedding for clip {}", index + 1))?;
+        let embedding = extractor.embed(clip).with_context(|| {
+            format!("cannot compute a speaker embedding for clip {}", index + 1)
+        })?;
         if embedding.is_empty() {
             bail!("clip {} produced an empty embedding", index + 1);
         }

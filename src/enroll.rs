@@ -97,7 +97,9 @@ impl Recorder {
     pub fn stop(&mut self) -> Result<Vec<f32>> {
         self.stop.store(true, Ordering::Relaxed);
         match self.handle.take() {
-            Some(handle) => handle.join().unwrap_or_else(|_| Err(anyhow::anyhow!("recording thread panicked"))),
+            Some(handle) => handle
+                .join()
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("recording thread panicked"))),
             None => Ok(Vec::new()),
         }
     }

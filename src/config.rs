@@ -20,6 +20,8 @@ pub struct Settings {
     pub wav_path: String,
     pub hold_key: String,
     pub hold_to_talk: bool,
+    pub trigger_mode: String,
+    pub type_at_cursor: bool,
     pub models_dir: String,
 }
 
@@ -36,6 +38,8 @@ impl Default for Settings {
             wav_path: String::new(),
             hold_key: "F8".to_string(),
             hold_to_talk: true,
+            trigger_mode: "hold".to_string(),
+            type_at_cursor: true,
             models_dir: String::new(),
         }
     }
@@ -98,10 +102,7 @@ impl Settings {
 
     pub fn clamp(&mut self) {
         self.threads = self.threads.clamp(1, 8);
-        if !matches!(
-            self.strictness.as_str(),
-            "relaxed" | "standard" | "strict"
-        ) {
+        if !matches!(self.strictness.as_str(), "relaxed" | "standard" | "strict") {
             self.strictness = "standard".to_string();
         }
     }

@@ -1,9 +1,9 @@
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::io::Write;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
@@ -114,6 +114,7 @@ impl Session {
     pub fn is_recording(&self) -> bool {
         self.recording.load(Ordering::Relaxed)
     }
+
 
     pub fn is_finished(&self) -> bool {
         self.handle
@@ -271,9 +272,15 @@ where
     let error_sender = sender.clone();
 
     let stream = match sample_format {
-        cpal::SampleFormat::F32 => build_stream::<f32>(&device, &config, channels, sender, error_sender)?,
-        cpal::SampleFormat::I16 => build_stream::<i16>(&device, &config, channels, sender, error_sender)?,
-        cpal::SampleFormat::U16 => build_stream::<u16>(&device, &config, channels, sender, error_sender)?,
+        cpal::SampleFormat::F32 => {
+            build_stream::<f32>(&device, &config, channels, sender, error_sender)?
+        }
+        cpal::SampleFormat::I16 => {
+            build_stream::<i16>(&device, &config, channels, sender, error_sender)?
+        }
+        cpal::SampleFormat::U16 => {
+            build_stream::<u16>(&device, &config, channels, sender, error_sender)?
+        }
         other => bail!("unsupported input sample format {other:?}"),
     };
 

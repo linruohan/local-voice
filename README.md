@@ -70,7 +70,7 @@ local-voice dict correct "<text>"
 local-voice transcribe <wav> [--language auto|zh|en|ja|ko|yue] [--json] [--no-vad] [--no-dict]
                            [--voiceprint <json>] [--strictness relaxed|standard|strict]
 local-voice enroll --out <json> <clip1.wav> <clip2.wav> <clip3.wav>
-local-voice mic [--device <name>] [--voiceprint <json>] [--strictness ...] [--hold-key F8]
+local-voice mic [--device <name>] [--voiceprint <json>] [--strictness ...] [--hold-key F8] [--trigger hold|toggle]
 local-voice chunk <wav>
 ```
 
@@ -108,14 +108,25 @@ local-voice dict list
 
 界面里还能看到词条列表、逐条删除、开关「启用纠偏 / 自动学习」，以及「按词库重写」把当前结果重新过一遍词库。
 
-## 按住说话
+## 按键触发与光标输出
 
-默认按住 **F8** 说话，松开立刻停止；按键全局生效，任意窗口都行。按键可以在设置页里改（`hold_key`），支持 F1–F24、Ctrl/Alt/Shift 的左右键、Space、CapsLock、Insert，或单个字母/数字。
+两种触发方式，设置页「按住说话」里切换：
 
-- Windows 上用的是 `WH_KEYBOARD_LL` 全局低级键盘钩子（`src/hotkey.rs`），能拿到按下和抬起两个事件；`GlobalShortcuts` 那类注册热键只有按下、没有抬起，做不到「按住说话」。
-- 模型常驻：会话线程启动时把 SenseVoice + VAD 加载好并等指令，按下才开麦克风，松开立即关流，所以不需要每句重载模型。`mic --hold-key F8` 是命令行版本。
-- 在命令行里松开后会打印 `[stopped]`；界面里按住时徽标变「听写中」，松开变「就绪」。
+- **按住说话**：按下开始录音，松开立刻停止并识别（默认）。
+- **按一下开关**：按一次开始，再按一次停止并识别，适合长句和边说边想。
 
+按键全局生效（默认 F8，可改成 F1–F24、左右 Ctrl/Alt/Shift、Space、CapsLock、Insert 或单字母）。Windows 上用的是 `WH_KEYBOARD_LL` 全局低级键盘钩子（`src/hotkey.rs`），能同时拿到按下和抬起；注册式热键只有按下，做不了「按住说话」。
+
+识别完成后，默认把文本**输入到当前光标位置**（`src/insert.rs`，`SendInput` + `KEYEVENTF_UNICODE`，中文/emoji 都走 UTF-16，换行发回车）。可以在设置里关掉；自己在设置窗口里听写时也会输入到当前焦点控件，属预期行为。
+
+模型常驻：会话线程启动时把 SenseVoice + VAD 加载好等指令，按下才开麦克风，松开立即关流，不需要每句重载。
+
+命令行版本：
+
+```powershell
+local-voice mic --hold-key F8 --trigger hold     # 按住
+local-voice mic --hold-key F8 --trigger toggle   # 按一下开关
+```
 ## HuggingFace 模型
 
 模型可以直接从 HuggingFace 取，仓库里不带 240 MB 权重：
@@ -205,7 +216,8 @@ cargo test --bin local-voice-ui
 - 210s 长音频：VAD 断成 20 句，切窗 8 段，端到端 6.7s（约 31 倍实时）。
 - `cargo test`：12 个单元测试全过（切分、拼接、标签清理、重采样、余弦、ABI 尺寸）。
 - 桌面版：启动后只有托盘（`EnumWindows` 里仅 10×10 的托盘窗口，没有设置窗口），再次启动会单实例转发并弹出 930×690 设置页；截图 OCR 确认左侧 8 项导航与右侧「识别」分区同时存在；`cargo test --bin local-voice-ui` 6 项全过（导航、分区切换、声纹录入、模型下载入口、词条落盘、保存设置）。
-- 后台按住说话：无窗口状态下按配置键，`app.log` 依次记录 `key down` → `正在监听：Microphone ...（48000 Hz）` → `key up` → `capture stopped`。
+- 后台按键：无窗口状态下按配置键，`app.log` 依次记录 `start capture` → `正在监听：Microphone ...（48000 Hz）` → `stop capture` → `capture stopped`；换成 `toggle` 模式后，第二次按下变成停止，只跑一个循环。
+- 光标输出：`insert::type_text` 在记事本里输入 `hello 世界 123`，全选复制回来内容一致（12 个字符）；界面里识别完成会自动走这条路径（`type_at_cursor` 开关控制）。
 - 按住说话：`mic --hold-key F8` 里用合成 F8 按下/抬起验证——按下打印 `正在监听：Microphone ...（48000 Hz）`，松开打印 `[stopped]`；界面版同样在按下时打开麦克风。
 - HuggingFace：`models search` / `models files` 走通；`models download --source hf` 在全新目录下载 228 MB SenseVoice + 词表 + VAD（142 s），三个 sha256 全部校验通过，声纹模型按预期提示无镜像。
 ## 限制
@@ -215,4 +227,5 @@ cargo test --bin local-voice-ui
 - 声纹是「打分 + 阈值」的粗门控，不做真正的说话人分离/聚类（Cindy 也是同一套 campplus embedding）。
 - 声纹模型没有 HuggingFace 同 sha256 镜像，`models download --source hf` 会跳过它，需要 `models import` 或 `models pull`。
 - 按住说话的全局钩子只在 Windows 实现；其它平台 `HoldListener::start` 直接返回错误。
+- 光标输入用 `SendInput`，如果目标窗口是管理员权限而本程序不是，Windows 的 UIPI 会拦截，界面会提示「无法输入到光标」；此时可以关掉该开关，从结果区复制。
 - 模型需要自己提供下载地址：`models download` 按 `<base>/voice-models/<sha256>.<ext>` 取文件，仓库不附带 240MB 权重。

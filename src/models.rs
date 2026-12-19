@@ -152,7 +152,10 @@ impl Store {
     }
 
     pub fn statuses(&self) -> Vec<(&'static Asset, bool)> {
-        ASSETS.iter().map(|asset| (asset, self.is_installed(asset))).collect()
+        ASSETS
+            .iter()
+            .map(|asset| (asset, self.is_installed(asset)))
+            .collect()
     }
 
     pub fn require(&self, role: Role) -> Result<PathBuf> {
@@ -205,8 +208,9 @@ impl Store {
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent)?;
             }
-            fs::copy(&path, &target)
-                .with_context(|| format!("cannot copy {} to {}", path.display(), target.display()))?;
+            fs::copy(&path, &target).with_context(|| {
+                format!("cannot copy {} to {}", path.display(), target.display())
+            })?;
             fs::write(self.marker(asset), b"ok")?;
             imported.push(format!("{} <- {}", asset.file, path.display()));
         }
@@ -333,10 +337,7 @@ impl Store {
         crate::hf::check_repo(repo)?;
         let url = crate::hf::resolve_url(repo, file);
         let name = file.rsplit('/').next().unwrap_or("model.bin");
-        let dir = self
-            .models_dir()
-            .join("hf")
-            .join(repo.replace('/', "__"));
+        let dir = self.models_dir().join("hf").join(repo.replace('/', "__"));
         fs::create_dir_all(&dir)?;
         let target = dir.join(name);
         let part = dir.join(format!("{name}.part"));
@@ -392,7 +393,8 @@ fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
 }
 
 pub fn sha256_file(path: &Path) -> Result<String> {
-    let mut file = fs::File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
+    let mut file =
+        fs::File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; 1 << 20];
     loop {
@@ -421,8 +423,8 @@ where
         .unwrap_or(expected);
 
     let mut reader = response.into_reader();
-    let file = fs::File::create(target)
-        .with_context(|| format!("cannot create {}", target.display()))?;
+    let file =
+        fs::File::create(target).with_context(|| format!("cannot create {}", target.display()))?;
     let mut writer = BufWriter::new(file);
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; 1 << 20];
