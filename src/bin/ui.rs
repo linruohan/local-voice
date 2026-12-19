@@ -377,6 +377,9 @@ impl VoiceApp {
                 }
                 Event::Stopped => {
                     log_line(&self.home, "capture stopped");
+                    if self.show_indicator {
+                        continue;
+                    }
                     self.recording = false;
                     if self.status.starts_with("正在听") {
                         self.status = "已停止".to_string();

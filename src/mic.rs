@@ -10,6 +10,7 @@ use anyhow::{bail, Context, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::Sample;
 
+use crate::abi::Vad;
 use crate::audio::{StreamResampler, TARGET_RATE};
 use crate::dictionary::Dictionary;
 use crate::gate::{GateThresholds, Voiceprint};
@@ -296,9 +297,12 @@ where
     vad.reset();
 
     let mut partial_buffer: Vec<f32> = Vec::new();
+    let mut session_audio: Vec<f32> = Vec::new();
     let mut last_partial = Instant::now();
     let mut speaking = false;
     let mut printed_partial = false;
+
+    let mut emitted = 0usize;
 
     while recording.load(Ordering::Relaxed) {
         let raw = match receiver.recv_timeout(IDLE_TIMEOUT) {
@@ -312,6 +316,12 @@ where
             let was_speaking = speaking;
             vad.accept(&chunk);
             speaking = vad.detected();
+
+            session_audio.extend_from_slice(&chunk);
+            if session_audio.len() > (TARGET_RATE as usize * 30) {
+                let excess = session_audio.len() - TARGET_RATE as usize * 30;
+                session_audio.drain(0..excess);
+            }
 
             if speaking {
                 if !was_speaking {
@@ -335,53 +345,140 @@ where
             }
         }
 
-        while !vad.is_empty() {
-            let Some(segment) = vad.front() else {
-                break;
-            };
-            vad.pop();
+        emitted += drain_segments(
+            engine,
+            vad,
+            voiceprint,
+            strictness,
+            dictionary,
+            emit,
+            &mut printed_partial,
+            &mut partial_buffer,
+            &mut speaking,
+        )?;
+    }
 
-            if segment.samples.len() < (TARGET_RATE as usize / 4) {
-                continue;
-            }
-
-            let mut gate_rejected = false;
-            if let Some(print) = voiceprint {
-                if let Some(extractor) = engine.extractor() {
-                    match extractor.embed(&segment.samples) {
-                        Some(embedding) => {
-                            if print.score(&embedding) < strictness.threshold {
-                                gate_rejected = true;
-                            }
-                        }
-                        None => gate_rejected = true,
-                    }
+    for _ in 0..4 {
+        match receiver.recv_timeout(Duration::from_millis(80)) {
+            Ok(raw) => {
+                let chunk = resampler.push(&raw);
+                if !chunk.is_empty() {
+                    vad.accept(&chunk);
+                    partial_buffer.extend_from_slice(&chunk);
+                    session_audio.extend_from_slice(&chunk);
+                    cap_window(&mut partial_buffer);
                 }
             }
+            Err(_) => break,
+        }
+    }
 
-            let mut text = String::new();
-            if gate_rejected {
-                emit(Event::Status("声纹不匹配，已忽略这段".to_string()));
-            } else {
-                text = engine.transcribe_buffer(&segment.samples, TARGET_RATE)?;
-                text = dictionary.correct(&text);
-            }
+    vad.flush();
+    emitted += drain_segments(
+        engine,
+        vad,
+        voiceprint,
+        strictness,
+        dictionary,
+        emit,
+        &mut printed_partial,
+        &mut partial_buffer,
+        &mut speaking,
+    )?;
 
+    if emitted == 0 {
+        let audio = if session_audio.len() >= (TARGET_RATE as usize * 2 / 5) {
+            session_audio.clone()
+        } else {
+            partial_buffer.clone()
+        };
+        if audio.len() >= (TARGET_RATE as usize / 4)
+            && gate_allows(engine, voiceprint, strictness, &audio)
+        {
+            let text = dictionary.correct(&engine.transcribe_buffer(&audio, TARGET_RATE)?);
             if printed_partial {
                 emit(Event::Partial(String::new()));
-                printed_partial = false;
             }
             if !text.is_empty() {
                 emit(Event::Final(text));
             }
-            partial_buffer.clear();
-            speaking = false;
+        } else {
+            emit(Event::Status("声纹不匹配，已忽略这段".to_string()));
         }
     }
 
     vad.reset();
     drop(stream);
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drain_segments<F>(
+    engine: &Engine,
+    vad: &Vad,
+    voiceprint: Option<&Voiceprint>,
+    strictness: GateThresholds,
+    dictionary: &Dictionary,
+    emit: &mut F,
+    printed_partial: &mut bool,
+    partial_buffer: &mut Vec<f32>,
+    speaking: &mut bool,
+) -> Result<usize>
+where
+    F: FnMut(Event),
+{
+    let mut emitted = 0usize;
+
+    while !vad.is_empty() {
+        let Some(segment) = vad.front() else {
+            break;
+        };
+        vad.pop();
+
+        if segment.samples.len() < (TARGET_RATE as usize / 4) {
+            continue;
+        }
+
+        if !gate_allows(engine, voiceprint, strictness, &segment.samples) {
+            emit(Event::Status("声纹不匹配，已忽略这段".to_string()));
+            partial_buffer.clear();
+            *speaking = false;
+            continue;
+        }
+
+        let text = dictionary.correct(&engine.transcribe_buffer(&segment.samples, TARGET_RATE)?);
+
+        if *printed_partial {
+            emit(Event::Partial(String::new()));
+            *printed_partial = false;
+        }
+        if !text.is_empty() {
+            emit(Event::Final(text));
+            emitted += 1;
+        }
+        partial_buffer.clear();
+        *speaking = false;
+    }
+
+    Ok(emitted)
+}
+
+fn gate_allows(
+    engine: &Engine,
+    voiceprint: Option<&Voiceprint>,
+    strictness: GateThresholds,
+    samples: &[f32],
+) -> bool {
+    let Some(print) = voiceprint else {
+        return true;
+    };
+    let Some(extractor) = engine.extractor() else {
+        return true;
+    };
+    match extractor.embed(samples) {
+        Some(embedding) => print.score(&embedding) >= strictness.threshold,
+        None => false,
+    }
 }
 
 fn cap_window(buffer: &mut Vec<f32>) {
