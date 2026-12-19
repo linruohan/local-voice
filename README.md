@@ -1,0 +1,121 @@
+# local-voice
+
+把 Cindy 客户端里的「本地语音输入」离线识别链路，用 Rust 独立重写了一遍：**SenseVoice 离线 ASR + silero VAD 断句 + 3D-Speaker 声纹门控**，推理后端是 sherpa-onnx（onnxruntime，CPU）。全部本地运行，不联网、不上传音频。
+
+```
+WAV / 麦克风
+   │  重采样到 16 kHz、单声道
+   ▼
+silero VAD 断句 (threshold 0.5 / 0.25s 静音 / 0.25s 最短语音 / 最长 20s)
+   ▼
+3D-Speaker campplus 声纹比对（可选，低于阈值整段丢弃）
+   ▼
+长音频切窗：28s 窗口、10s 重叠，切点取 0.2s 能量最低处
+   ▼
+SenseVoice-small (int8) 离线识别，CPU 多线程
+   ▼
+清理 <|zh|><|NEUTRAL|> 之类标签 → 中英混排拼接 → 输出
+```
+
+## 与 Cindy 实现的对应关系
+
+| 环节 | Cindy 里的实现 | 本项目 |
+| --- | --- | --- |
+| 推理后端 | `resources/app.asar.unpacked/.../sherpa-onnx-win-x64`（sherpa-onnx 1.13.8 + onnxruntime） | 运行时用 `libloading` 加载同一套 C API DLL |
+| ASR 配置 | `.vite/build/localAsrWorker.js`：`OfflineRecognizer` + `senseVoice`、16 kHz/80 维、`use_itn=1`、CPU、线程 `min(4, 核数)` | `src/abi.rs` + `src/pipeline.rs`，参数逐项对齐 |
+| 长音频切分 | worker 里 28s 窗口、10s 重叠、0.2s/0.02s 能量搜索 | `src/chunker.rs` |
+| 文本拼接 | 中日韩字符之间不补空格，其余补空格 | `src/chunker.rs::join_pieces` |
+| 标签清理 | `/\<\|[^|>]+\|>/g` + 压缩空白 | `src/chunker.rs::clean_text` |
+| VAD / 声纹 | `speakerGateWorker.js`：silero VAD + `SpeakerEmbeddingExtractor`(campplus)，阈值 0.5/0.4，严格度 relaxed 0.42/0.32、strict 0.55/0.45 | `src/gate.rs` |
+| 声纹录入 | 3 段、每段 ≥2s、≤30s、自一致度 ≥0.6 | `src/gate.rs::build_enrollment` |
+| 模型文件 | `%APPDATA%\Cindy\voice-models\`，按 sha256 命名 + `.verified` 标记 | `src/models.rs`，同名同 sha256 |
+
+Cindy 用 Electron utility process 跑推理以避免阻塞 UI；这里是 CLI，ASR 在主线程，但接口按「可复用的库」组织（`src/lib.rs`），可以放进任意线程或工作进程。
+
+## 快速开始
+
+需要 Rust 1.75+ 和 Windows x64（其它平台换对应 sherpa-onnx 动态库即可）。
+
+```powershell
+# 1. 取 sherpa-onnx 1.13.8 官方 Windows 动态库到 .\libs
+powershell -ExecutionPolicy Bypass -File scripts\fetch-sherpa.ps1
+
+# 2. 取模型（两种方式任选）
+#    a) 从已装好的 Cindy 里按校验和导入，最省流量
+cargo run -- models import "$env:APPDATA\Cindy\voice-models"
+#    b) 从自己的镜像下载（目录结构 <base>/voice-models/<sha256>.<ext>）
+$env:LOCAL_VOICE_CDN = "https://example.com/cindy-assets"
+cargo run -- models download
+
+# 3. 自检
+cargo run -- doctor
+```
+
+`doctor` 会打印动态库路径、sherpa-onnx 版本、ABI 校验、四个模型的安装状态。
+
+## 命令
+
+```text
+local-voice doctor [--json]
+local-voice models status|verify|import <dir>|download [--base-url <url>]
+local-voice transcribe <wav> [--language auto|zh|en|ja|ko|yue] [--json] [--no-vad]
+                           [--voiceprint <json>] [--strictness relaxed|standard|strict]
+local-voice enroll --out <json> <clip1.wav> <clip2.wav> <clip3.wav>
+local-voice mic [--device <name>] [--voiceprint <json>] [--strictness ...]
+local-voice chunk <wav>
+```
+
+全局参数：`--home <dir>`（默认 `%LOCALAPPDATA%\local-voice`）、`--lib-dir <dir>`（默认 `./libs`，也认 `SHERPA_ONNX_LIB_DIR`）。
+
+`transcribe --json` 输出逐段结果，带每段的起止时间、语言、声纹分和被丢弃的秒数：
+
+```json
+{
+  "text": "今天天气不错。我们下午3点开会。记得带上笔记本、电脑。",
+  "duration": 7.252,
+  "segments": [
+    { "start": 0.0, "end": 1.44, "text": "今天天气不错。", "lang": "zh", "speaker_score": 0.849, "rejected": false }
+  ],
+  "rejected_seconds": 0.0
+}
+```
+
+`mic` 是流式体验：VAD 说话时每 450ms 用当前累积音频做一次离线解码，显示实时草稿；一句结束（VAD 判定静音）后输出最终文本。
+
+## 模型清单
+
+| 角色 | 文件 | 大小 | sha256 |
+| --- | --- | --- | --- |
+| ASR | `sensevoice-small-int8.onnx` | 239,233,841 | `c71f0ce0…cd51` |
+| 词表 | `sensevoice-small-tokens.txt` | 315,894 | `f449eb28…a1dc` |
+| VAD | `silero_vad.onnx` | 643,854 | `9e2449e1…1fd6` |
+| 声纹 | `3dspeaker_campplus_zh_en_16k_advanced.onnx` | 28,281,164 | `aa3cfc16…ceba2` |
+
+本地文件名是 `<sha256 前 16 位>-<原文件名>`，与 Cindy 的命名一致，所以 `models import` 可以直接按校验和命中。导入/下载后写 `.verified` 标记，`models verify` 会重新算一遍 sha256。
+
+## 实现要点
+
+**为什么用 libloading 而不是绑定 crate**：sherpa-onnx 的 Rust 绑定要么现编译整套 C++（cmake + MSVC，很慢），要么版本对不上。直接按 C ABI 加载官方动态库，十几毫秒就绪，也和 Cindy 用的是同一份 `sherpa-onnx-c-api.dll` 1.13.8。
+
+**结构体布局不靠猜**：`SherpaOnnxOfflineRecognizerConfig`（608 字节）和 `SherpaOnnxVadModelConfig`（88 字节）字段极多，这里按字节偏移写入，偏移量由真实头文件 `third_party/sherpa-onnx/c-api.h` 经 `gcc -offsetof` 打印确认，并在单元测试里断言结构体大小（`abi::tests`），`doctor` 里再跑一次 `abi_offsets_ok()`。写错的后果是创建 recognizer 直接返回 NULL，不会静默出错。
+
+**onnxruntime 先按绝对路径预加载**：Windows 会优先从 `system32` 找依赖 DLL，而 `system32\onnxruntime.dll` 往往是别的软件留下的 1.17（API 版本不够，报 `requested API version [28]`）。所以先 `LoadLibrary` 自己目录下那个 1.28.2，再加载 c-api。
+
+**重采样**：文件输入用 4 点三次插值（Catmull-Rom），麦克风输入用带相位的线性插值流式重采样，避免每次都要整段缓冲。
+
+## 已验证
+
+在同一台机器上用 Cindy 自带的 1.13.8 动态库和四个模型实测：
+
+- `doctor`：`sherpa 1.13.8`，`abi ok`，四个模型 `ok`。
+- 7.25s 中文语音：`今天天气不错。我们下午3点开会。记得带上笔记本、电脑。`，逐段声纹分 0.85 / 0.93 / 0.94。
+- 换一个发音人（同一段声纹库）：声纹分 0.35，整段被丢弃，`rejected_seconds` 3.39。
+- 210s 长音频：VAD 断成 20 句，切窗 8 段，端到端 6.7s（约 31 倍实时）。
+- `cargo test`：12 个单元测试全过（切分、拼接、标签清理、重采样、余弦、ABI 尺寸）。
+
+## 限制
+
+- 只做了 Windows x64 的动态库加载；macOS 上 Cindy 用的是系统 `SFSpeechRecognizer`，本项目不涉及。
+- 没有做 Cindy 里的 LLM 润色（`refinementEnabled`）和个人词库学习——那两步依赖云端模型和会话状态，属于识别之后的产品逻辑。
+- 声纹是「打分 + 阈值」的粗门控，不做真正的说话人分离/聚类（Cindy 也是同一套 campplus embedding）。
+- 模型需要自己提供下载地址：`models download` 按 `<base>/voice-models/<sha256>.<ext>` 取文件，仓库不附带 240MB 权重。

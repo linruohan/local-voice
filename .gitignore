@@ -1,0 +1,6 @@
+/target
+/libs
+/models
+/voiceprint.json
+*.part
+*.wav.tmp
