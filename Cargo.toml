@@ -2,13 +2,17 @@
 name = "local-voice"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.75"
+rust-version = "1.89"
 description = "Offline voice input pipeline: SenseVoice ASR + silero VAD + speaker gate, on sherpa-onnx"
 license = "MIT"
 
 [[bin]]
 name = "local-voice"
 path = "src/main.rs"
+
+[[bin]]
+name = "local-voice-ui"
+path = "src/bin/ui.rs"
 
 [lib]
 name = "local_voice"
@@ -25,6 +29,11 @@ serde_json = "1"
 sha2 = "0.10"
 ureq = "2.12"
 cpal = "0.15"
+cpui = "0.4"
+cpui-desktop = "0.4"
+
+[dev-dependencies]
+cpui-test = "0.4"
 
 [profile.release]
 opt-level = 3

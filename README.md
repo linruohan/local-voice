@@ -82,6 +82,38 @@ local-voice chunk <wav>
 
 `mic` 是流式体验：VAD 说话时每 450ms 用当前累积音频做一次离线解码，显示实时草稿；一句结束（VAD 判定静音）后输出最终文本。
 
+## 桌面界面（CPUI 0.4）
+
+除了命令行，同一套离线链路还提供了一个常驻托盘 + 设置页的图形程序，界面用 [CPUI](https://github.com/DEEIX-AI/cpui)（CPU 渲染的即时模式 UI）写成：
+
+```powershell
+cargo run --bin local-voice-ui
+```
+
+- 启动后打开设置窗口，同时把图标放进通知区域；关掉窗口只收起界面，程序继续留在托盘。
+- 托盘菜单：打开设置 / 开始听写（听写中变成停止听写）/ 退出。左键点图标即打开设置。
+- 设置页分七块：识别（语言、线程数、VAD 断句）、声纹（开关、voiceprint.json、严格度）、麦克风（设备名、sherpa-onnx 版本）、模型（四个模型文件状态与模型目录）、测试（填一个 WAV 直接识别）、结果（实时草稿和已确认文本）、状态栏。
+- 修改后点「保存设置」写入 `%LOCALAPPDATA%\local-voice\settings.json`，下次启动自动读取。
+
+听写在后台线程里跑：模型加载、麦克风采集（cpal）、VAD 断句、每 450ms 出一次草稿、句子结束后按声纹门控决定是否采纳，结果通过 channel + `Waker` 回到 UI 线程，界面不阻塞。
+
+界面结构：
+
+```text
+src/bin/ui.rs      App 实现：托盘、设置页、后台会话与事件泵
+src/config.rs      Settings（serde），settings.json 读写
+src/mic.rs         Session::start(config, emit) 后台听写会话，CLI 与 UI 共用
+```
+
+CPUI 是即时模式：`ui()` 每帧重新声明界面，控件直接写状态。布局上有个容易踩的点——`ui.scroll()` 在滚动方向上的尺寸不由内容决定，必须配 `.fill()`（只写 `.w_fill()` 会得到一个 0 高的滚动区，窗口里只剩标题）。
+
+界面测试用官方 `cpui-test` 无窗口运行，按无障碍角色和名字查找控件：
+
+```powershell
+cargo test --bin local-voice-ui
+```
+
+覆盖：六个分区标题、开始听写/保存设置按钮、VAD 开关、语言下拉、线程滑杆；切换 VAD 会标记未保存；点保存会真的写出 `settings.json`。
 ## 模型清单
 
 | 角色 | 文件 | 大小 | sha256 |
@@ -112,7 +144,7 @@ local-voice chunk <wav>
 - 换一个发音人（同一段声纹库）：声纹分 0.35，整段被丢弃，`rejected_seconds` 3.39。
 - 210s 长音频：VAD 断成 20 句，切窗 8 段，端到端 6.7s（约 31 倍实时）。
 - `cargo test`：12 个单元测试全过（切分、拼接、标签清理、重采样、余弦、ABI 尺寸）。
-
+- 桌面版：启动后 `update` 建好托盘图标（日志 `tray icon ready`），770×670 设置窗口正常绘制；关闭窗口后进程仍在托盘运行；`cargo test --bin local-voice-ui` 3 项全过。
 ## 限制
 
 - 只做了 Windows x64 的动态库加载；macOS 上 Cindy 用的是系统 `SFSpeechRecognizer`，本项目不涉及。

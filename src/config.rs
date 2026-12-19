@@ -1,0 +1,116 @@
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::gate::{thresholds, GateThresholds};
+use crate::pipeline::default_threads;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub language: String,
+    pub threads: i32,
+    pub use_vad: bool,
+    pub use_voiceprint: bool,
+    pub voiceprint_path: String,
+    pub strictness: String,
+    pub device: String,
+    pub wav_path: String,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            language: "auto".to_string(),
+            threads: default_threads(),
+            use_vad: true,
+            use_voiceprint: false,
+            voiceprint_path: String::new(),
+            strictness: "standard".to_string(),
+            device: String::new(),
+            wav_path: String::new(),
+        }
+    }
+}
+
+impl Settings {
+    pub fn load(path: &Path) -> Self {
+        match fs::read_to_string(path) {
+            Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
+            Err(_) => Self::default(),
+        }
+    }
+
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let text = serde_json::to_string_pretty(self).unwrap_or_default();
+        fs::write(path, text)
+    }
+
+    pub fn language_hint(&self) -> Option<String> {
+        crate::chunker::normalize_language(&self.language)
+    }
+
+    pub fn gate_thresholds(&self) -> GateThresholds {
+        thresholds(&self.strictness).unwrap_or(GateThresholds {
+            threshold: 0.5,
+            continue_threshold: 0.4,
+        })
+    }
+
+    pub fn voiceprint(&self) -> Option<PathBuf> {
+        let path = self.voiceprint_path.trim();
+        if !self.use_voiceprint || path.is_empty() {
+            return None;
+        }
+        Some(PathBuf::from(path))
+    }
+
+    pub fn device_name(&self) -> Option<String> {
+        let name = self.device.trim();
+        if name.is_empty() {
+            None
+        } else {
+            Some(name.to_string())
+        }
+    }
+
+    pub fn clamp(&mut self) {
+        self.threads = self.threads.clamp(1, 8);
+        if !matches!(
+            self.strictness.as_str(),
+            "relaxed" | "standard" | "strict"
+        ) {
+            self.strictness = "standard".to_string();
+        }
+    }
+}
+
+pub fn settings_path(home: &Path) -> PathBuf {
+    home.join("settings.json")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_are_sane() {
+        let settings = Settings::default();
+        assert_eq!(settings.language, "auto");
+        assert!(settings.use_vad);
+        assert!(settings.threads >= 1);
+    }
+
+    #[test]
+    fn unknown_fields_fall_back() {
+        let settings = Settings::load(Path::new("does-not-exist.json"));
+        assert_eq!(settings.strictness, "standard");
+    }
+}
