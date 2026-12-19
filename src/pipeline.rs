@@ -3,7 +3,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use serde::Serialize;
 
-use crate::abi::{Recognizer, Sherpa, SpeakerExtractor, Vad};
+use crate::abi::{Recognizer, Sherpa, SpeakerExtractor, Vad, VadParams};
 use crate::chunker::{self, Span};
 use crate::gate::{self, GateThresholds, Voiceprint};
 use crate::models::{Role, Store};
@@ -14,6 +14,16 @@ pub const VAD_MIN_SPEECH: f32 = 0.25;
 pub const VAD_MAX_SPEECH: f32 = 20.0;
 pub const VAD_WINDOW_SIZE: i32 = 512;
 pub const VAD_BUFFER_SECONDS: f32 = 30.0;
+
+/// The VAD tuning used across the app, as one bundle for `Vad::new`.
+pub const VAD_PARAMS: VadParams = VadParams {
+    threshold: VAD_THRESHOLD,
+    min_silence: VAD_MIN_SILENCE,
+    min_speech: VAD_MIN_SPEECH,
+    max_speech: VAD_MAX_SPEECH,
+    window_size: VAD_WINDOW_SIZE,
+    buffer_seconds: VAD_BUFFER_SECONDS,
+};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SegmentReport {
@@ -61,16 +71,7 @@ impl Engine {
 
         let vad = if options.need_vad || options.need_speaker {
             let path = options.store.require(Role::Vad)?;
-            Some(Vad::new(
-                &sherpa,
-                &path,
-                VAD_THRESHOLD,
-                VAD_MIN_SILENCE,
-                VAD_MIN_SPEECH,
-                VAD_MAX_SPEECH,
-                VAD_WINDOW_SIZE,
-                VAD_BUFFER_SECONDS,
-            )?)
+            Some(Vad::new(&sherpa, &path, VAD_PARAMS)?)
         } else {
             None
         };

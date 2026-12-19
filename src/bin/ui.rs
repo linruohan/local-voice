@@ -9,7 +9,7 @@ use cpui_desktop::{Acquired, SingleInstance, Tray, TrayEvent, TrayItem, TrayMenu
 use local_voice::abi::{resolve_lib_dir, Sherpa};
 use local_voice::audio::TARGET_RATE;
 use local_voice::config::{settings_path, Settings};
-use local_voice::dictionary::Dictionary;
+use local_voice::dictionary::{Change, Dictionary};
 use local_voice::enroll::{self, Recorder};
 use local_voice::hotkey::{HoldEvent, HoldListener, KeySpec};
 use local_voice::insert;
@@ -101,6 +101,8 @@ struct VoiceApp {
     partial: String,
     last: String,
     corrected: String,
+    corrected_dirty: bool,
+    corrected_mirror: String,
     status: String,
     saved: bool,
     new_term: String,
@@ -161,6 +163,8 @@ impl VoiceApp {
             partial: String::new(),
             last: String::new(),
             corrected: String::new(),
+            corrected_dirty: false,
+            corrected_mirror: String::new(),
             status: "空闲".to_string(),
             saved: true,
             new_term: String::new(),
@@ -209,6 +213,14 @@ impl VoiceApp {
             }
             Err(error) => self.status = format!("词库保存失败：{error}"),
         }
+    }
+
+    /// After a learn pass, follow the raw recognition again until the next
+    /// manual edit.
+    fn sync_corrected_to_last(&mut self) {
+        self.corrected = self.last.clone();
+        self.corrected_mirror = self.corrected.clone();
+        self.corrected_dirty = false;
     }
 
     fn session_config(&self) -> SessionConfig {
@@ -362,12 +374,25 @@ impl VoiceApp {
                         }
                     }
                     if !text.is_empty() {
+                        if self.corrected != self.corrected_mirror {
+                            // 用户改过但还没学习，不要把手改覆盖掉。
+                            self.corrected_dirty = true;
+                        }
                         if self.last.is_empty() {
                             self.last = text.clone();
                         } else {
                             self.last = format!("{}\n{}", self.last, text);
                         }
-                        self.corrected = self.last.clone();
+                        if self.corrected_dirty {
+                            if self.corrected.is_empty() {
+                                self.corrected = text.clone();
+                            } else {
+                                self.corrected = format!("{}\n{}", self.corrected, text);
+                            }
+                        } else {
+                            self.corrected = self.last.clone();
+                        }
+                        self.corrected_mirror = self.corrected.clone();
                     }
                     self.partial.clear();
                 }
@@ -742,7 +767,7 @@ impl App for VoiceApp {
             app.open_window(
                 indicator_window(),
                 Options::new("")
-                    .size(20, 20)
+                    .size(80, 80)
                     .position(x as i32 + 16, y as i32 + 16)
                     .decorations(false)
                     .transparent(true)
@@ -792,12 +817,10 @@ impl VoiceApp {
             .fill()
             .items_center()
             .justify_center()
-            .bg(Color::hex(0xEF4444).alpha(0.62))
-            .rounded(10)
             .children(|ui| {
-                ui.icon(IconName::Mic)
-                    .size(12)
-                    .text_color(Color::hex(0xFFFFFF));
+                ui.icon(IconName::VolumeHigh)
+                    .size(80)
+                    .text_color(Color::hex(0x22C55E));
             });
     }
 
@@ -1051,7 +1074,7 @@ impl VoiceApp {
                     } else {
                         self.dictionary.add_term(&term);
                         if !variant.is_empty() {
-                            self.dictionary.add_variant(&term, &variant);
+                            self.dictionary.add_variants(&term, &variant);
                         }
                         self.new_term.clear();
                         self.new_variant.clear();
@@ -1066,20 +1089,25 @@ impl VoiceApp {
             ui.text_input(&mut self.corrected).w_fill();
             ui.row().gap(8).children(|ui| {
                 if ui.button("学习这处修改").clicked() {
-                    let changes = self.dictionary.learn(&self.last, &self.corrected);
-                    if changes.is_empty() {
-                        self.status = "没有可以学习的新差别".to_string();
-                    } else {
-                        let summary: Vec<String> = changes
-                            .iter()
-                            .map(|change| format!("{}→{}", change.from, change.to))
-                            .collect();
-                        self.status = format!("学到 {}", summary.join("，"));
+                    let outcome = self.dictionary.learn_outcome(&self.last, &self.corrected);
+                    if !outcome.applied.is_empty() {
+                        self.status = format!("学到 {}", summarize_changes(&outcome.applied));
                         self.save_dictionary();
+                        self.sync_corrected_to_last();
+                    } else if !outcome.known.is_empty() {
+                        self.status = format!(
+                            "这处差别词库已经记过了：{}",
+                            summarize_changes(&outcome.known)
+                        );
+                        self.sync_corrected_to_last();
+                    } else {
+                        self.status = "没有可以学习的新差别".to_string();
                     }
                 }
                 if ui.button("按词库重写").clicked() {
                     self.corrected = self.dictionary.correct(&self.last);
+                    self.corrected_mirror = self.corrected.clone();
+                    self.corrected_dirty = self.corrected != self.last;
                 }
             });
 
@@ -1138,7 +1166,7 @@ impl VoiceApp {
                 }
             });
 
-            for index in 0..3 {
+            for (index, &passage) in PASSAGES.iter().enumerate() {
                 ui.card().p(12).gap(6).w_fill().children(|ui| {
                     ui.row().gap(8).w_fill().children(|ui| {
                         ui.text(format!("第 {} / 3 段", index + 1));
@@ -1186,7 +1214,7 @@ impl VoiceApp {
                             }
                         }
                     });
-                    ui.text(PASSAGES[index]).muted();
+                    ui.text(passage).muted();
                 });
             }
 
@@ -1283,6 +1311,20 @@ impl VoiceApp {
                 .muted();
         });
     }
+}
+
+fn summarize_changes(changes: &[Change]) -> String {
+    let mut seen: Vec<(&str, &str)> = Vec::new();
+    let mut parts: Vec<String> = Vec::new();
+    for change in changes {
+        let key = (change.from.as_str(), change.to.as_str());
+        if seen.contains(&key) {
+            continue;
+        }
+        seen.push(key);
+        parts.push(format!("{}→{}", change.from, change.to));
+    }
+    parts.join("，")
 }
 
 fn cursor_position() -> (f32, f32) {
@@ -1575,10 +1617,11 @@ mod tests {
         harness.app.section = Section::Dictionary;
         harness.frame();
         harness.app.new_term = "JSON".to_string();
-        harness.app.new_variant = "杰森".to_string();
+        harness.app.new_variant = "杰森，jason".to_string();
         harness.click(Role::Button, "添加");
         let saved = Dictionary::load(&Dictionary::path_in(&home));
         assert_eq!(saved.entries.len(), 1);
         assert_eq!(saved.entries[0].term, "JSON");
+        assert_eq!(saved.entries[0].variants, vec!["杰森", "jason"]);
     }
 }

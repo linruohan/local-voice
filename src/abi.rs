@@ -553,33 +553,36 @@ pub struct Vad {
     ptr: *const c_void,
 }
 
+/// Tuning for the silero voice activity detector, grouped so call sites stay
+/// readable; see `pipeline::VAD_PARAMS` for the values the app uses.
+#[derive(Debug, Clone, Copy)]
+pub struct VadParams {
+    pub threshold: f32,
+    pub min_silence: f32,
+    pub min_speech: f32,
+    pub max_speech: f32,
+    pub window_size: i32,
+    pub buffer_seconds: f32,
+}
+
 impl Vad {
-    pub fn new(
-        sherpa: &Arc<Sherpa>,
-        model: &Path,
-        threshold: f32,
-        min_silence: f32,
-        min_speech: f32,
-        max_speech: f32,
-        window_size: i32,
-        buffer_seconds: f32,
-    ) -> Result<Self> {
+    pub fn new(sherpa: &Arc<Sherpa>, model: &Path, params: VadParams) -> Result<Self> {
         let model_c = cstring_path(model)?;
         let provider_c = CString::new("cpu")?;
 
         let mut config = VadConfig::zeroed();
         config.set_ptr(VAD_MODEL_OFFSET, model_c.as_ptr());
-        config.set_f32(VAD_THRESHOLD_OFFSET, threshold);
-        config.set_f32(VAD_MIN_SILENCE_OFFSET, min_silence);
-        config.set_f32(VAD_MIN_SPEECH_OFFSET, min_speech);
-        config.set_i32(VAD_WINDOW_SIZE_OFFSET, window_size);
-        config.set_f32(VAD_MAX_SPEECH_OFFSET, max_speech);
+        config.set_f32(VAD_THRESHOLD_OFFSET, params.threshold);
+        config.set_f32(VAD_MIN_SILENCE_OFFSET, params.min_silence);
+        config.set_f32(VAD_MIN_SPEECH_OFFSET, params.min_speech);
+        config.set_i32(VAD_WINDOW_SIZE_OFFSET, params.window_size);
+        config.set_f32(VAD_MAX_SPEECH_OFFSET, params.max_speech);
         config.set_i32(VAD_SAMPLE_RATE_OFFSET, SAMPLE_RATE);
         config.set_i32(VAD_NUM_THREADS_OFFSET, 1);
         config.set_ptr(VAD_PROVIDER_OFFSET, provider_c.as_ptr());
         config.set_i32(VAD_DEBUG_OFFSET, 0);
 
-        let ptr = unsafe { (sherpa.create_vad)(&config, buffer_seconds) };
+        let ptr = unsafe { (sherpa.create_vad)(&config, params.buffer_seconds) };
         if ptr.is_null() {
             bail!(
                 "failed to create voice activity detector ({})",

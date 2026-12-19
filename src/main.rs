@@ -510,7 +510,7 @@ fn dict(home: &Path, command: DictCommand) -> Result<()> {
                 bail!("cannot add {term}");
             }
             for variant in &variants {
-                dictionary.add_variant(&term, variant);
+                dictionary.add_variants(&term, variant);
             }
             dictionary.save(&path)?;
             println!("saved {term} -> {}", path.display());
@@ -626,16 +626,7 @@ fn enroll(
     let vad_model = store.require(Role::Vad)?;
     let speaker_model = store.require(Role::Speaker)?;
 
-    let vad = Vad::new(
-        &sherpa,
-        &vad_model,
-        local_voice::pipeline::VAD_THRESHOLD,
-        local_voice::pipeline::VAD_MIN_SILENCE,
-        local_voice::pipeline::VAD_MIN_SPEECH,
-        local_voice::pipeline::VAD_MAX_SPEECH,
-        local_voice::pipeline::VAD_WINDOW_SIZE,
-        local_voice::pipeline::VAD_BUFFER_SECONDS,
-    )?;
+    let vad = Vad::new(&sherpa, &vad_model, local_voice::pipeline::VAD_PARAMS)?;
     let extractor = SpeakerExtractor::new(&sherpa, &speaker_model)?;
 
     let mut clips = Vec::new();

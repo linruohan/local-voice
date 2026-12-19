@@ -14,10 +14,7 @@ use crate::abi::{Sherpa, SpeakerExtractor, Vad};
 use crate::audio::{StreamResampler, TARGET_RATE};
 use crate::gate::{self, Voiceprint};
 use crate::models::{Role, Store};
-use crate::pipeline::{
-    VAD_BUFFER_SECONDS, VAD_MAX_SPEECH, VAD_MIN_SILENCE, VAD_MIN_SPEECH, VAD_THRESHOLD,
-    VAD_WINDOW_SIZE,
-};
+use crate::pipeline::VAD_PARAMS;
 
 pub const MAX_CLIP_SECONDS: f32 = 30.0;
 
@@ -219,16 +216,7 @@ pub fn build_voiceprint(
     let vad_model = store.require(Role::Vad)?;
     let speaker_model = store.require(Role::Speaker)?;
 
-    let vad = Vad::new(
-        &sherpa,
-        &vad_model,
-        VAD_THRESHOLD,
-        VAD_MIN_SILENCE,
-        VAD_MIN_SPEECH,
-        VAD_MAX_SPEECH,
-        VAD_WINDOW_SIZE,
-        VAD_BUFFER_SECONDS,
-    )?;
+    let vad = Vad::new(&sherpa, &vad_model, VAD_PARAMS)?;
     let extractor = SpeakerExtractor::new(&sherpa, &speaker_model)?;
 
     let mut speech_clips = Vec::new();
@@ -262,7 +250,7 @@ mod tests {
 
     #[test]
     fn max_clip_seconds_is_sane() {
-        assert!(MAX_CLIP_SECONDS >= 10.0);
+        const { assert!(MAX_CLIP_SECONDS >= 10.0) };
     }
 
     #[test]

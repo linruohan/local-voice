@@ -29,6 +29,19 @@ fn default_version() -> u32 {
     1
 }
 
+/// Variants are often typed several at a time ("杰森，jason"); these are the
+/// separators accepted between them.
+const VARIANT_SEPARATORS: [char; 6] = ['，', ',', '、', '；', ';', '.'];
+
+fn split_variants(input: &str) -> Vec<String> {
+    input
+        .split(VARIANT_SEPARATORS)
+        .map(|part| part.trim())
+        .filter(|part| !part.is_empty())
+        .map(|part| part.to_string())
+        .collect()
+}
+
 fn default_true() -> bool {
     true
 }
@@ -50,11 +63,42 @@ pub struct Change {
     pub to: String,
 }
 
+/// What a learn pass did: which changes were newly recorded and which the
+/// dictionary already knew.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LearnOutcome {
+    pub applied: Vec<Change>,
+    pub known: Vec<Change>,
+}
+
 impl Dictionary {
     pub fn load(path: &Path) -> Self {
         match fs::read_to_string(path) {
-            Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
+            Ok(text) => {
+                let mut dictionary: Dictionary = serde_json::from_str(&text).unwrap_or_default();
+                dictionary.normalize_variants();
+                dictionary
+            }
             Err(_) => Self::default(),
+        }
+    }
+
+    /// Older versions stored several variants as one string ("杰森，jason");
+    /// split those apart so the variants match real text again.
+    pub fn normalize_variants(&mut self) {
+        for entry in &mut self.entries {
+            let mut variants: Vec<String> = Vec::new();
+            for variant in &entry.variants {
+                for part in split_variants(variant) {
+                    if !variants
+                        .iter()
+                        .any(|known| known.eq_ignore_ascii_case(&part))
+                    {
+                        variants.push(part);
+                    }
+                }
+            }
+            entry.variants = variants;
         }
     }
 
@@ -90,6 +134,17 @@ impl Dictionary {
         true
     }
 
+    /// Add one or several variants; several can be given separated by commas.
+    pub fn add_variants(&mut self, term: &str, input: &str) -> usize {
+        let mut added = 0usize;
+        for variant in split_variants(input) {
+            if self.add_variant(term, &variant) {
+                added += 1;
+            }
+        }
+        added
+    }
+
     pub fn add_variant(&mut self, term: &str, variant: &str) -> bool {
         let term = term.trim();
         let variant = variant.trim();
@@ -102,7 +157,11 @@ impl Dictionary {
         let Some(entry) = self.entries.iter_mut().find(|entry| entry.term == term) else {
             return false;
         };
-        if entry.variants.iter().any(|known| known == variant) {
+        if entry
+            .variants
+            .iter()
+            .any(|known| known.eq_ignore_ascii_case(variant))
+        {
             return false;
         }
         entry.variants.push(variant.to_string());
@@ -186,19 +245,34 @@ impl Dictionary {
     }
 
     pub fn learn(&mut self, heard: &str, corrected: &str) -> Vec<Change> {
+        self.learn_outcome(heard, corrected).applied
+    }
+
+    pub fn learn_outcome(&mut self, heard: &str, corrected: &str) -> LearnOutcome {
         let heard = heard.trim();
         let corrected = corrected.trim();
         if heard.is_empty() || corrected.is_empty() || heard == corrected {
-            return Vec::new();
+            return LearnOutcome::default();
         }
 
         let changes = diff_changes(heard, corrected);
-        let mut applied = Vec::new();
+        let mut outcome = LearnOutcome::default();
         for change in changes {
             if !is_learnable(&change) {
                 continue;
             }
-            if self.add_variant(&change.to, &change.from) {
+            let known = self
+                .term(&change.to)
+                .map(|entry| {
+                    entry
+                        .variants
+                        .iter()
+                        .any(|candidate| candidate.eq_ignore_ascii_case(&change.from))
+                })
+                .unwrap_or(false);
+            if known {
+                outcome.known.push(change);
+            } else if self.add_variant(&change.to, &change.from) {
                 if let Some(entry) = self
                     .entries
                     .iter_mut()
@@ -206,10 +280,10 @@ impl Dictionary {
                 {
                     entry.hits += 1;
                 }
-                applied.push(change);
+                outcome.applied.push(change);
             }
         }
-        applied
+        outcome
     }
 }
 
@@ -365,10 +439,53 @@ mod tests {
     fn ignores_noise_and_duplicates() {
         let mut dictionary = Dictionary::default();
         assert!(dictionary.learn("一样的话", "一样的话").is_empty());
-        assert!(dictionary.add_variant("A", "A") == false);
+        assert!(!dictionary.add_variant("A", "A"));
         assert!(dictionary.add_variant("OpenAI", "欧朋"));
         assert!(!dictionary.add_variant("OpenAI", "欧朋"));
         assert_eq!(dictionary.variant_count(), 1);
+    }
+
+    #[test]
+    fn add_variants_splits_comma_separated_input() {
+        let mut dictionary = Dictionary::default();
+        assert_eq!(dictionary.add_variants("JSON", "杰森，jason、JASON"), 2);
+        let entry = dictionary.term("JSON").expect("term");
+        assert_eq!(
+            entry.variants,
+            vec!["杰森".to_string(), "jason".to_string()]
+        );
+    }
+
+    #[test]
+    fn loading_normalizes_legacy_variant_strings() {
+        let mut dictionary = Dictionary::default();
+        dictionary.entries.push(Entry {
+            term: "json".to_string(),
+            variants: vec!["杰森.jason".to_string(), "jason,杰森".to_string()],
+            hits: 0,
+        });
+        dictionary.normalize_variants();
+        let entry = dictionary.term("json").expect("term");
+        assert_eq!(
+            entry.variants,
+            vec!["杰森".to_string(), "jason".to_string()]
+        );
+    }
+
+    #[test]
+    fn learn_reports_known_changes_separately() {
+        let mut dictionary = Dictionary::default();
+        let heard = "这是一个jason文件";
+        let corrected = "这是一个JSON文件";
+        let first = dictionary.learn_outcome(heard, corrected);
+        assert_eq!(first.applied.len(), 1);
+        assert!(first.known.is_empty());
+
+        let second = dictionary.learn_outcome(heard, corrected);
+        assert!(second.applied.is_empty());
+        assert_eq!(second.known.len(), 1);
+        assert_eq!(second.known[0].from, "jason");
+        assert_eq!(second.known[0].to, "JSON");
     }
 
     #[test]
