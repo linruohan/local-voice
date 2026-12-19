@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 
-use cpui::{App, AppControl, Bitmap, Options, Ui, Waker, Window};
+use cpui::{App, AppControl, Bitmap, Color, IconName, Options, Ui, Waker, Window};
 use cpui_desktop::{Acquired, SingleInstance, Tray, TrayEvent, TrayItem, TrayMenu};
 use local_voice::abi::{resolve_lib_dir, Sherpa};
 use local_voice::audio::{read_wav, to_target_rate, TARGET_RATE};
@@ -20,11 +20,17 @@ use local_voice::pipeline::{Engine, EngineOptions};
 
 const APP_ID: &str = "dev.cindy.LocalVoice";
 const WINDOW: Window = Window::MAIN;
+fn indicator_window() -> Window {
+    Window::named("indicator")
+}
+
+const PASSAGES: [&str; 3] = [
+    "今天上午我先整理一下这周的工作安排，下午再把需要讨论的问题列出来，发给大家提前看看。",
+    "如果明天的天气不错，我们可以早点出发，路上顺便买些水果和零食，中午就在公园里吃饭。",
+    "请帮我把这段内容改得更简洁一些，保留关键数字和结论，然后用三到五句话总结一下重点。",
+];
 const MENU_OPEN: &str = "open";
-const MENU_START: &str = "start";
-const MENU_STOP: &str = "stop";
 const MENU_QUIT: &str = "quit";
-const VISIBLE_TERMS: usize = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Section {
@@ -32,19 +38,17 @@ enum Section {
     HoldKey,
     Dictionary,
     Voiceprint,
-    Microphone,
     Models,
     Test,
     About,
 }
 
 impl Section {
-    const ALL: [Section; 8] = [
+    const ALL: [Section; 7] = [
         Section::Recognition,
         Section::HoldKey,
         Section::Dictionary,
         Section::Voiceprint,
-        Section::Microphone,
         Section::Models,
         Section::Test,
         Section::About,
@@ -56,7 +60,6 @@ impl Section {
             Section::HoldKey => "按住说话",
             Section::Dictionary => "个人词库",
             Section::Voiceprint => "声纹",
-            Section::Microphone => "麦克风",
             Section::Models => "模型",
             Section::Test => "测试",
             Section::About => "关于",
@@ -96,6 +99,8 @@ struct VoiceApp {
     hotkey_events: Option<Receiver<HoldEvent>>,
     hotkey_name: Option<String>,
     recording: bool,
+    show_indicator: bool,
+    indicator_open: bool,
     mic_source: bool,
     ready: bool,
     partial: String,
@@ -151,6 +156,8 @@ impl VoiceApp {
             hotkey_events: None,
             hotkey_name: None,
             recording: false,
+            show_indicator: false,
+            indicator_open: false,
             mic_source: false,
             ready: false,
             partial: String::new(),
@@ -274,6 +281,7 @@ impl VoiceApp {
         }
         session.press();
         self.recording = true;
+        self.show_indicator = true;
         self.status = "正在听…".to_string();
     }
 
@@ -283,6 +291,7 @@ impl VoiceApp {
             session.release();
         }
         self.recording = false;
+        self.show_indicator = false;
         self.status = "已停止".to_string();
     }
 
@@ -512,15 +521,10 @@ impl VoiceApp {
     }
 
     fn menu(&self) -> TrayMenu {
-        let mut menu = TrayMenu::new()
+        TrayMenu::new()
             .item(TrayItem::new(MENU_OPEN, "打开设置"))
-            .separator();
-        if self.recording {
-            menu = menu.item(TrayItem::new(MENU_STOP, "停止听写"));
-        } else {
-            menu = menu.item(TrayItem::new(MENU_START, "开始听写"));
-        }
-        menu.item(TrayItem::new(MENU_QUIT, "退出"))
+            .separator()
+            .item(TrayItem::new(MENU_QUIT, "退出"))
     }
 
     fn sync_tray_menu(&mut self) {
@@ -562,6 +566,10 @@ impl VoiceApp {
 
 impl App for VoiceApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
+        if ui.window() == indicator_window() {
+            self.indicator_ui(ui);
+            return;
+        }
         self.waker = Some(ui.waker());
         self.poll_events();
         self.poll_background();
@@ -575,35 +583,31 @@ impl App for VoiceApp {
                     .gap(2)
                     .justify_start()
                     .children(|ui| {
-                    ui.heading("本地语音输入").text_sm();
-                    ui.text("SenseVoice · 全本地").muted();
-                    ui.separator();
-                    let mut chosen = self.section;
-                    for section in Section::ALL {
-                        ui.sidebar_item(&mut chosen, section, section.label());
-                    }
-                    self.section = chosen;
-                    ui.spacer();
-                    if let Some(version) = &self.sherpa_version {
-                        ui.text(format!("sherpa {version}")).muted().text_sm();
-                    }
-                    if self.ready {
-                        ui.badge("就绪").success();
-                    } else {
-                        ui.badge("未就绪");
-                    }
-                });
+                        ui.heading("本地语音输入").text_sm();
+                        ui.text("SenseVoice · 全本地").muted();
+                        ui.separator();
+                        let mut chosen = self.section;
+                        for section in Section::ALL {
+                            ui.sidebar_item(&mut chosen, section, section.label());
+                        }
+                        self.section = chosen;
+                        ui.spacer();
+                        if let Some(version) = &self.sherpa_version {
+                            ui.text(format!("sherpa {version}")).muted().text_sm();
+                        }
+                        if self.ready {
+                            ui.badge("就绪").success();
+                        } else {
+                            ui.badge("未就绪");
+                        }
+                    });
 
                 ui.column().fill().children(|ui| {
                     ui.row().p(16).gap(10).w_fill().children(|ui| {
                         ui.heading(self.section.label());
                         ui.spacer();
                         if self.recording {
-                            if ui.button("停止听写").danger().clicked() {
-                                self.release();
-                            }
-                        } else if ui.button("开始听写").primary().clicked() {
-                            self.press();
+                            ui.badge("正在听").danger();
                         }
                         if ui.button("保存设置").clicked() {
                             self.save_settings();
@@ -619,7 +623,6 @@ impl App for VoiceApp {
                             Section::HoldKey => self.section_hold(ui),
                             Section::Dictionary => self.section_dictionary(ui),
                             Section::Voiceprint => self.section_voiceprint(ui),
-                            Section::Microphone => self.section_microphone(ui),
                             Section::Models => self.section_models(ui),
                             Section::Test => self.section_test(ui),
                             Section::About => self.section_about(ui),
@@ -629,6 +632,8 @@ impl App for VoiceApp {
                 });
             });
         });
+
+        self.auto_save();
     }
 
     fn close_requested(&mut self, _window: Window) -> bool {
@@ -703,6 +708,26 @@ impl App for VoiceApp {
             }
         }
 
+        if self.show_indicator && !self.indicator_open {
+            let (x, y) = cursor_position();
+            app.open_window(
+                indicator_window(),
+                Options::new("")
+                    .size(20, 20)
+                    .position(x as i32 + 16, y as i32 + 16)
+                    .decorations(false)
+                    .transparent(true)
+                    .always_on_top(true)
+                    .click_through(true)
+                    .skip_taskbar(true)
+                    .focused(false),
+            );
+            self.indicator_open = true;
+        } else if !self.show_indicator && self.indicator_open {
+            app.close_window(indicator_window());
+            self.indicator_open = false;
+        }
+
         let events: Vec<TrayEvent> = self
             .tray
             .as_ref()
@@ -713,11 +738,6 @@ impl App for VoiceApp {
             match event {
                 TrayEvent::Clicked => self.open_settings(app),
                 TrayEvent::Menu(id) if id == MENU_OPEN => self.open_settings(app),
-                TrayEvent::Menu(id) if id == MENU_START => {
-                    self.press();
-                    self.open_settings(app);
-                }
-                TrayEvent::Menu(id) if id == MENU_STOP => self.release(),
                 TrayEvent::Menu(id) if id == MENU_QUIT => {
                     self.release();
                     app.quit();
@@ -738,6 +758,36 @@ impl App for VoiceApp {
 }
 
 impl VoiceApp {
+    fn indicator_ui(&mut self, ui: &mut Ui<'_>) {
+        ui.column()
+            .fill()
+            .items_center()
+            .justify_center()
+            .bg(Color::hex(0xEF4444).alpha(0.62))
+            .rounded(10)
+            .children(|ui| {
+                ui.icon(IconName::Mic)
+                    .size(12)
+                    .text_color(Color::hex(0xFFFFFF));
+            });
+    }
+
+    fn auto_save(&mut self) {
+        if self.saved {
+            return;
+        }
+        self.settings.clamp();
+        let models = self.settings.models_path(&self.home);
+        if models != self.store.models_dir() {
+            self.store = Store::with_models_dir(self.home.clone(), models);
+            self.refresh_models();
+            self.reset_session();
+        }
+        if self.settings.save(&settings_path(&self.home)).is_ok() {
+            self.saved = true;
+        }
+    }
+
     fn section_recognition(&mut self, ui: &mut Ui<'_>) {
         ui.card().p(16).gap(12).w_fill().children(|ui| {
             ui.form().children(|ui| {
@@ -873,7 +923,7 @@ impl VoiceApp {
                 .muted();
                 ui.spacer();
             });
-            ui.text("把「杰森」改成「JSON」这类同音错词，识别后就地替换。")
+            ui.text("把「杰森」改成「JSON」这类同音错词，识别后就地替换；多种错法用逗号分隔。")
                 .muted();
             ui.row().gap(16).children(|ui| {
                 if ui
@@ -912,18 +962,24 @@ impl VoiceApp {
                 }
             });
 
+            ui.text(format!(
+                "保存在 {}",
+                Dictionary::path_in(&self.home).display()
+            ))
+            .muted();
+
             if self.dictionary.entries.is_empty() {
                 ui.text("还没有词条").muted();
             } else {
                 let entries = self.dictionary.entries.clone();
                 let mut remove: Option<String> = None;
-                for entry in entries.iter().take(VISIBLE_TERMS) {
+                for entry in entries.iter() {
                     ui.row().gap(8).w_fill().children(|ui| {
                         ui.text(&entry.term);
                         ui.text(if entry.variants.is_empty() {
                             "—".to_string()
                         } else {
-                            entry.variants.join(" / ")
+                            entry.variants.join("，")
                         })
                         .muted();
                         ui.spacer();
@@ -965,7 +1021,7 @@ impl VoiceApp {
 
     fn section_voiceprint(&mut self, ui: &mut Ui<'_>) {
         ui.card().p(16).gap(12).w_fill().children(|ui| {
-            ui.text("录入 3 段自己的声音后生成声纹；之后只认你的声音。")
+            ui.text("请用平常的语气朗读下面 3 段文字。每段最多录音 30 秒，读完点「结束录音」。请在平时使用语音输入的地方录制，避免其他人同时说话。")
                 .muted();
             ui.switch(&mut self.settings.use_voiceprint, "启用声纹门控");
 
@@ -984,49 +1040,54 @@ impl VoiceApp {
             });
 
             for index in 0..3 {
-                ui.row().gap(8).w_fill().children(|ui| {
-                    let recorded = self.clips.get(index);
-                    ui.text(format!("第 {} 段", index + 1));
-                    if let Some(clip) = recorded {
-                        let seconds = clip.len() as f32 / TARGET_RATE as f32;
-                        ui.text(format!("{seconds:.1} 秒")).muted();
-                        ui.spacer();
-                        if ui.button("重录").small().clicked() {
-                            self.clips.remove(index);
-                        }
-                    } else {
-                        ui.text("未录制").muted();
-                        ui.spacer();
-                        let busy = self.recorder.is_some();
-                        if self.recorder.is_some() && self.clips.len() == index {
-                            if ui.button("停止并保存").primary().clicked() {
-                                if let Some(mut recorder) = self.recorder.take() {
-                                    match recorder.stop() {
-                                        Ok(samples) => {
-                                            let seconds = samples.len() as f32 / TARGET_RATE as f32;
-                                            if seconds < 2.0 {
-                                                self.status = "这段太短，至少 2 秒".to_string();
-                                            } else {
-                                                self.clips.push(samples);
-                                                self.status = "已保存一段".to_string();
+                ui.card().p(12).gap(6).w_fill().children(|ui| {
+                    ui.row().gap(8).w_fill().children(|ui| {
+                        ui.text(format!("第 {} / 3 段", index + 1));
+                        if let Some(clip) = self.clips.get(index) {
+                            let seconds = clip.len() as f32 / TARGET_RATE as f32;
+                            ui.text(format!("已录好 {seconds:.1} 秒")).muted();
+                            ui.spacer();
+                            if ui.button("重录").small().clicked() {
+                                self.clips.remove(index);
+                            }
+                        } else {
+                            ui.spacer();
+                            let busy = self.recorder.is_some();
+                            if self.recorder.is_some() && self.clips.len() == index {
+                                if ui.button("结束录音").primary().clicked() {
+                                    if let Some(mut recorder) = self.recorder.take() {
+                                        match recorder.stop() {
+                                            Ok(samples) => {
+                                                let seconds =
+                                                    samples.len() as f32 / TARGET_RATE as f32;
+                                                if seconds < 2.0 {
+                                                    self.status = "这段太短，至少 2 秒".to_string();
+                                                } else {
+                                                    self.clips.push(samples);
+                                                    self.status = "这段已录好".to_string();
+                                                }
                                             }
+                                            Err(error) => self.status = format!("录制失败：{error}"),
                                         }
-                                        Err(error) => self.status = format!("录制失败：{error}"),
                                     }
                                 }
-                            }
-                        } else if !busy && ui.button("开始录制").clicked() {
-                            match Recorder::start(self.settings.device_name().as_deref(), 30.0) {
-                                Ok(recorder) => {
-                                    self.recorder = Some(recorder);
-                                    self.status = "录制中，点「停止并保存」".to_string();
+                            } else if !busy && ui.button("开始朗读").clicked() {
+                                match Recorder::start(
+                                    self.settings.device_name().as_deref(),
+                                    30.0,
+                                ) {
+                                    Ok(recorder) => {
+                                        self.recorder = Some(recorder);
+                                        self.status = "正在录音，读完后点「结束录音」".to_string();
+                                    }
+                                    Err(error) => self.status = format!("无法录音：{error}"),
                                 }
-                                Err(error) => self.status = format!("无法录音：{error}"),
+                            } else if busy {
+                                ui.text("先完成上一段").muted();
                             }
-                        } else if busy {
-                            ui.text("另一段正在录制").muted();
                         }
-                    }
+                    });
+                    ui.text(PASSAGES[index]).muted();
                 });
             }
 
@@ -1048,6 +1109,9 @@ impl VoiceApp {
                     self.clips.clear();
                     self.status = "已清空录制".to_string();
                 }
+                if self.enrolling {
+                    ui.text("正在生成…").muted();
+                }
             });
 
             ui.field("声纹文件")
@@ -1061,26 +1125,6 @@ impl VoiceApp {
                         self.saved = false;
                     }
                 });
-        });
-    }
-
-    fn section_microphone(&mut self, ui: &mut Ui<'_>) {
-        ui.card().p(16).gap(12).w_fill().children(|ui| {
-            ui.row().gap(8).w_fill().children(|ui| {
-                let options: Vec<(String, String)> =
-                    std::iter::once(("".to_string(), "系统默认".to_string()))
-                        .chain(self.devices.iter().map(|name| (name.clone(), name.clone())))
-                        .collect();
-                if ui.select(&mut self.settings.device, &options).changed() {
-                    self.saved = false;
-                }
-                if ui.button("刷新设备").clicked() {
-                    self.devices = enroll::input_devices();
-                    self.status = format!("找到 {} 个输入设备", self.devices.len());
-                }
-            });
-            ui.text("留空使用系统默认输入设备；列表来自 cpal 枚举。")
-                .muted();
         });
     }
 
@@ -1243,6 +1287,22 @@ impl VoiceApp {
     }
 }
 
+fn cursor_position() -> (f32, f32) {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::Foundation::POINT;
+        use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+        let mut point = POINT { x: 0, y: 0 };
+        if GetCursorPos(&mut point) != 0 {
+            let scale = GetDpiForSystem() as f32 / 96.0;
+            let scale = if scale > 0.1 { scale } else { 1.0 };
+            return (point.x as f32 / scale, point.y as f32 / scale);
+        }
+    }
+    (200.0, 200.0)
+}
+
 fn log_line(home: &std::path::Path, message: &str) {
     use std::io::Write;
     let path = home.join("app.log");
@@ -1351,6 +1411,50 @@ mod tests {
     }
 
     #[test]
+    fn dictation_is_key_only_and_no_microphone_nav() {
+        let harness = harness("controls");
+        assert!(harness.find(Role::Button, "开始听写").is_none());
+        assert!(harness.find(Role::Link, "麦克风").is_none());
+    }
+
+    #[test]
+    fn dictionary_lists_terms_with_comma_separated_variants() {
+        let home = temp_home("commas");
+        let mut harness = Harness::with(
+            Setup::new().size(920, 700),
+            VoiceApp::new(home.clone(), None),
+        );
+        harness.app.dictionary.add_variant("JSON", "杰森");
+        harness.app.dictionary.add_variant("JSON", "杰生");
+        harness.app.section = Section::Dictionary;
+        harness.frame();
+        assert!(harness.find(Role::Label, "杰森，杰生").is_some());
+    }
+
+    #[test]
+    fn voiceprint_shows_the_reading_passages() {
+        let mut harness = harness("passages");
+        harness.app.section = Section::Voiceprint;
+        harness.frame();
+        assert!(harness.find(Role::Label, PASSAGES[0]).is_some());
+        assert!(harness.find(Role::Label, "第 1 / 3 段").is_some());
+    }
+
+    #[test]
+    fn settings_persist_without_pressing_save() {
+        let home = temp_home("autosave");
+        let mut harness = Harness::with(
+            Setup::new().size(920, 700),
+            VoiceApp::new(home.clone(), None),
+        );
+        harness.app.settings.threads = 3;
+        harness.app.saved = false;
+        harness.frame();
+        let text = std::fs::read_to_string(settings_path(&home)).unwrap_or_default();
+        assert!(text.contains("\"threads\": 3"));
+    }
+
+    #[test]
     fn sidebar_sits_at_the_top_of_the_window() {
         let harness = harness("align");
         let link = harness.find(Role::Link, "识别").expect("navigation item");
@@ -1377,7 +1481,7 @@ mod tests {
         let record_buttons = harness
             .all(Role::Button)
             .iter()
-            .filter(|element| element.name() == Some("开始录制"))
+            .filter(|element| element.name() == Some("开始朗读"))
             .count();
         assert_eq!(record_buttons, 3);
     }
