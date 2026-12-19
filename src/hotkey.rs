@@ -78,6 +78,48 @@ fn leak_name(value: String) -> &'static str {
     Box::leak(value.into_boxed_str())
 }
 
+impl KeySpec {
+    pub fn from_code(code: u32) -> Option<Self> {
+        let named: Option<&'static str> = match code {
+            0xA3 => Some("RightCtrl"),
+            0xA5 => Some("RightAlt"),
+            0xA2 => Some("LeftCtrl"),
+            0xA4 => Some("LeftAlt"),
+            0xA1 => Some("RightShift"),
+            0xA0 => Some("LeftShift"),
+            0x14 => Some("CapsLock"),
+            0x91 => Some("ScrollLock"),
+            0x13 => Some("Pause"),
+            0x20 => Some("Space"),
+            0x09 => Some("Tab"),
+            0x2D => Some("Insert"),
+            _ => None,
+        };
+        if let Some(name) = named {
+            return Some(Self { code, name });
+        }
+        if (0x70..=0x87).contains(&code) {
+            return Some(Self {
+                code,
+                name: leak_name(format!("F{}", code - 0x70 + 1)),
+            });
+        }
+        if (b'A' as u32..=b'Z' as u32).contains(&code) {
+            return Some(Self {
+                code,
+                name: leak_name(((code as u8) as char).to_string()),
+            });
+        }
+        if (b'0' as u32..=b'9' as u32).contains(&code) {
+            return Some(Self {
+                code,
+                name: leak_name(((code as u8) as char).to_string()),
+            });
+        }
+        None
+    }
+}
+
 impl Default for KeySpec {
     fn default() -> Self {
         Self {
@@ -238,6 +280,87 @@ impl Drop for HoldListener {
     }
 }
 
+#[cfg(windows)]
+pub fn capture_key(timeout: std::time::Duration) -> Result<KeySpec> {
+    use std::sync::mpsc;
+    use std::sync::{Mutex, OnceLock};
+    use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CallNextHookEx, DispatchMessageW, PeekMessageW, SetWindowsHookExW, TranslateMessage,
+        UnhookWindowsHookEx, KBDLLHOOKSTRUCT, MSG, PM_REMOVE, WH_KEYBOARD_LL, WM_KEYDOWN,
+        WM_SYSKEYDOWN,
+    };
+
+    static CAPTURE: OnceLock<Mutex<Option<mpsc::Sender<u32>>>> = OnceLock::new();
+    let slot = CAPTURE.get_or_init(|| Mutex::new(None));
+    let (sender, receiver) = mpsc::channel();
+    {
+        let mut guard = slot
+            .lock()
+            .map_err(|_| anyhow::anyhow!("key capture busy"))?;
+        *guard = Some(sender);
+    }
+
+    unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        if code >= 0 {
+            let info = &*(lparam as *const KBDLLHOOKSTRUCT);
+            let message = wparam as u32;
+            if message == WM_KEYDOWN || message == WM_SYSKEYDOWN {
+                if let Some(slot) = CAPTURE.get() {
+                    if let Ok(guard) = slot.lock() {
+                        if let Some(sender) = guard.as_ref() {
+                            let _ = sender.send(info.vkCode);
+                        }
+                    }
+                }
+            }
+        }
+        CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
+    }
+
+    let installed =
+        unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), std::ptr::null_mut(), 0) };
+    if installed.is_null() {
+        if let Ok(mut guard) = slot.lock() {
+            *guard = None;
+        }
+        bail!("cannot install the keyboard hook");
+    }
+
+    let deadline = std::time::Instant::now() + timeout;
+    let mut captured = None;
+    let mut message: MSG = unsafe { std::mem::zeroed() };
+
+    while std::time::Instant::now() < deadline {
+        while unsafe { PeekMessageW(&mut message, std::ptr::null_mut(), 0, 0, PM_REMOVE) } != 0 {
+            unsafe {
+                TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+        }
+        match receiver.recv_timeout(std::time::Duration::from_millis(30)) {
+            Ok(code) => {
+                captured = Some(code);
+                break;
+            }
+            Err(_) => continue,
+        }
+    }
+
+    unsafe { UnhookWindowsHookEx(installed) };
+    if let Ok(mut guard) = slot.lock() {
+        *guard = None;
+    }
+
+    let code = captured.ok_or_else(|| anyhow::anyhow!("10 秒内没有捕获到按键"))?;
+    KeySpec::from_code(code)
+        .ok_or_else(|| anyhow::anyhow!("这个按键不支持，改用 F1-F24、字母数字或 Ctrl/Alt/Shift"))
+}
+
+#[cfg(not(windows))]
+pub fn capture_key(_timeout: std::time::Duration) -> Result<KeySpec> {
+    bail!("key capture needs Windows in this build")
+}
 #[cfg(test)]
 mod tests {
     use super::*;
