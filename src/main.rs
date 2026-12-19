@@ -430,10 +430,7 @@ fn models(store: &Store, command: ModelsCommand) -> Result<()> {
                 println!("no HuggingFace model matched {query}");
                 return Ok(());
             }
-            println!(
-                "{:<58} {:>10} {:>7}  task",
-                "repo", "downloads", "likes"
-            );
+            println!("{:<58} {:>10} {:>7}  task", "repo", "downloads", "likes");
             for model in results {
                 println!(
                     "{:<58} {:>10} {:>7}  {}",

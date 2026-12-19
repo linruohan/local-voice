@@ -115,7 +115,6 @@ impl Session {
         self.recording.load(Ordering::Relaxed)
     }
 
-
     pub fn is_finished(&self) -> bool {
         self.handle
             .as_ref()

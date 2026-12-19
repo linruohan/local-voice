@@ -143,7 +143,7 @@ impl Dictionary {
         if pairs.is_empty() {
             return (text.to_string(), 0);
         }
-        pairs.sort_by(|left, right| right.0.chars().count().cmp(&left.0.chars().count()));
+        pairs.sort_by_key(|left| std::cmp::Reverse(left.0.chars().count()));
 
         let source: Vec<char> = text.chars().collect();
         let mut out = String::with_capacity(text.len());

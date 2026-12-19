@@ -150,11 +150,7 @@ pub fn normalize_language(language: &str) -> Option<String> {
     if value.is_empty() || value == "auto" {
         return None;
     }
-    let head = value
-        .split(['-', '_'])
-        .next()
-        .unwrap_or("")
-        .to_string();
+    let head = value.split(['-', '_']).next().unwrap_or("").to_string();
     match head.as_str() {
         "zh" | "en" | "ja" | "ko" | "yue" => Some(head),
         _ => None,

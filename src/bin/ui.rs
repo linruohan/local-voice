@@ -567,8 +567,14 @@ impl App for VoiceApp {
         self.poll_background();
 
         ui.column().fill().children(|ui| {
-            ui.row().fill().children(|ui| {
-                ui.column().w(190).p(12).gap(2).children(|ui| {
+            ui.row().fill().items_start().children(|ui| {
+                ui.column()
+                    .w(190)
+                    .h_fill()
+                    .p(12)
+                    .gap(2)
+                    .justify_start()
+                    .children(|ui| {
                     ui.heading("本地语音输入").text_sm();
                     ui.text("SenseVoice · 全本地").muted();
                     ui.separator();
@@ -789,8 +795,7 @@ impl VoiceApp {
 
     fn section_hold(&mut self, ui: &mut Ui<'_>) {
         ui.card().p(16).gap(12).w_fill().children(|ui| {
-            ui.text("按键全局生效，任意窗口都能用。")
-                .muted();
+            ui.text("按键全局生效，任意窗口都能用。").muted();
             ui.form().children(|ui| {
                 ui.field("启用").children(|ui| {
                     if ui
@@ -802,14 +807,16 @@ impl VoiceApp {
                     }
                 });
                 ui.field("触发方式")
-                    .description("按住：按下说话、松开立刻识别；按一下：按一次开始，再按一次停止并识别")
+                    .description(
+                        "按住：按下说话、松开立刻识别；按一下：按一次开始，再按一次停止并识别",
+                    )
                     .children(|ui| {
-                        let changed = ui
-                            .segmented(&mut self.settings.trigger_mode)
-                            .children(|group| {
-                                group.item("hold".to_string(), "按住说话");
-                                group.item("toggle".to_string(), "按一下开关");
-                            });
+                        let changed =
+                            ui.segmented(&mut self.settings.trigger_mode)
+                                .children(|group| {
+                                    group.item("hold".to_string(), "按住说话");
+                                    group.item("toggle".to_string(), "按一下开关");
+                                });
                         if changed {
                             self.saved = false;
                             self.reset_hotkey();
@@ -1341,6 +1348,15 @@ mod tests {
             );
         }
         assert!(harness.find(Role::Switch, "启用 VAD").is_some());
+    }
+
+    #[test]
+    fn sidebar_sits_at_the_top_of_the_window() {
+        let harness = harness("align");
+        let link = harness.find(Role::Link, "识别").expect("navigation item");
+        let rect = link.rect();
+        assert!(rect.y < 80.0, "sidebar starts too low: y={}", rect.y);
+        assert!(rect.x < 200.0, "sidebar is not on the left: x={}", rect.x);
     }
 
     #[test]

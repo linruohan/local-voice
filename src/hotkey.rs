@@ -154,9 +154,10 @@ impl HoldListener {
                                             callback(HoldEvent::Down);
                                         }
                                     } else if (message == WM_KEYUP || message == WM_SYSKEYUP)
-                                        && PRESSED.swap(false, Ordering::Relaxed) {
-                                            callback(HoldEvent::Up);
-                                        }
+                                        && PRESSED.swap(false, Ordering::Relaxed)
+                                    {
+                                        callback(HoldEvent::Up);
+                                    }
                                 }
                             }
                         }
