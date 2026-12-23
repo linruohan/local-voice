@@ -117,10 +117,19 @@ pub fn check_repo(repo: &str) -> Result<()> {
 }
 
 pub fn agent() -> ureq::Agent {
+    agent_with_redirects(5)
+}
+
+pub(crate) fn agent_no_redirect() -> ureq::Agent {
+    agent_with_redirects(0)
+}
+
+fn agent_with_redirects(redirects: u32) -> ureq::Agent {
     let mut builder = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(20))
         .timeout_read(Duration::from_secs(120))
-        .timeout_write(Duration::from_secs(60));
+        .timeout_write(Duration::from_secs(60))
+        .redirects(redirects);
     if let Some(proxy) = proxy_from_env() {
         if let Ok(proxy) = ureq::Proxy::new(&proxy) {
             builder = builder.proxy(proxy);
@@ -170,15 +179,62 @@ fn proxy_from_env() -> Option<String> {
     None
 }
 
+pub(crate) fn retryable_status(code: u16) -> bool {
+    matches!(code, 408 | 425 | 429 | 500 | 502 | 503 | 504)
+}
+
+pub(crate) fn retry_after_seconds(error: &ureq::Error) -> Option<u64> {
+    match error {
+        ureq::Error::Status(_, response) => response
+            .header("Retry-After")
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .filter(|seconds| *seconds > 0),
+        ureq::Error::Transport(_) => None,
+    }
+}
+
+pub(crate) fn retry_delay(attempt: u32, status: Option<u16>, retry_after: Option<u64>) -> Duration {
+    if let Some(seconds) = retry_after {
+        return Duration::from_secs(seconds.clamp(1, 60));
+    }
+    let base = if status == Some(429) { 2 } else { 1 };
+    Duration::from_secs((base << (attempt.saturating_sub(1))).min(30))
+}
+
 fn get(url: &str) -> Result<String> {
-    let response = agent()
-        .get(url)
-        .set("User-Agent", "local-voice")
-        .call()
-        .with_context(|| format!("request failed: {url}"))?;
-    response
-        .into_string()
-        .with_context(|| format!("cannot read the response from {url}"))
+    let mut last_error = None;
+    for attempt in 1..=4 {
+        match agent()
+            .get(url)
+            .set("User-Agent", "local-voice")
+            .call()
+        {
+            Ok(response) => {
+                return response
+                    .into_string()
+                    .with_context(|| format!("cannot read the response from {url}"));
+            }
+            Err(error) => {
+                let retry = match &error {
+                    ureq::Error::Status(code, _) => retryable_status(*code),
+                    ureq::Error::Transport(_) => true,
+                };
+                let status = match &error {
+                    ureq::Error::Status(code, _) => Some(*code),
+                    ureq::Error::Transport(_) => None,
+                };
+                let wait = retry_delay(attempt, status, retry_after_seconds(&error));
+                let wrapped = anyhow::Error::new(error).context(format!("request failed: {url}"));
+                if attempt < 4 && retry {
+                    std::thread::sleep(wait);
+                    last_error = Some(wrapped);
+                    continue;
+                }
+                return Err(wrapped);
+            }
+        }
+    }
+    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("request failed: {url}")))
 }
 
 fn encode(value: &str) -> String {
@@ -202,5 +258,13 @@ mod tests {
     fn encodes_spaces_and_keeps_slashes_when_asked() {
         assert_eq!(encode("a b"), "a%20b");
         assert!(resolve_url("owner/repo", "sub dir/file.onnx").ends_with("sub%20dir/file.onnx"));
+    }
+
+    #[test]
+    fn waits_longer_when_rate_limited() {
+        assert_eq!(retry_delay(1, Some(429), None), Duration::from_secs(2));
+        assert_eq!(retry_delay(2, Some(503), None), Duration::from_secs(2));
+        assert_eq!(retry_delay(1, Some(429), Some(7)), Duration::from_secs(7));
+        assert!(retryable_status(429));
     }
 }

@@ -23,6 +23,10 @@ pub struct Settings {
     pub trigger_mode: String,
     pub type_at_cursor: bool,
     pub models_dir: String,
+    /// Show a live draft while the key is held. Off skips preview decoding.
+    pub live_preview: bool,
+    /// Seconds of idle time before the engine is unloaded. 0 keeps it resident.
+    pub idle_unload_seconds: u32,
 }
 
 impl Default for Settings {
@@ -41,6 +45,8 @@ impl Default for Settings {
             trigger_mode: "hold".to_string(),
             type_at_cursor: true,
             models_dir: String::new(),
+            live_preview: true,
+            idle_unload_seconds: 180,
         }
     }
 }
@@ -107,6 +113,9 @@ impl Settings {
         if !matches!(self.strictness.as_str(), "relaxed" | "standard" | "strict") {
             self.strictness = "standard".to_string();
         }
+        if self.idle_unload_seconds > 0 {
+            self.idle_unload_seconds = self.idle_unload_seconds.clamp(30, 3_600);
+        }
     }
 }
 
@@ -124,6 +133,8 @@ mod tests {
         assert_eq!(settings.language, "auto");
         assert!(settings.use_vad);
         assert!(settings.threads >= 1);
+        assert!(settings.live_preview);
+        assert_eq!(settings.idle_unload_seconds, 180);
     }
 
     #[test]

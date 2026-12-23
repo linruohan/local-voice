@@ -31,36 +31,22 @@ pub fn read_wav(path: &Path) -> Result<Clip> {
     }
 
     let channels = spec.channels as usize;
-    let interleaved: Vec<f32> = match spec.sample_format {
-        hound::SampleFormat::Float => reader
-            .samples::<f32>()
-            .collect::<std::result::Result<Vec<_>, _>>()
+    let frames = reader.duration() as usize;
+    let samples = match spec.sample_format {
+        hound::SampleFormat::Float => decode_mono(reader.samples::<f32>(), channels, frames)
             .with_context(|| format!("cannot decode float samples in {}", path.display()))?,
         hound::SampleFormat::Int => {
             let bits = spec.bits_per_sample.clamp(1, 32);
             let scale = (1u64 << (bits - 1)) as f32;
-            reader
-                .samples::<i32>()
-                .map(|value| value.map(|sample| sample as f32 / scale))
-                .collect::<std::result::Result<Vec<_>, _>>()
-                .with_context(|| format!("cannot decode integer samples in {}", path.display()))?
+            decode_mono(
+                reader
+                    .samples::<i32>()
+                    .map(|value| value.map(|sample| sample as f32 / scale)),
+                channels,
+                frames,
+            )
+            .with_context(|| format!("cannot decode integer samples in {}", path.display()))?
         }
-    };
-
-    let samples = if channels == 1 {
-        interleaved
-    } else {
-        let frames = interleaved.len() / channels;
-        let mut mixed = Vec::with_capacity(frames);
-        for frame in 0..frames {
-            let base = frame * channels;
-            let mut sum = 0.0f32;
-            for channel in 0..channels {
-                sum += interleaved[base + channel];
-            }
-            mixed.push(sum / channels as f32);
-        }
-        mixed
     };
 
     Ok(Clip {
@@ -69,9 +55,35 @@ pub fn read_wav(path: &Path) -> Result<Clip> {
     })
 }
 
-pub fn to_target_rate(clip: &Clip) -> Vec<f32> {
+fn decode_mono<I>(samples: I, channels: usize, frames: usize) -> Result<Vec<f32>>
+where
+    I: Iterator<Item = std::result::Result<f32, hound::Error>>,
+{
+    if channels == 1 {
+        return samples
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into);
+    }
+
+    let mut mixed = Vec::with_capacity(frames);
+    let mut iter = samples;
+    loop {
+        let mut sum = 0.0f32;
+        for channel in 0..channels {
+            match iter.next() {
+                Some(Ok(sample)) => sum += sample,
+                Some(Err(error)) => return Err(error.into()),
+                None if channel == 0 => return Ok(mixed),
+                None => return Ok(mixed),
+            }
+        }
+        mixed.push(sum / channels as f32);
+    }
+}
+
+pub fn to_target_rate(clip: Clip) -> Vec<f32> {
     if clip.sample_rate == TARGET_RATE {
-        return clip.samples.clone();
+        return clip.samples;
     }
     resample(&clip.samples, clip.sample_rate, TARGET_RATE)
 }
@@ -83,6 +95,15 @@ pub fn resample(input: &[f32], from: u32, to: u32) -> Vec<f32> {
     if from == to {
         return input.to_vec();
     }
+
+    let filtered;
+    let input = if from > to {
+        let mut filter = LowPass::new(from, to);
+        filtered = filter.filter(input);
+        filtered.as_slice()
+    } else {
+        input
+    };
 
     let ratio = from as f64 / to as f64;
     let out_len = ((input.len() as f64) / ratio).floor() as usize;
@@ -124,8 +145,16 @@ pub struct StreamResampler {
     to: u32,
     position: f64,
     buffer: Vec<f32>,
-    /// Anti-aliasing filter used when downsampling; linear interpolation
-    /// alone lets high frequencies fold into the speech band.
+    /// First live sample in `buffer`; consumed prefix is compacted lazily.
+    start: usize,
+    /// Last consumed sample, used as the cubic `p0` at the live window edge.
+    prev: f32,
+    has_prev: bool,
+    filtered: Vec<f32>,
+    /// Silence used to drain the interpolator; reused across captures.
+    flush_pad: Vec<f32>,
+    /// Anti-aliasing filter used when downsampling so high frequencies do not
+    /// fold into the speech band.
     low_pass: Option<LowPass>,
 }
 
@@ -141,42 +170,93 @@ impl StreamResampler {
             to,
             position: 0.0,
             buffer: Vec::new(),
+            start: 0,
+            prev: 0.0,
+            has_prev: false,
+            filtered: Vec::new(),
+            flush_pad: Vec::new(),
             low_pass,
         }
     }
 
     pub fn push(&mut self, samples: &[f32]) -> Vec<f32> {
+        let mut out = Vec::new();
+        self.push_into(samples, &mut out);
+        out
+    }
+
+    /// Same as [`push`], but reuse `out` across capture polls.
+    pub fn push_into(&mut self, samples: &[f32], out: &mut Vec<f32>) {
+        out.clear();
         if samples.is_empty() {
-            return Vec::new();
+            return;
         }
         if self.from == self.to {
-            return samples.to_vec();
+            out.extend_from_slice(samples);
+            return;
         }
 
-        let filtered = match &mut self.low_pass {
-            Some(filter) => filter.filter(samples),
-            None => samples.to_vec(),
-        };
-        self.buffer.extend_from_slice(&filtered);
+        match &mut self.low_pass {
+            Some(filter) => filter.filter_into(samples, &mut self.filtered),
+            None => {
+                self.filtered.clear();
+                self.filtered.extend_from_slice(samples);
+            }
+        }
+        self.buffer.extend_from_slice(&self.filtered);
         let ratio = self.from as f64 / self.to as f64;
-        let mut out = Vec::new();
 
-        while self.position + 1.0 < self.buffer.len() as f64 {
+        loop {
+            let live_len = self.buffer.len() - self.start;
+            // Cubic needs p3 at base+2, so wait until two samples past the
+            // current position are available.
+            if self.position + 2.0 >= live_len as f64 {
+                break;
+            }
             let base = self.position.floor() as usize;
             let fraction = (self.position - base as f64) as f32;
-            let left = self.buffer[base];
-            let right = self.buffer[base + 1];
-            out.push(left + (right - left) * fraction);
+            let live = &self.buffer[self.start..];
+            let p0 = if base == 0 {
+                if self.has_prev {
+                    self.prev
+                } else {
+                    live[0]
+                }
+            } else {
+                live[base - 1]
+            };
+            out.push(cubic(p0, live[base], live[base + 1], live[base + 2], fraction));
             self.position += ratio;
         }
 
+        let live_len = self.buffer.len() - self.start;
         let consumed = self.position.floor() as usize;
-        if consumed > 0 && consumed <= self.buffer.len() {
-            self.buffer.drain(0..consumed);
+        if consumed > 0 && consumed <= live_len {
+            self.prev = self.buffer[self.start + consumed - 1];
+            self.has_prev = true;
+            self.start += consumed;
             self.position -= consumed as f64;
+            if self.start >= 4096 && self.start * 2 >= self.buffer.len() {
+                self.buffer.drain(0..self.start);
+                self.start = 0;
+            }
         }
+    }
 
-        out
+    /// Emit the samples still sitting in the interpolator and low-pass delay
+    /// lines. A few milliseconds of silence is enough to drain them.
+    pub fn flush_into(&mut self, out: &mut Vec<f32>) {
+        out.clear();
+        if self.from == self.to {
+            return;
+        }
+        let pad = (self.from as usize / 200).max(16);
+        if self.flush_pad.len() != pad {
+            self.flush_pad.resize(pad, 0.0);
+        }
+        let zeros = std::mem::take(&mut self.flush_pad);
+        self.push_into(&zeros, out);
+        self.flush_pad = zeros;
     }
 }
 
@@ -244,13 +324,18 @@ impl LowPass {
     }
 
     fn filter(&mut self, samples: &[f32]) -> Vec<f32> {
-        samples
-            .iter()
-            .map(|&sample| {
-                let first = self.stages[0].step(sample);
-                self.stages[1].step(first)
-            })
-            .collect()
+        let mut out = Vec::new();
+        self.filter_into(samples, &mut out);
+        out
+    }
+
+    fn filter_into(&mut self, samples: &[f32], out: &mut Vec<f32>) {
+        out.clear();
+        out.reserve(samples.len());
+        for &sample in samples {
+            let first = self.stages[0].step(sample);
+            out.push(self.stages[1].step(first));
+        }
     }
 }
 
@@ -292,6 +377,12 @@ mod tests {
             out.extend(resampler.push(chunk));
         }
         assert!(out.len() >= 15_900 && out.len() <= 16_100, "{}", out.len());
+        let before = out.len();
+        let mut tail = Vec::new();
+        resampler.flush_into(&mut tail);
+        out.extend(tail);
+        assert!(out.len() >= before, "{}", out.len());
+        assert!(out.len() <= 16_200, "{}", out.len());
     }
 
     #[test]
@@ -328,6 +419,83 @@ mod tests {
             peak(&low) > 0.9,
             "1 kHz tone should pass, got {}",
             peak(&low)
+        );
+    }
+
+    #[test]
+    fn file_resample_suppresses_aliasing() {
+        let make = |freq: f32| -> Vec<f32> {
+            (0..48_000)
+                .map(|i| (2.0 * std::f32::consts::PI * freq * i as f32 / 48_000.0).sin())
+                .collect()
+        };
+        let peak =
+            |samples: &[f32]| -> f32 { samples.iter().fold(0.0f32, |max, v| max.max(v.abs())) };
+        let aliased = resample(&make(12_000.0), 48_000, 16_000);
+        let low = resample(&make(1_000.0), 48_000, 16_000);
+        assert!(
+            peak(&aliased[1_000..]) < 0.15,
+            "12 kHz tone should be damped, got {}",
+            peak(&aliased[1_000..])
+        );
+        assert!(
+            peak(&low[1_000..]) > 0.85,
+            "1 kHz tone should pass, got {}",
+            peak(&low[1_000..])
+        );
+    }
+
+    #[test]
+    fn stereo_wav_mixes_to_mono() {
+        let path = std::env::temp_dir().join(format!(
+            "local-voice-stereo-{}.wav",
+            std::process::id()
+        ));
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: 16_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        {
+            let mut writer = hound::WavWriter::create(&path, spec).unwrap();
+            writer.write_sample(1000i16).unwrap();
+            writer.write_sample(3000i16).unwrap();
+            writer.write_sample(-2000i16).unwrap();
+            writer.write_sample(0i16).unwrap();
+            writer.finalize().unwrap();
+        }
+        let clip = read_wav(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(clip.sample_rate, 16_000);
+        assert_eq!(clip.samples.len(), 2);
+        assert!((clip.samples[0] - (2000.0 / 32768.0)).abs() < 1e-6);
+        assert!((clip.samples[1] - (-1000.0 / 32768.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn streaming_cubic_tracks_file_resample() {
+        let input: Vec<f32> = (0..48_000)
+            .map(|i| (2.0 * std::f32::consts::PI * 1_000.0 * i as f32 / 48_000.0).sin())
+            .collect();
+        let file = resample(&input, 48_000, 16_000);
+        let mut resampler = StreamResampler::new(48_000, 16_000);
+        let mut streamed = Vec::new();
+        for chunk in input.chunks(480) {
+            streamed.extend(resampler.push(chunk));
+        }
+        let mut tail = Vec::new();
+        resampler.flush_into(&mut tail);
+        streamed.extend(tail);
+        let n = file.len().min(streamed.len()).saturating_sub(200);
+        assert!(n > 1_000, "not enough overlapping samples");
+        let mut worst = 0.0f32;
+        for index in 200..n {
+            worst = worst.max((file[index] - streamed[index]).abs());
+        }
+        assert!(
+            worst < 0.05,
+            "streaming cubic drifted from file resample by {worst}"
         );
     }
 }

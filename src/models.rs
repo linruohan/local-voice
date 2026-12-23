@@ -1,6 +1,9 @@
-use std::fs;
-use std::io::{BufWriter, Read, Write};
+use std::collections::HashMap;
+use std::fs::{self, OpenOptions};
+use std::io::{BufWriter, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use sha2::{Digest, Sha256};
@@ -117,6 +120,7 @@ pub fn asset(role: Role) -> &'static Asset {
         .expect("asset table is complete")
 }
 
+#[derive(Clone)]
 pub struct Store {
     home: PathBuf,
     models: PathBuf,
@@ -206,6 +210,28 @@ impl Store {
         ASSETS.iter().all(|asset| self.is_installed(asset))
     }
 
+    /// Models required for live dictation. The speaker model is only needed
+    /// when the voiceprint gate is on; enrollment still asks for it separately.
+    pub fn ready_for_dictation(&self, need_speaker: bool) -> bool {
+        self.is_installed(asset(Role::AsrModel))
+            && self.is_installed(asset(Role::AsrTokens))
+            && self.is_installed(asset(Role::Vad))
+            && (!need_speaker || self.is_installed(asset(Role::Speaker)))
+    }
+
+    pub fn missing_for_dictation(&self, need_speaker: bool) -> usize {
+        let mut missing = 0usize;
+        for role in [Role::AsrModel, Role::AsrTokens, Role::Vad] {
+            if !self.is_installed(asset(role)) {
+                missing += 1;
+            }
+        }
+        if need_speaker && !self.is_installed(asset(Role::Speaker)) {
+            missing += 1;
+        }
+        missing
+    }
+
     pub fn import_dir(&self, source: &Path) -> Result<Vec<String>> {
         if !source.is_dir() {
             bail!("{} is not a directory", source.display());
@@ -215,6 +241,7 @@ impl Store {
         collect_files(source, &mut files)?;
 
         let mut imported = Vec::new();
+        let mut hashes: HashMap<PathBuf, String> = HashMap::new();
 
         for asset in ASSETS.iter() {
             if self.is_installed(asset) {
@@ -227,7 +254,14 @@ impl Store {
                 if size != asset.bytes {
                     continue;
                 }
-                if sha256_file(candidate)? == asset.sha256 {
+                let digest = if let Some(cached) = hashes.get(candidate) {
+                    cached.clone()
+                } else {
+                    let digest = sha256_file(candidate)?;
+                    hashes.insert(candidate.clone(), digest.clone());
+                    digest
+                };
+                if digest == asset.sha256 {
                     found = Some(candidate.clone());
                     break;
                 }
@@ -279,7 +313,7 @@ impl Store {
             })?;
 
             if digest != asset.sha256 {
-                let _ = fs::remove_file(&part);
+                remove_download_part(&part);
                 bail!(
                     "checksum mismatch for {}: expected {}, got {}",
                     asset.file,
@@ -290,6 +324,7 @@ impl Store {
 
             fs::rename(&part, &target)
                 .with_context(|| format!("cannot move {} into place", target.display()))?;
+            remove_hasher_sidecar(&part);
             fs::write(self.marker(asset), b"ok")?;
             downloaded.push(asset.file.to_string());
         }
@@ -326,7 +361,7 @@ impl Store {
             .with_context(|| format!("cannot download {url}"))?;
 
             if digest != asset.sha256 {
-                let _ = fs::remove_file(&part);
+                remove_download_part(&part);
                 bail!(
                     "checksum mismatch for {} from HuggingFace: expected {}, got {}",
                     asset.file,
@@ -337,6 +372,7 @@ impl Store {
 
             fs::rename(&part, &target)
                 .with_context(|| format!("cannot move {} into place", target.display()))?;
+            remove_hasher_sidecar(&part);
             fs::write(self.marker(asset), b"ok")?;
             downloaded.push(asset.file.to_string());
         }
@@ -380,15 +416,17 @@ impl Store {
 
         if let Some(expected) = expected_sha {
             if !expected.eq_ignore_ascii_case(&digest) {
-                let _ = fs::remove_file(&part);
+                remove_download_part(&part);
                 bail!("checksum mismatch: expected {expected}, got {digest}");
             }
         }
 
         fs::rename(&part, &target)
             .with_context(|| format!("cannot move {} into place", target.display()))?;
+        remove_hasher_sidecar(&part);
         Ok(target)
     }
+
     pub fn verify(&self) -> Result<Vec<(String, bool)>> {
         let mut results = Vec::new();
         for asset in ASSETS.iter() {
@@ -405,6 +443,14 @@ impl Store {
             results.push((asset.file.to_string(), ok));
         }
         Ok(results)
+    }
+
+    /// Files that must pass before live dictation. The speaker model is only
+    /// required when the voiceprint gate is on.
+    pub fn required_for_dictation(need_speaker: bool) -> impl Iterator<Item = &'static Asset> {
+        ASSETS
+            .iter()
+            .filter(move |asset| need_speaker || asset.role != Role::Speaker)
     }
 }
 
@@ -440,46 +486,430 @@ pub fn sha256_file(path: &Path) -> Result<String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
+/// Incremental SHA-256 that can be checkpointed next to a `.part` file, so a
+/// resumed download does not re-read hundreds of megabytes just to rebuild
+/// the hasher.
+#[derive(Clone)]
+struct Sha256State {
+    state: [u32; 8],
+    block: [u8; 64],
+    filled: usize,
+    bytes: u64,
+}
+
+const SHA256_INIT: [u32; 8] = [
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+];
+const HASHER_MAGIC: &[u8; 8] = b"LVSHA256";
+const HASHER_VERSION: u32 = 1;
+const HASHER_RECORD_LEN: usize = 8 + 4 + 8 + 32 + 1 + 64;
+
+impl Sha256State {
+    fn new() -> Self {
+        Self {
+            state: SHA256_INIT,
+            block: [0; 64],
+            filled: 0,
+            bytes: 0,
+        }
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.bytes += data.len() as u64;
+        if self.filled > 0 {
+            let take = (64 - self.filled).min(data.len());
+            self.block[self.filled..self.filled + take].copy_from_slice(&data[..take]);
+            self.filled += take;
+            data = &data[take..];
+            if self.filled == 64 {
+                compress_sha256_block(&mut self.state, &self.block);
+                self.filled = 0;
+            }
+        }
+        while data.len() >= 64 {
+            let mut block = [0u8; 64];
+            block.copy_from_slice(&data[..64]);
+            compress_sha256_block(&mut self.state, &block);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.block[..data.len()].copy_from_slice(data);
+            self.filled = data.len();
+        }
+    }
+
+    fn finalize(mut self) -> [u8; 32] {
+        let bit_len = self.bytes.wrapping_mul(8);
+        self.block[self.filled] = 0x80;
+        self.filled += 1;
+        if self.filled > 56 {
+            self.block[self.filled..].fill(0);
+            compress_sha256_block(&mut self.state, &self.block);
+            self.block = [0; 64];
+            self.filled = 0;
+        }
+        self.block[self.filled..56].fill(0);
+        self.block[56..].copy_from_slice(&bit_len.to_be_bytes());
+        compress_sha256_block(&mut self.state, &self.block);
+
+        let mut out = [0u8; 32];
+        for (index, word) in self.state.iter().enumerate() {
+            out[index * 4..index * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+
+    fn sidecar(part: &Path) -> PathBuf {
+        let mut name = part.as_os_str().to_os_string();
+        name.push(".sha");
+        PathBuf::from(name)
+    }
+
+    fn save(&self, path: &Path) -> Result<()> {
+        let mut record = [0u8; HASHER_RECORD_LEN];
+        record[..8].copy_from_slice(HASHER_MAGIC);
+        record[8..12].copy_from_slice(&HASHER_VERSION.to_le_bytes());
+        record[12..20].copy_from_slice(&self.bytes.to_le_bytes());
+        for (index, word) in self.state.iter().enumerate() {
+            let start = 20 + index * 4;
+            record[start..start + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        record[52] = self.filled as u8;
+        record[53..].copy_from_slice(&self.block);
+        let tmp = {
+            let mut name = path.as_os_str().to_os_string();
+            name.push(".tmp");
+            PathBuf::from(name)
+        };
+        fs::write(&tmp, record).with_context(|| format!("cannot write {}", tmp.display()))?;
+        let _ = fs::remove_file(path);
+        fs::rename(&tmp, path).with_context(|| format!("cannot move {} into place", tmp.display()))?;
+        Ok(())
+    }
+
+    fn load(path: &Path, expected_bytes: u64) -> Option<Self> {
+        let record = fs::read(path).ok()?;
+        if record.len() != HASHER_RECORD_LEN || &record[..8] != HASHER_MAGIC {
+            return None;
+        }
+        let version = u32::from_le_bytes(record[8..12].try_into().ok()?);
+        let bytes = u64::from_le_bytes(record[12..20].try_into().ok()?);
+        if version != HASHER_VERSION || bytes != expected_bytes {
+            return None;
+        }
+        let mut state = [0u32; 8];
+        for (index, word) in state.iter_mut().enumerate() {
+            let start = 20 + index * 4;
+            *word = u32::from_le_bytes(record[start..start + 4].try_into().ok()?);
+        }
+        let filled = record[52] as usize;
+        if filled >= 64 || (bytes as usize % 64) != filled {
+            return None;
+        }
+        let mut block = [0u8; 64];
+        block.copy_from_slice(&record[53..]);
+        Some(Self {
+            state,
+            block,
+            filled,
+            bytes,
+        })
+    }
+}
+
+fn compress_sha256_block(state: &mut [u32; 8], block: &[u8; 64]) {
+    use sha2::digest::generic_array::GenericArray;
+    let packed = GenericArray::clone_from_slice(block);
+    sha2::compress256(state, std::slice::from_ref(&packed));
+}
+
+fn remove_hasher_sidecar(part: &Path) {
+    let sidecar = Sha256State::sidecar(part);
+    let _ = fs::remove_file(&sidecar);
+    let mut tmp = sidecar.as_os_str().to_os_string();
+    tmp.push(".tmp");
+    let _ = fs::remove_file(PathBuf::from(tmp));
+}
+
+fn remove_download_part(part: &Path) {
+    let _ = fs::remove_file(part);
+    remove_hasher_sidecar(part);
+}
+
+const DOWNLOAD_ATTEMPTS: u32 = 4;
+
+fn retryable_status(code: u16) -> bool {
+    crate::hf::retryable_status(code)
+}
+
+fn retryable_io(kind: ErrorKind) -> bool {
+    matches!(
+        kind,
+        ErrorKind::UnexpectedEof
+            | ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::TimedOut
+            | ErrorKind::Interrupted
+            | ErrorKind::WouldBlock
+            | ErrorKind::BrokenPipe
+            | ErrorKind::NotConnected
+    )
+}
+
+fn is_retryable(error: &anyhow::Error) -> bool {
+    for cause in error.chain() {
+        if let Some(ureq_error) = cause.downcast_ref::<ureq::Error>() {
+            return match ureq_error {
+                ureq::Error::Status(code, _) => retryable_status(*code),
+                ureq::Error::Transport(_) => true,
+            };
+        }
+        if let Some(io_error) = cause.downcast_ref::<std::io::Error>() {
+            return retryable_io(io_error.kind());
+        }
+    }
+    false
+}
+
+fn retry_delay(attempt: u32, error: &anyhow::Error) -> Duration {
+    let mut status = None;
+    let mut retry_after = None;
+    for cause in error.chain() {
+        if let Some(ureq_error) = cause.downcast_ref::<ureq::Error>() {
+            status = match ureq_error {
+                ureq::Error::Status(code, _) => Some(*code),
+                ureq::Error::Transport(_) => None,
+            };
+            retry_after = crate::hf::retry_after_seconds(ureq_error);
+            break;
+        }
+    }
+    crate::hf::retry_delay(attempt, status, retry_after)
+}
+
 fn fetch_to_file<F>(url: &str, target: &Path, expected: u64, mut progress: F) -> Result<String>
 where
     F: FnMut(u64, u64),
 {
-    let response = crate::hf::agent()
-        .get(url)
-        .call()
-        .with_context(|| format!("request failed: {url}"))?;
+    let mut last_error = None;
+    for attempt in 1..=DOWNLOAD_ATTEMPTS {
+        match fetch_once(url, target, expected, &mut progress) {
+            Ok(digest) => return Ok(digest),
+            Err(error) if attempt < DOWNLOAD_ATTEMPTS && is_retryable(&error) => {
+                thread::sleep(retry_delay(attempt, &error));
+                last_error = Some(error);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("download failed: {url}")))
+}
 
-    let total = response
-        .header("content-length")
+fn content_range_total(header: &str) -> Option<u64> {
+    let total = header.rsplit('/').next()?.trim();
+    if total.is_empty() || total == "*" {
+        return None;
+    }
+    total.parse().ok().filter(|value| *value > 0)
+}
+
+fn header_u64(response: &ureq::Response, name: &str) -> Option<u64> {
+    response
+        .header(name)
         .and_then(|value| value.parse::<u64>().ok())
         .filter(|value| *value > 0)
-        .unwrap_or(expected);
+}
 
-    let mut reader = response.into_reader();
-    let file =
-        fs::File::create(target).with_context(|| format!("cannot create {}", target.display()))?;
-    let mut writer = BufWriter::new(file);
-    let mut hasher = Sha256::new();
-    let mut buffer = vec![0u8; 1 << 20];
+fn response_total(
+    response: &ureq::Response,
+    existing: u64,
+    resume: bool,
+    expected: u64,
+    linked: u64,
+) -> u64 {
+    if let Some(total) = response.header("content-range").and_then(content_range_total) {
+        return total;
+    }
+    if let Some(size) = header_u64(response, "x-linked-size") {
+        return size;
+    }
+    if linked > 0 {
+        return linked;
+    }
+    let body = header_u64(response, "content-length").unwrap_or(0);
+    if resume && body > 0 {
+        existing + body
+    } else if body > 0 {
+        body
+    } else {
+        expected
+    }
+}
+
+fn resolve_redirect(base: &str, location: &str) -> Result<String> {
+    let location = location.trim();
+    if location.is_empty() {
+        bail!("redirect from {base} is missing Location");
+    }
+    if location.starts_with("https://") || location.starts_with("http://") {
+        return Ok(location.to_string());
+    }
+    let scheme_end = base
+        .find("://")
+        .with_context(|| format!("download URL is missing a scheme: {base}"))?;
+    let rest = &base[scheme_end + 3..];
+    let host_end = rest.find('/').unwrap_or(rest.len());
+    let origin = &base[..scheme_end + 3 + host_end];
+    if location.starts_with('/') {
+        Ok(format!("{origin}{location}"))
+    } else {
+        let prefix = base.rsplit_once('/').map(|(head, _)| head).unwrap_or(origin);
+        Ok(format!("{prefix}/{location}"))
+    }
+}
+
+fn fetch_response(url: &str, range_from: u64) -> Result<(ureq::Response, u64)> {
+    let agent = crate::hf::agent_no_redirect();
+    let mut current = url.to_string();
+    let mut linked = 0u64;
+    for _ in 0..8 {
+        let mut request = agent.get(&current).set("User-Agent", "local-voice");
+        if range_from > 0 {
+            request = request.set("Range", &format!("bytes={range_from}-"));
+        }
+        let response = match request.call() {
+            Ok(response) => response,
+            Err(ureq::Error::Status(code, response)) if (300..400).contains(&code) => response,
+            Err(error) => return Err(error).with_context(|| format!("request failed: {current}")),
+        };
+        if let Some(size) = header_u64(&response, "x-linked-size") {
+            linked = size;
+        }
+        let status = response.status();
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            let location = response
+                .header("location")
+                .with_context(|| format!("redirect from {current} is missing Location"))?;
+            current = resolve_redirect(&current, location)?;
+            continue;
+        }
+        if status == 416 {
+            bail!(ureq::Error::Status(416, response));
+        }
+        if !(200..300).contains(&status) {
+            bail!(ureq::Error::Status(status, response));
+        }
+        return Ok((response, linked));
+    }
+    bail!("too many redirects while downloading {url}")
+}
+
+fn fetch_once<F>(url: &str, target: &Path, expected: u64, progress: &mut F) -> Result<String>
+where
+    F: FnMut(u64, u64),
+{
+    let mut existing = fs::metadata(target).map(|meta| meta.len()).unwrap_or(0);
+    if expected > 0 && existing > expected {
+        remove_download_part(target);
+        existing = 0;
+    }
+
+    let (response, linked) = match fetch_response(url, existing) {
+        Ok(pair) => pair,
+        Err(error)
+            if existing > 0
+                && error.chain().any(|cause| {
+                    matches!(cause.downcast_ref::<ureq::Error>(), Some(ureq::Error::Status(416, _)))
+                }) =>
+        {
+            remove_download_part(target);
+            return fetch_once(url, target, expected, progress);
+        }
+        Err(error) => return Err(error),
+    };
+
+    let resume = existing > 0 && response.status() == 206;
+    if existing > 0 && !resume {
+        existing = 0;
+    }
+
+    let total = response_total(&response, existing, resume, expected, linked);
+    let sidecar = Sha256State::sidecar(target);
+
+    let mut hasher = Sha256State::new();
     let mut done = 0u64;
+    let mut buffer = vec![0u8; 1 << 20];
     let mut last_report = 0u64;
+    if resume {
+        if let Some(saved) = Sha256State::load(&sidecar, existing) {
+            hasher = saved;
+            done = existing;
+        } else {
+            let mut prior = fs::File::open(target)
+                .with_context(|| format!("cannot reopen {}", target.display()))?;
+            loop {
+                let read = prior.read(&mut buffer)?;
+                if read == 0 {
+                    break;
+                }
+                hasher.update(&buffer[..read]);
+                done += read as u64;
+                if done - last_report >= 1 << 20 {
+                    progress(done, total);
+                    last_report = done;
+                }
+            }
+            let _ = hasher.save(&sidecar);
+        }
+    } else {
+        remove_hasher_sidecar(target);
+    }
+
+    let file = if resume {
+        OpenOptions::new()
+            .append(true)
+            .open(target)
+            .with_context(|| format!("cannot append {}", target.display()))?
+    } else {
+        fs::File::create(target).with_context(|| format!("cannot create {}", target.display()))?
+    };
+    let mut writer = BufWriter::new(file);
+    let mut reader = response.into_reader();
+
+    if done > 0 {
+        progress(done, total);
+        last_report = done;
+    }
 
     loop {
-        let read = reader.read(&mut buffer)?;
+        let read = match reader.read(&mut buffer) {
+            Ok(read) => read,
+            Err(error) => {
+                let _ = writer.flush();
+                let _ = hasher.save(&sidecar);
+                return Err(error).with_context(|| format!("cannot read {url}"));
+            }
+        };
         if read == 0 {
             break;
         }
-        writer.write_all(&buffer[..read])?;
+        if let Err(error) = writer.write_all(&buffer[..read]) {
+            let _ = writer.flush();
+            let _ = hasher.save(&sidecar);
+            return Err(error).with_context(|| format!("cannot write {}", target.display()));
+        }
         hasher.update(&buffer[..read]);
         done += read as u64;
         if done - last_report >= 1 << 20 {
+            let _ = writer.flush();
+            let _ = hasher.save(&sidecar);
             progress(done, total);
             last_report = done;
         }
     }
 
     writer.flush()?;
-    progress(done, total);
+    progress(done, if total > 0 { total } else { done });
 
     Ok(hex::encode(hasher.finalize()))
 }
@@ -499,5 +929,75 @@ mod tests {
     fn asset_sizes_match_manifest() {
         assert_eq!(ASSETS.len(), 4);
         assert_eq!(asset(Role::AsrModel).bytes, 239_233_841);
+    }
+
+    #[test]
+    fn retries_transient_http_failures() {
+        assert!(retryable_status(503));
+        assert!(retryable_status(504));
+        assert!(retryable_status(429));
+        assert!(!retryable_status(404));
+        assert!(!retryable_status(403));
+        assert!(retryable_io(ErrorKind::UnexpectedEof));
+        assert!(retryable_io(ErrorKind::ConnectionReset));
+        assert!(!retryable_io(ErrorKind::PermissionDenied));
+        assert_eq!(content_range_total("bytes 8192-54999/55000"), Some(55000));
+        assert_eq!(content_range_total("bytes 8192-54999/*"), None);
+        assert_eq!(
+            resolve_redirect(
+                "https://hf-mirror.com/owner/repo/resolve/main/tokens.txt",
+                "/api/resolve-cache/models/owner/repo/tokens.txt"
+            )
+            .unwrap(),
+            "https://hf-mirror.com/api/resolve-cache/models/owner/repo/tokens.txt"
+        );
+    }
+
+    #[test]
+    fn dictation_does_not_require_speaker_when_gate_is_off() {
+        let dir = std::env::temp_dir().join(format!(
+            "local-voice-ready-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::new(&dir);
+        assert!(!store.ready_for_dictation(false));
+        assert_eq!(store.missing_for_dictation(false), 3);
+        assert_eq!(store.missing_for_dictation(true), 4);
+        assert_eq!(Store::required_for_dictation(false).count(), 3);
+        assert_eq!(Store::required_for_dictation(true).count(), 4);
+    }
+
+    #[test]
+    fn checkpointed_hasher_matches_sha2() {
+        let payload: Vec<u8> = (0..200_000).map(|index| (index % 251) as u8).collect();
+        for len in [0usize, 1, 55, 56, 63, 64, 65, 1_000, payload.len()] {
+            let mut hasher = Sha256State::new();
+            hasher.update(&payload[..len]);
+            assert_eq!(
+                hex::encode(hasher.finalize()),
+                hex::encode(Sha256::digest(&payload[..len])),
+                "length {len}"
+            );
+        }
+
+        let split = 80_000;
+        let mut hasher = Sha256State::new();
+        hasher.update(&payload[..split]);
+        let dir = std::env::temp_dir().join(format!(
+            "local-voice-hasher-{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let sidecar = dir.join("model.part.sha");
+        hasher.save(&sidecar).unwrap();
+        let mut restored = Sha256State::load(&sidecar, split as u64).expect("checkpoint");
+        restored.update(&payload[split..]);
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(
+            hex::encode(restored.finalize()),
+            hex::encode(Sha256::digest(&payload))
+        );
+        assert!(Sha256State::load(&sidecar, split as u64).is_none());
     }
 }

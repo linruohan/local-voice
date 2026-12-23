@@ -7,6 +7,7 @@ use clap::{Parser, Subcommand};
 use local_voice::abi::{resolve_lib_dir, Sherpa, SpeakerExtractor, Vad};
 use local_voice::audio::{read_wav, to_target_rate, TARGET_RATE};
 use local_voice::chunker;
+use local_voice::config::{settings_path, Settings};
 use local_voice::dictionary::Dictionary;
 use local_voice::gate::{self, thresholds, Voiceprint};
 use local_voice::hf;
@@ -50,8 +51,8 @@ enum Command {
     },
     Transcribe {
         wav: PathBuf,
-        #[arg(long, default_value = "auto")]
-        language: String,
+        #[arg(long)]
+        language: Option<String>,
         #[arg(long)]
         json: bool,
         #[arg(long)]
@@ -60,8 +61,8 @@ enum Command {
         no_dict: bool,
         #[arg(long)]
         voiceprint: Option<PathBuf>,
-        #[arg(long, default_value = "standard")]
-        strictness: String,
+        #[arg(long)]
+        strictness: Option<String>,
         #[arg(long)]
         threads: Option<i32>,
     },
@@ -75,12 +76,12 @@ enum Command {
     Mic {
         #[arg(long)]
         device: Option<String>,
-        #[arg(long, default_value = "auto")]
-        language: String,
+        #[arg(long)]
+        language: Option<String>,
         #[arg(long)]
         voiceprint: Option<PathBuf>,
-        #[arg(long, default_value = "standard")]
-        strictness: String,
+        #[arg(long)]
+        strictness: Option<String>,
         #[arg(long)]
         threads: Option<i32>,
         #[arg(long)]
@@ -175,18 +176,27 @@ fn run() -> Result<()> {
             voiceprint,
             strictness,
             threads,
-        } => transcribe(
-            &store,
-            cli.lib_dir.as_deref(),
-            &wav,
-            &language,
-            json,
-            !no_vad,
-            no_dict,
-            voiceprint.as_deref(),
-            &strictness,
-            threads.unwrap_or_else(default_threads),
-        ),
+        } => {
+            let settings = Settings::load(&settings_path(&home));
+            let language = language.unwrap_or_else(|| settings.language.clone());
+            let strictness = strictness.unwrap_or_else(|| settings.strictness.clone());
+            // File transcription stays opt-in for the speaker gate: a WAV on
+            // disk is often not the enrolled speaker. Live mic mode still
+            // follows the saved voiceprint setting.
+            let use_vad = if no_vad { false } else { settings.use_vad };
+            transcribe(
+                &store,
+                cli.lib_dir.as_deref(),
+                &wav,
+                &language,
+                json,
+                use_vad,
+                no_dict,
+                voiceprint.as_deref(),
+                &strictness,
+                threads.unwrap_or(settings.threads.max(1)),
+            )
+        }
         Command::Enroll {
             out,
             threads,
@@ -206,17 +216,27 @@ fn run() -> Result<()> {
             threads,
             hold_key,
             trigger,
-        } => mic_mode(
-            &store,
-            cli.lib_dir.as_deref(),
-            device,
-            &language,
-            voiceprint,
-            &strictness,
-            threads.unwrap_or_else(default_threads),
-            hold_key,
-            &trigger,
-        ),
+        } => {
+            let settings = Settings::load(&settings_path(&home));
+            let language = language.unwrap_or_else(|| settings.language.clone());
+            let strictness = strictness.unwrap_or_else(|| settings.strictness.clone());
+            let voiceprint = voiceprint.or_else(|| settings.voiceprint());
+            let device = device.or_else(|| settings.device_name());
+            mic_mode(
+                &store,
+                cli.lib_dir.as_deref(),
+                device,
+                &language,
+                voiceprint,
+                &strictness,
+                threads.unwrap_or(settings.threads.max(1)),
+                hold_key,
+                &trigger,
+                settings.use_vad,
+                settings.live_preview,
+                settings.idle_unload_seconds,
+            )
+        }
         Command::Chunk { wav } => chunk_report(&wav),
     }
 }
@@ -228,7 +248,7 @@ fn doctor(store: &Store, lib_dir: Option<&Path>, json: bool) -> Result<()> {
     let mut lib_error = None;
 
     match &lib {
-        Ok(dir) => match Sherpa::load(dir) {
+            Ok(dir) => match Sherpa::shared(dir) {
             Ok(sherpa) => {
                 lib_ok = true;
                 version = Some(sherpa.version());
@@ -369,17 +389,7 @@ fn models(store: &Store, command: ModelsCommand) -> Result<()> {
                             current = file.to_string();
                             eprintln!();
                         }
-                        let percent = if total > 0 {
-                            done as f64 * 100.0 / total as f64
-                        } else {
-                            0.0
-                        };
-                        eprint!(
-                            "\r{file:<44} {:>6.1}%  {}/{}",
-                            percent,
-                            human_bytes(done),
-                            human_bytes(total)
-                        );
+                        eprint!("\r{}", download_progress(file, done, total));
                     })?;
                     eprintln!();
                     if downloaded.is_empty() {
@@ -401,17 +411,7 @@ fn models(store: &Store, command: ModelsCommand) -> Result<()> {
                             current = file.to_string();
                             eprintln!();
                         }
-                        let percent = if total > 0 {
-                            done as f64 * 100.0 / total as f64
-                        } else {
-                            0.0
-                        };
-                        eprint!(
-                            "\r{file:<44} {:>6.1}%  {}/{}",
-                            percent,
-                            human_bytes(done),
-                            human_bytes(total)
-                        );
+                        eprint!("\r{}", download_progress(file, done, total));
                     })?;
                     eprintln!();
                     if downloaded.is_empty() {
@@ -460,17 +460,7 @@ fn models(store: &Store, command: ModelsCommand) -> Result<()> {
                     current = name.to_string();
                     eprintln!();
                 }
-                let percent = if total > 0 {
-                    done as f64 * 100.0 / total as f64
-                } else {
-                    0.0
-                };
-                eprint!(
-                    "\r{name:<44} {:>6.1}%  {}/{}",
-                    percent,
-                    human_bytes(done),
-                    human_bytes(total)
-                );
+                eprint!("\r{}", download_progress(name, done, total));
             })?;
             eprintln!();
             println!("{}", path.display());
@@ -579,7 +569,7 @@ fn transcribe(
     };
 
     let clip = read_wav(wav)?;
-    let samples = to_target_rate(&clip);
+    let samples = to_target_rate(clip);
 
     let mut engine = Engine::new(EngineOptions {
         lib_dir,
@@ -623,7 +613,7 @@ fn enroll(
     }
 
     let lib = resolve_lib_dir(lib_dir)?;
-    let sherpa = std::sync::Arc::new(Sherpa::load(&lib)?);
+    let sherpa = Sherpa::shared(&lib)?;
     let vad_model = store.require(Role::Vad)?;
     let speaker_model = store.require(Role::Speaker)?;
 
@@ -633,10 +623,9 @@ fn enroll(
     let mut clips = Vec::new();
     for file in files {
         let clip = read_wav(file)?;
-        let samples = to_target_rate(&clip);
+        let samples = to_target_rate(clip);
         vad.reset();
-        let speech = gate::extract_speech(&vad, &samples);
-        let joined: Vec<f32> = speech.into_iter().flatten().collect();
+        let joined = gate::join_speech(gate::extract_speech(&vad, &samples));
         if joined.is_empty() {
             bail!("{} contains no detectable speech", file.display());
         }
@@ -666,6 +655,9 @@ fn mic_mode(
     threads: i32,
     hold_key: Option<String>,
     trigger: &str,
+    use_vad: bool,
+    live_preview: bool,
+    idle_unload_seconds: u32,
 ) -> Result<()> {
     let limits = thresholds(strictness)?;
     let normalized = chunker::normalize_language(language);
@@ -680,27 +672,44 @@ fn mic_mode(
     config.dictionary = Arc::new(RwLock::new(Dictionary::load(&Dictionary::path_in(
         store.home(),
     ))));
-    config.use_vad = true;
+    config.use_vad = use_vad;
+    config.live_preview = live_preview;
+    config.models_dir = store.models_dir().to_path_buf();
 
     let spec = match &hold_key {
         Some(value) => Some(KeySpec::parse(value)?),
         None => None,
     };
 
+    let last_activity = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(now_millis()));
+    let activity = std::sync::Arc::clone(&last_activity);
+    let engine_ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ready_flag = std::sync::Arc::clone(&engine_ready);
     let session = std::sync::Arc::new(Session::start(
         config,
         spec.is_none(),
-        |event| match event {
-            Event::Ready => eprintln!("ready"),
-            Event::Status(message) => eprintln!("{message}"),
-            Event::Partial(text) => eprint!("\r{text:<80}"),
-            Event::Final(text) => {
-                eprint!("\r{:<80}\r", "");
-                println!("{text}");
+        move |event| {
+            activity.store(now_millis(), std::sync::atomic::Ordering::Relaxed);
+            match event {
+                Event::Ready => {
+                    ready_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                    eprintln!("ready");
+                }
+                Event::Status(message) => {
+                    if message == "模型已卸载" {
+                        ready_flag.store(false, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    eprintln!("{message}");
+                }
+                Event::Partial(text) => eprint!("\r{text:<80}"),
+                Event::Final(text) => {
+                    eprint!("\r{:<80}\r", "");
+                    println!("{text}");
+                }
+                Event::Error(message) => eprintln!("error: {message}"),
+                Event::Stopped => eprintln!("[stopped]"),
+                Event::Version(_) => {}
             }
-            Event::Error(message) => eprintln!("error: {message}"),
-            Event::Stopped => eprintln!("[stopped]"),
-            Event::Version(_) => {}
         },
     ));
 
@@ -713,6 +722,7 @@ fn mic_mode(
     let mut listener = None;
     match spec {
         Some(spec) => {
+            let label = spec.label().to_string();
             let pressed = std::sync::Arc::clone(&session);
             listener = Some(HoldListener::start(spec, move |event| match event {
                 HoldEvent::Down => {
@@ -733,15 +743,9 @@ fn mic_mode(
                 }
             })?);
             if toggling {
-                println!(
-                    "press {} to start, press again to stop, Ctrl+C to quit",
-                    spec.label()
-                );
+                println!("press {label} to start, press again to stop, Ctrl+C to quit");
             } else {
-                println!(
-                    "hold {} to talk, release to stop, Ctrl+C to quit",
-                    spec.label()
-                );
+                println!("hold {label} to talk, release to stop, Ctrl+C to quit");
             }
         }
         None => println!("listening, Ctrl+C to quit"),
@@ -750,12 +754,32 @@ fn mic_mode(
 
     loop {
         std::thread::sleep(std::time::Duration::from_secs(1));
+        if idle_unload_seconds == 0
+            || session.is_recording()
+            || !engine_ready.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            continue;
+        }
+        let idle_ms = now_millis().saturating_sub(
+            last_activity.load(std::sync::atomic::Ordering::Relaxed),
+        );
+        if idle_ms >= u64::from(idle_unload_seconds) * 1_000 {
+            session.unload();
+            last_activity.store(now_millis(), std::sync::atomic::Ordering::Relaxed);
+        }
     }
+}
+
+fn now_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|value| value.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 fn chunk_report(wav: &Path) -> Result<()> {
     let clip = read_wav(wav)?;
-    let samples = to_target_rate(&clip);
+    let samples = to_target_rate(clip);
     let spans = chunker::split(&samples, TARGET_RATE as usize);
     let total = samples.len() as f32 / TARGET_RATE as f32;
     println!("duration {:.2}s, {} chunk(s)", total, spans.len());
@@ -769,6 +793,19 @@ fn chunk_report(wav: &Path) -> Result<()> {
         );
     }
     Ok(())
+}
+
+fn download_progress(name: &str, done: u64, total: u64) -> String {
+    if total > 0 {
+        let percent = done as f64 * 100.0 / total as f64;
+        format!(
+            "{name:<44} {percent:>6.1}%  {}/{}",
+            human_bytes(done),
+            human_bytes(total)
+        )
+    } else {
+        format!("{name:<44}         {}", human_bytes(done))
+    }
 }
 
 fn human_bytes(bytes: u64) -> String {

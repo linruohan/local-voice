@@ -10,7 +10,7 @@ silero VAD 断句 (threshold 0.5 / 0.25s 静音 / 0.25s 最短语音 / 最长 20
    ▼
 3D-Speaker campplus 声纹比对（可选，低于阈值整段丢弃）
    ▼
-长音频切窗：28s 窗口、10s 重叠，切点取 0.2s 能量最低处
+长音频切窗：28s 窗口，在窗尾 10s 内取 0.2s 能量最低处切开，前后段首尾相接
    ▼
 SenseVoice-small (int8) 离线识别，CPU 多线程
    ▼
@@ -23,7 +23,7 @@ SenseVoice-small (int8) 离线识别，CPU 多线程
 | --- | --- | --- |
 | 推理后端 | `resources/app.asar.unpacked/.../sherpa-onnx-win-x64`（sherpa-onnx 1.13.8 + onnxruntime） | 运行时用 `libloading` 加载同一套 C API DLL |
 | ASR 配置 | `.vite/build/localAsrWorker.js`：`OfflineRecognizer` + `senseVoice`、16 kHz/80 维、`use_itn=1`、CPU、线程 `min(4, 核数)` | `src/abi.rs` + `src/pipeline.rs`，参数逐项对齐 |
-| 长音频切分 | worker 里 28s 窗口、10s 重叠、0.2s/0.02s 能量搜索 | `src/chunker.rs` |
+| 长音频切分 | worker 里 28s 窗口、窗尾 10s 内找能量最低切点 | `src/chunker.rs` |
 | 文本拼接 | 中日韩字符之间不补空格，其余补空格 | `src/chunker.rs::join_pieces` |
 | 标签清理 | `/\<\|[^|>]+\|>/g` + 压缩空白 | `src/chunker.rs::clean_text` |
 | VAD / 声纹 | `speakerGateWorker.js`：silero VAD + `SpeakerEmbeddingExtractor`(campplus)，阈值 0.5/0.4，严格度 relaxed 0.42/0.32、strict 0.55/0.45 | `src/gate.rs` |
@@ -89,7 +89,7 @@ local-voice chunk <wav>
 }
 ```
 
-`mic` 是流式体验：VAD 说话时每 450ms 用当前累积音频做一次离线解码，显示实时草稿；一句结束（VAD 判定静音）后输出最终文本。
+`mic` 是按住说话：VAD 说话时大约每 1.2 秒用最近 6 秒音频做一次离线解码，显示实时草稿；可用设置或默认配置关掉草稿以降低 CPU。一句结束（VAD 判定静音）后输出最终文本。CLI 的 `mic` 会读取 `settings.json` 里的语言、设备、声纹、严格度、线程数、VAD、草稿开关和空闲卸载秒数，命令行参数再覆盖。空闲超过设定时间后卸载模型，下次按键再加载。文件转写默认不启用声纹，需要时显式传 `--voiceprint`。
 
 ## 个人词库与错词纠偏
 
@@ -117,11 +117,15 @@ local-voice dict list
 
 听写只由按键触发，设置页和托盘都没有「开始听写」按钮。按键在「按键设置」里改：点「按下新按键」后直接按一个新键（10 秒内捕获），或从「常用按键」下拉里选；全局生效，不用切窗口。
 
-开始录音时，光标右下方会出现一个 20×20 的红色半透明话筒图标；松开按键（或再按一次）立刻消失。Windows 上用的是 `WH_KEYBOARD_LL` 全局低级键盘钩子（`src/hotkey.rs`），能同时拿到按下和抬起；注册式热键只有按下，做不了「按住说话」。
+开始录音时，光标右下方会出现一个 45×45 的绿色话筒图标；松开按键（或再按一次）立刻消失。Windows 上用的是 `WH_KEYBOARD_LL` 全局低级键盘钩子（`src/hotkey.rs`），能同时拿到按下和抬起；注册式热键只有按下，做不了「按住说话」。
 
 识别完成后，默认把文本**输入到当前光标位置**（`src/insert.rs`，`SendInput` + `KEYEVENTF_UNICODE`，中文/emoji 都走 UTF-16，换行发回车）。可以在设置里关掉；自己在设置窗口里听写时也会输入到当前焦点控件，属预期行为。
 
-模型常驻：会话线程启动时把 SenseVoice + VAD 加载好等指令，按下才开麦克风，松开立即关流，不需要每句重载。\n\n松开按键后会先收尾再识别：多等约 80ms 让最后的音频进来，调用 `vad.flush()` 关掉还开着的语音段；如果整段话太短、VAD 一个完整句子都没凑出来，就用这一段全部音频兜底解码一次。这样「说一句、停 1 秒、再说一句」的第二句不会丢。
+模型按需加载：按下按键先打开麦克风，再加载 SenseVoice + VAD，避免空闲卸载后丢掉句首。默认空闲 180 秒后卸载模型，下次按键再加载；把空闲卸载设为 0 则一直常驻。松开立即关流。快速再按时复用已经打开的麦克风，避免重开设备丢掉下一句的句首。
+
+VAD 每次只喂 512 个采样（silero 的窗长）。不足一窗的尾部留到下次，结束时补零成整窗再 `flush()`，避免 sherpa-onnx 1.13.8 把多窗合成一次状态跳变，也避免尾窗被丢掉。
+
+松开按键后会先收尾再识别：多等一小段让最后的音频进来，静音后提前结束，调用 `vad.flush()` 关掉还开着的语音段；如果整段话太短、VAD 一个完整句子都没凑出来，就用这一段全部音频兜底解码一次。这样「说一句、停 1 秒、再说一句」的第二句不会丢。若收尾过程中已经再次按下，立刻停止收尾，把还在环形缓冲里的音频留给下一轮。
 
 命令行版本：
 
@@ -129,6 +133,7 @@ local-voice dict list
 local-voice mic --hold-key F8 --trigger hold     # 按住
 local-voice mic --hold-key F8 --trigger toggle   # 按一下开关
 ```
+
 ## HuggingFace 模型
 
 模型可以直接从 HuggingFace 取，仓库里不带 240 MB 权重：
@@ -149,7 +154,8 @@ local-voice models pull <repo> <file> [--sha256 <hash>]   # 任意模型文件
 | silero VAD | `R4kSo1997/sherpa-onnx-silero-vad-v5` | `silero_vad.onnx` |
 | 声纹模型 | —（HF 上没有同 sha256 的镜像） | 用 `models import` 或 `models pull` |
 
-两个环境细节：走系统代理时要读 `HTTPS_PROXY`/`HTTP_PROXY`（ureq 不会自动读），根证书用 Windows 证书库（`rustls-native-certs`），否则公司代理的中间证书会报 `UnknownIssuer`。`HF_ENDPOINT` 可以切到镜像站。
+两个环境细节：走系统代理时要读 `HTTPS_PROXY`/`HTTP_PROXY`（ureq 不会自动读），根证书用 Windows 证书库（`rustls-native-certs`），否则公司代理的中间证书会报 `UnknownIssuer`。`HF_ENDPOINT` 可以切到镜像站。下载遇到 429/5xx 或连接中断会自动重试，未完成的文件留在 `.part`，旁边记下当前 sha256 状态，下次从断点续传时不用把已下载部分再读一遍。
+
 ## 桌面界面（CPUI 0.4）
 
 除了命令行，同一套离线链路还提供了一个常驻托盘的图形程序，界面用 [CPUI](https://github.com/DEEIX-AI/cpui)（CPU 渲染的即时模式 UI）写成：
@@ -160,23 +166,27 @@ cargo run --bin local-voice-ui
 
 - **不显示控制台**：二进制带 `windows_subsystem = "windows"`，双击或从终端启动都只留托盘图标。
 - **启动即后台**：只创建托盘和全局按键监听，不开窗口；从托盘菜单「打开设置」或再启动一次程序（单实例会把激活转过来）才显示设置页。
-- **左右布局**：左边是固定导航（识别 / 按键设置 / 个人词库 / 声纹 / 模型），右边是当前分区的主视图，底部状态栏。听写只由按键触发，界面里没有开始按钮。
-- **声纹录入**：和 Cindy 一样给出 3 段朗读文字（「今天上午我先整理一下这周的工作安排…」等），每段最多 30 秒、≥2 秒，可重录；点「生成并保存声纹」后在后台跑 VAD 抽语音 → campplus 提特征 → 自一致校验 → 写 `voiceprint.json`，成功后自动打开声纹门控并把路径填好。
-- **设备列表**：麦克风和声纹录音都用 `cpal` 枚举出来的输入设备下拉框，默认「系统默认」，可刷新。
-- **模型目录**：可在界面里改成任意路径；启动时先在配置的目录（默认 `%APPDATA%\local-voice\models`）找，缺哪个就点「下载缺失模型」从 HuggingFace 拉，下载过程显示百分比，**下载完自动整体 sha256 校验一遍**再刷新状态。
+- **左右布局**：左边是固定导航（识别 / 按键设置 / 个人词库 / 声纹 / 模型），右边是当前分区的主视图，底部状态栏。听写只由按键触发，界面里没有开始按钮。识别页可改语言、麦克风、线程数、VAD、实时草稿和空闲卸载，并显示当前草稿与最近一次识别。
+- **声纹录入**：和 Cindy 一样给出 3 段朗读文字（「今天上午我先整理一下这周的工作安排…」等），每段最多 30 秒、≥2 秒，可重录；点「生成并保存声纹」后复用会话里已加载的 VAD / 声纹模型，抽语音 → campplus 提特征 → 自一致校验 → 写 `voiceprint.json`，成功后自动打开声纹门控并把路径填好。严格度也在这一页。
+- **设备列表**：识别页用 `cpal` 枚举出来的输入设备下拉框，默认「系统默认」，可刷新。声纹录音共用当前麦克风设置。
+- **模型目录**：可在界面里改成任意路径；启动时先在配置的目录（默认 `%APPDATA%\local-voice\models`）找，缺哪个就点「下载缺失模型」从 HuggingFace 拉，下载过程显示百分比，失败会重试并从 `.part` 续传，边下边做 sha256 校验。「检测模型」在后台重新算哈希，不卡住设置页。
 - 托盘菜单：打开设置 / 退出。关掉窗口只收起界面，程序继续留在托盘。
-- 设置改动即时写盘（`settings.json`），不点「保存设置」也不会丢。
-- 没有控制台可看，诊断写进 `%APPDATA%\\local-voice\\app.log`：托盘就绪、按键注册、按键按下/抬起、录音开始/结束、错误。
+- 设置改动即时写盘（`settings.json`）。
+- 没有控制台可看，诊断写进 `%APPDATA%\local-voice\app.log`：托盘就绪、按键注册、按键按下/抬起、录音开始/结束、错误。
 
-听写在后台线程里跑：模型加载、麦克风采集（cpal）、VAD 断句、每 450ms 出一次草稿、句子结束后按声纹门控决定是否采纳，结果通过 channel + `Waker` 回到 UI 线程，界面不阻塞。
+听写在后台线程里跑：按下先开麦克风，再按需加载模型；麦克风采集（cpal）、VAD 断句、约每 1.2 秒用最近 6 秒音频出一次草稿（可关）、句子结束后按声纹门控决定是否采纳，结果通过 channel + `Waker` 回到 UI 线程，界面不阻塞。空闲超时后卸载模型。
 
 界面结构：
 
 ```text
-src/bin/ui.rs      App 实现：左导航 + 右主视图、托盘、后台下载/录入/会话
-src/enroll.rs      输入设备枚举、录制到 16k PCM、生成声纹
-src/config.rs      Settings（serde），settings.json 读写
-src/mic.rs         Session::start(config, emit) 后台听写会话，CLI 与 UI 共用
+src/bin/ui/main.rs     App 状态、自动保存、测试
+src/bin/ui/view.rs     左导航 + 右主视图
+src/bin/ui/session.rs  会话启停、空闲卸载
+src/bin/ui/tray.rs     托盘菜单
+src/enroll.rs          输入设备枚举、录制到 16k PCM、生成声纹
+src/config.rs          Settings（serde），settings.json 读写
+src/mic.rs             Session::start(config, emit) 后台听写会话，CLI 与 UI 共用
+src/capture.rs         麦克风 SPSC 环形缓冲
 ```
 
 CPUI 是即时模式：`ui()` 每帧重新声明界面，控件直接写状态。布局上有个容易踩的点——`ui.scroll()` 在滚动方向上的尺寸不由内容决定，必须配 `.fill()`（只写 `.w_fill()` 会得到一个 0 高的滚动区，窗口里只剩标题）。
@@ -187,7 +197,7 @@ CPUI 是即时模式：`ui()` 每帧重新声明界面，控件直接写状态�
 cargo test --bin local-voice-ui
 ```
 
-覆盖：左侧 5 个导航项（没有「测试 / 关于」）、识别页没有「识别结果」、没有「开始听写」按钮、声纹朗读文字、词条用逗号分隔的列表、模型「检测模型」与错误态、切分区后的控件、添加词条落盘、改动不点保存也自动落盘。
+覆盖：左侧 5 个导航项（没有「测试 / 关于」）、识别页没有「识别结果」、没有「开始听写」和「保存设置」按钮、识别页有设备和草稿开关、声纹朗读文字、词条用逗号分隔的列表、模型「检测模型」与错误态、切分区后的控件、添加词条落盘、改动自动落盘、声纹开关落盘。
 
 ## 模型清单
 
@@ -208,23 +218,26 @@ cargo test --bin local-voice-ui
 
 **onnxruntime 先按绝对路径预加载**：Windows 会优先从 `system32` 找依赖 DLL，而 `system32\onnxruntime.dll` 往往是别的软件留下的 1.17（API 版本不够，报 `requested API version [28]`）。所以先 `LoadLibrary` 自己目录下那个 1.28.2，再加载 c-api。
 
-**重采样**：文件输入用 4 点三次插值（Catmull-Rom），麦克风输入用带相位的线性插值流式重采样，避免每次都要整段缓冲。
+**重采样**：文件输入和麦克风输入在降采样前都会先做抗混叠低通，再做立方插值。麦克风路径用带相位的流式重采样，并复用输出缓冲。
 
 ## 已验证
 
 在同一台机器上用 Cindy 自带的 1.13.8 动态库和四个模型实测：
 
 - `doctor`：`sherpa 1.13.8`，`abi ok`，四个模型 `ok`。
-- 7.25s 中文语音：`今天天气不错。我们下午3点开会。记得带上笔记本、电脑。`，逐段声纹分 0.85 / 0.93 / 0.94。
+- 7.25s 中文语音：`今天天气不错。我们下午3点开会。记得带上笔记本、电脑。`，逐段声纹分约 0.85 / 0.93 / 0.94；JSON 时间戳按原 WAV 位置给出。
 - 换一个发音人（同一段声纹库）：声纹分 0.35，整段被丢弃，`rejected_seconds` 3.39。
-- 210s 长音频：VAD 断成 20 句，切窗 8 段，端到端 6.7s（约 31 倍实时）。
-- `cargo test`：12 个单元测试全过（切分、拼接、标签清理、重采样、余弦、ABI 尺寸）。
-- 桌面版：启动后只有托盘（`EnumWindows` 里仅 10×10 的托盘窗口，没有设置窗口），再次启动会单实例转发并弹出 930×690 设置页；截图 OCR 确认左侧 7 项导航（无「麦克风」）与右侧「识别」分区同时存在；`cargo test --bin local-voice-ui` 6 项全过（导航、分区切换、声纹录入、模型下载入口、词条落盘、保存设置）。
-- 后台按键：无窗口状态下按配置键，`app.log` 依次记录 `start capture` → `正在监听：Microphone ...（48000 Hz）` → `stop capture` → `capture stopped`；换成 `toggle` 模式后，第二次按下变成停止，只跑一个循环。\n- 连续两段：先播 7 秒长句、松开 1.2 秒后再按并说一句短句，两条都出了结果（修复前第二段为空）。\n- 按键捕获：`capture_key` 装一个临时低级钩子等第一次按下，合成 F11 得到 `F11`；界面里点「按下新按键」走同一条路径。\n- 数据目录：默认从 `%LOCALAPPDATA%\\local-voice` 换成 `%APPDATA%\\local-voice`；首次启动时旧目录会被整体搬过去（同盘 rename，失败则递归复制），模型不用重新下载。
-- 光标话筒：按住按键时出现 20×20 窗口，位置 = 光标 + (16,16)（物理/逻辑像素按 DPI 换算），松开即消失；`PrintWindow` 采样到 313 个红色像素、中心是白色话筒图标。\n- 自动保存：把线程数改成 3 后不点保存，直接读 `settings.json` 已经是 `"threads": 3`。
-- 光标输出：`insert::type_text` 在记事本里输入 `hello 世界 123`，全选复制回来内容一致（12 个字符）；界面里识别完成会自动走这条路径（`type_at_cursor` 开关控制）。
-- 按住说话：`mic --hold-key F8` 里用合成 F8 按下/抬起验证——按下打印 `正在监听：Microphone ...（48000 Hz）`，松开打印 `[stopped]`；界面版同样在按下时打开麦克风。
-- HuggingFace：`models search` / `models files` 走通；`models download --source hf` 在全新目录下载 228 MB SenseVoice + 词表 + VAD（142 s），三个 sha256 全部校验通过，声纹模型按预期提示无镜像。
+- `cargo test` 覆盖切分、拼接、标签清理、重采样抗混叠、余弦、ABI 尺寸、采集环和界面自动保存。
+- 桌面版：启动后只有托盘，再次启动会单实例转发并弹出设置页；左侧 5 项导航；设置改动自动写入 `settings.json`。
+- 后台按键：无窗口状态下按配置键开始/停止采集；`toggle` 模式下第二次按下变成停止。
+- 连续两段：先说长句、松开后再说短句，两条都能出结果。
+- 按键捕获：界面里点「按下新按键」后按下目标键即可改全局热键。
+- 数据目录：默认 `%APPDATA%\local-voice`；首次启动时若发现旧的 `%LOCALAPPDATA%\local-voice`，会整体搬过去。
+- 光标话筒：按住按键时在光标右下方出现绿色话筒指示，松开即消失。
+- 自动保存：改线程数后直接读 `settings.json` 即可看到新值。
+- 光标输出：识别完成默认把文字输入到当前光标（`type_at_cursor` 开关控制）。
+- HuggingFace：`models search` / `models files` 可用；`models download --source hf` 会下载并校验 SenseVoice、词表和 VAD，声纹模型需 `models import` 或 `models pull`。
+
 ## 限制
 
 - 只做了 Windows x64 的动态库加载；macOS 上 Cindy 用的是系统 `SFSpeechRecognizer`，本项目不涉及。

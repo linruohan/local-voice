@@ -56,12 +56,26 @@ fn quietest_point(samples: &[f32], sample_rate: usize, low: usize, high: usize) 
     let upper = high.min(samples.len());
 
     let mut cut = upper;
-    let mut best = f32::INFINITY;
     let mut cursor = lower;
+    if cursor + window > upper {
+        return cut.max(lower).min(upper);
+    }
+
+    let mut energy = 0.0f32;
+    for value in &samples[cursor..cursor + window] {
+        energy += value * value;
+    }
+    let mut best = energy;
+    cut = cursor + window / 2;
+    cursor += step;
 
     while cursor + window <= upper {
-        let mut energy = 0.0f32;
-        for value in &samples[cursor..cursor + window] {
+        let leaving = cursor - step;
+        for value in &samples[leaving..cursor] {
+            energy -= value * value;
+        }
+        let entering = cursor + window - step;
+        for value in &samples[entering..cursor + window] {
             energy += value * value;
         }
         if energy <= best {
@@ -85,6 +99,14 @@ fn is_cjk(value: char) -> bool {
     )
 }
 
+fn is_join_punct(value: char) -> bool {
+    is_cjk_punct(value) || matches!(value, ',' | '.' | '!' | '?' | ';' | ':')
+}
+
+fn is_cjk_punct(value: char) -> bool {
+    matches!(value, '，' | '。' | '！' | '？' | '、' | '；' | '：')
+}
+
 pub fn join_pieces(pieces: &[String]) -> String {
     let mut out = String::new();
 
@@ -98,14 +120,28 @@ pub fn join_pieces(pieces: &[String]) -> String {
             continue;
         }
 
-        let needs_space = match (out.chars().last(), trimmed.chars().next()) {
+        let mut rest = trimmed;
+        // Adjacent windows often both emit the sentence stop that sits on
+        // the cut, which showed up as "流程。。第二段" on long files.
+        while let (Some(left), Some(right)) = (out.chars().last(), rest.chars().next()) {
+            if left == right && is_join_punct(left) {
+                rest = rest[right.len_utf8()..].trim_start();
+            } else {
+                break;
+            }
+        }
+        if rest.is_empty() {
+            continue;
+        }
+
+        let needs_space = match (out.chars().last(), rest.chars().next()) {
             (Some(left), Some(right)) => !is_cjk(left) && !is_cjk(right),
             _ => false,
         };
         if needs_space {
             out.push(' ');
         }
-        out.push_str(trimmed);
+        out.push_str(rest);
     }
 
     out
@@ -130,19 +166,29 @@ pub fn clean_text(text: &str) -> String {
 
     let mut collapsed = String::with_capacity(stripped.len());
     let mut last_space = false;
+    let mut last_punct = None;
     for value in stripped.chars() {
         if value.is_whitespace() {
             if !last_space {
                 collapsed.push(' ');
                 last_space = true;
             }
+            last_punct = None;
+        } else if is_cjk_punct(value) && last_punct == Some(value) {
+            continue;
         } else {
             collapsed.push(value);
             last_space = false;
+            last_punct = if is_cjk_punct(value) { Some(value) } else { None };
         }
     }
 
-    collapsed.trim().to_string()
+    let trimmed = collapsed.trim();
+    if trimmed.len() == collapsed.len() {
+        collapsed
+    } else {
+        trimmed.to_string()
+    }
 }
 
 pub fn normalize_language(language: &str) -> Option<String> {
@@ -170,6 +216,17 @@ mod tests {
         assert_eq!(join_pieces(&["你好".into(), "世界".into()]), "你好世界");
         assert_eq!(join_pieces(&["你好".into(), "Rust".into()]), "你好Rust");
         assert_eq!(join_pieces(&["Rust".into(), "很好".into()]), "Rust很好");
+        assert_eq!(
+            join_pieces(&[
+                "我们讨论离线语音识别的流程。".into(),
+                "。第二段，模型在本地运行。".into()
+            ]),
+            "我们讨论离线语音识别的流程。第二段，模型在本地运行。"
+        );
+        assert_eq!(
+            join_pieces(&["hello.".into(), ". world".into()]),
+            "hello. world"
+        );
     }
 
     #[test]
@@ -179,6 +236,11 @@ mod tests {
             "今天天气不错"
         );
         assert_eq!(clean_text("  a   b  "), "a b");
+        assert_eq!(
+            clean_text("我们讨论离线语音识别的流程。。第二段"),
+            "我们讨论离线语音识别的流程。第二段"
+        );
+        assert_eq!(clean_text("wait..."), "wait...");
     }
 
     #[test]

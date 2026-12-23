@@ -1,17 +1,15 @@
-use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::Sample;
 
 use crate::abi::Vad;
 use crate::audio::{StreamResampler, TARGET_RATE};
+use crate::capture::MicInput;
 use crate::dictionary::Dictionary;
 use crate::gate::{self, GateThresholds, Voiceprint};
 use crate::models::Store;
@@ -20,9 +18,14 @@ use crate::pipeline::{
     VAD_BUFFER_SECONDS,
 };
 
-const PARTIAL_INTERVAL: Duration = Duration::from_millis(450);
+const PARTIAL_INTERVAL: Duration = Duration::from_millis(1_200);
+const PARTIAL_MIN_SECONDS: f32 = 0.8;
+const PARTIAL_GROW_SECONDS: f32 = 0.35;
 const IDLE_TIMEOUT: Duration = Duration::from_millis(50);
 const PARTIAL_WINDOW_SECONDS: f32 = 12.0;
+/// Draft decoding only needs the latest stretch of speech. The 12 s buffer
+/// stays for the short-utterance fallback; the preview itself stays cheap.
+const PREVIEW_DECODE_SECONDS: f32 = 6.0;
 /// Keep listening for trailing microphone data after the key is released so
 /// fast releases do not swallow the last syllable. The tail ends as soon as
 /// the audio goes quiet (with a hard cap), so releasing after speech does
@@ -49,10 +52,15 @@ pub enum Event {
     Version(String),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum Command {
     Start,
-    Stop,
+    Stop(u64),
+    Unload,
+    Enroll {
+        clips: Vec<Vec<f32>>,
+        reply: Sender<std::result::Result<Voiceprint, String>>,
+    },
     Exit,
 }
 
@@ -67,6 +75,7 @@ pub struct SessionConfig {
     pub dictionary: SharedDictionary,
     pub models_dir: PathBuf,
     pub use_vad: bool,
+    pub live_preview: bool,
 }
 
 impl SessionConfig {
@@ -86,6 +95,7 @@ impl SessionConfig {
             dictionary: Arc::new(RwLock::new(Dictionary::default())),
             models_dir,
             use_vad: true,
+            live_preview: true,
         }
     }
 }
@@ -109,6 +119,7 @@ fn read_dictionary(dictionary: &SharedDictionary) -> std::sync::RwLockReadGuard<
 pub struct Session {
     commands: Sender<Command>,
     recording: Arc<AtomicBool>,
+    press_id: Arc<AtomicU64>,
     dictionary: SharedDictionary,
     handle: Option<JoinHandle<()>>,
 }
@@ -121,15 +132,18 @@ impl Session {
         let (commands, receiver) = mpsc::channel::<Command>();
         let recording = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&recording);
+        let press_id = Arc::new(AtomicU64::new(0));
+        let press_flag = Arc::clone(&press_id);
         let dictionary = Arc::clone(&config.dictionary);
         let shared: SharedEmit = Arc::new(Mutex::new(Box::new(emit)));
         let shared_thread = Arc::clone(&shared);
         let handle = std::thread::spawn(move || {
-            worker(config, receiver, flag, shared_thread);
+            worker(config, receiver, flag, press_flag, shared_thread);
         });
         let session = Self {
             commands,
             recording,
+            press_id,
             dictionary,
             handle: Some(handle),
         };
@@ -150,12 +164,38 @@ impl Session {
     }
 
     pub fn press(&self) {
+        // Arm immediately so a late Stopped from the previous turn cannot look
+        // like this new capture has already finished.
+        self.press_id.fetch_add(1, Ordering::Relaxed);
+        self.recording.store(true, Ordering::Relaxed);
         let _ = self.commands.send(Command::Start);
     }
 
     pub fn release(&self) {
+        let stopped_id = self.press_id.load(Ordering::Relaxed);
         self.recording.store(false, Ordering::Relaxed);
-        let _ = self.commands.send(Command::Stop);
+        let _ = self.commands.send(Command::Stop(stopped_id));
+    }
+
+    /// Drop the resident models while keeping the session thread alive, so the
+    /// next press can reload without rebuilding the worker.
+    pub fn unload(&self) {
+        self.recording.store(false, Ordering::Relaxed);
+        let _ = self.commands.send(Command::Unload);
+    }
+
+    /// Build a voiceprint on the session worker so enrollment can reuse the
+    /// already loaded VAD and speaker models.
+    pub fn build_voiceprint(&self, clips: Vec<Vec<f32>>) -> Result<Voiceprint> {
+        let (reply, answer) = mpsc::channel();
+        self.commands
+            .send(Command::Enroll { clips, reply })
+            .map_err(|_| anyhow::anyhow!("识别会话已退出"))?;
+        match answer.recv_timeout(Duration::from_secs(60)) {
+            Ok(Ok(print)) => Ok(print),
+            Ok(Err(error)) => bail!("{error}"),
+            Err(_) => bail!("生成声纹超时"),
+        }
     }
 
     pub fn is_recording(&self) -> bool {
@@ -170,6 +210,14 @@ impl Session {
     }
 
     pub fn shutdown(&mut self) {
+        self.stop_worker();
+    }
+
+    fn stop_worker(&mut self) {
+        // capture() waits on this flag. Clearing it first lets the worker
+        // leave the microphone loop and observe Exit, so join cannot hang
+        // if the session is dropped while the key is still held.
+        self.recording.store(false, Ordering::Relaxed);
         let _ = self.commands.send(Command::Exit);
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
@@ -179,10 +227,7 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        let _ = self.commands.send(Command::Exit);
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
+        self.stop_worker();
     }
 }
 
@@ -202,54 +247,71 @@ enum RecogMsg {
         gate_threshold: f32,
         done: Sender<()>,
     },
+    Enroll {
+        clips: Vec<Vec<f32>>,
+        reply: Sender<std::result::Result<Voiceprint, String>>,
+    },
+}
+
+struct LoadedEngine {
+    vad: Vad,
+    seg_tx: Sender<RecogMsg>,
+    partial_tx: Sender<Vec<f32>>,
+    recog: Option<JoinHandle<()>>,
+    has_speaker: bool,
+}
+
+impl LoadedEngine {
+    fn shutdown(mut self) {
+        drop(self.seg_tx);
+        drop(self.partial_tx);
+        if let Some(handle) = self.recog.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn spawn_engine(config: &SessionConfig, emit: &SharedEmit, need_speaker: bool) -> Result<LoadedEngine> {
+    emit_event(emit, Event::Status("正在加载模型…".to_string()));
+    let (parts, vad, voiceprint, version) = load_engine(config, need_speaker)?;
+    let (seg_tx, seg_rx) = mpsc::channel::<RecogMsg>();
+    let (partial_tx, partial_rx) = mpsc::channel::<Vec<f32>>();
+    let dictionary = Arc::clone(&config.dictionary);
+    let emit_thread = Arc::clone(emit);
+    let recog = std::thread::Builder::new()
+        .name("local-voice-recognize".to_string())
+        .spawn(move || {
+            recognition_worker(
+                parts,
+                dictionary,
+                voiceprint,
+                emit_thread,
+                seg_rx,
+                partial_rx,
+            );
+        })
+        .context("无法启动识别线程")?;
+    emit_event(emit, Event::Ready);
+    if let Some(version) = version {
+        emit_event(emit, Event::Version(version));
+    }
+    Ok(LoadedEngine {
+        vad,
+        seg_tx,
+        partial_tx,
+        recog: Some(recog),
+        has_speaker: need_speaker,
+    })
 }
 
 fn worker(
     config: SessionConfig,
     commands: Receiver<Command>,
     recording: Arc<AtomicBool>,
+    press_id: Arc<AtomicU64>,
     emit: SharedEmit,
 ) {
-    emit_event(&emit, Event::Status("正在加载模型…".to_string()));
-
-    let loaded = load_engine(&config);
-    let (parts, vad, voiceprint, version) = match loaded {
-        Ok(value) => value,
-        Err(error) => {
-            emit_event(&emit, Event::Error(format!("{error:#}")));
-            return;
-        }
-    };
-    emit_event(&emit, Event::Ready);
-    if let Some(version) = version {
-        emit_event(&emit, Event::Version(version));
-    }
-
-    // One resident recognition thread owns the recognizer and the speaker
-    // extractor for the whole session lifetime.
-    let (seg_tx, seg_rx) = mpsc::channel::<RecogMsg>();
-    let (partial_tx, partial_rx) = mpsc::channel::<Vec<f32>>();
-    {
-        let dictionary = Arc::clone(&config.dictionary);
-        let emit_thread = Arc::clone(&emit);
-        let voiceprint_thread = voiceprint.clone();
-        let spawned = std::thread::Builder::new()
-            .name("local-voice-recognize".to_string())
-            .spawn(move || {
-                recognition_worker(
-                    parts,
-                    dictionary,
-                    voiceprint_thread,
-                    emit_thread,
-                    seg_rx,
-                    partial_rx,
-                );
-            });
-        if spawned.is_err() {
-            emit_event(&emit, Event::Error("无法启动识别线程".to_string()));
-            return;
-        }
-    }
+    let mut loaded: Option<LoadedEngine> = None;
 
     loop {
         let command = match commands.recv() {
@@ -258,42 +320,187 @@ fn worker(
         };
         match command {
             Command::Start => {
-                if recording.swap(true, Ordering::Relaxed) {
+                let mut exit_worker = false;
+                // Keep the stream open across a quick repress so the next
+                // utterance does not lose its first syllable to WASAPI reopen.
+                let mut mic: Option<MicInput> = None;
+                while recording.load(Ordering::Relaxed) {
+                    let started_id = press_id.load(Ordering::Relaxed);
+                    if mic.as_ref().is_some_and(MicInput::has_error) {
+                        mic = None;
+                    }
+                    if mic.is_none() {
+                        // Open the microphone before the models finish loading so the
+                        // first words after an idle unload are not lost.
+                        match MicInput::open(config.device.as_deref()) {
+                            Ok(opened) => {
+                                emit_event(
+                                    &emit,
+                                    Event::Status(format!(
+                                        "正在监听：{}（{} Hz）",
+                                        opened.label, opened.sample_rate
+                                    )),
+                                );
+                                mic = Some(opened);
+                            }
+                            Err(error) => {
+                                if press_id.load(Ordering::Relaxed) == started_id {
+                                    recording.store(false, Ordering::Relaxed);
+                                }
+                                emit_event(&emit, Event::Error(format!("{error:#}")));
+                                emit_event(&emit, Event::Stopped);
+                                break;
+                            }
+                        }
+                    }
+                    if loaded.is_none() {
+                        match spawn_engine(&config, &emit, config.voiceprint.is_some()) {
+                            Ok(engine) => loaded = Some(engine),
+                            Err(error) => {
+                                mic = None;
+                                if press_id.load(Ordering::Relaxed) == started_id {
+                                    recording.store(false, Ordering::Relaxed);
+                                }
+                                emit_event(&emit, Event::Error(format!("{error:#}")));
+                                emit_event(&emit, Event::Stopped);
+                                break;
+                            }
+                        }
+                    }
+                    let engine = loaded.as_ref().expect("engine loaded");
+                    let input = mic.as_ref().expect("microphone open");
+                    let result = capture(CaptureArgs {
+                        mic: input,
+                        vad: &engine.vad,
+                        seg_tx: &engine.seg_tx,
+                        partial_tx: &engine.partial_tx,
+                        recording: &recording,
+                        press_id: &press_id,
+                        started_id,
+                        commands: &commands,
+                        emit: &emit,
+                        strictness: config.strictness,
+                        use_vad: config.use_vad,
+                        live_preview: config.live_preview,
+                    });
+                    if press_id.load(Ordering::Relaxed) == started_id {
+                        recording.store(false, Ordering::Relaxed);
+                    }
+                    let followup = match result {
+                        Ok(followup) => followup,
+                        Err(error) => {
+                            emit_event(&emit, Event::Error(format!("{error:#}")));
+                            CaptureFollowup::Continue
+                        }
+                    };
+                    if !recording.load(Ordering::Relaxed)
+                        || followup != CaptureFollowup::Continue
+                        || mic.as_ref().is_some_and(MicInput::has_error)
+                    {
+                        mic = None;
+                    }
+                    emit_event(&emit, Event::Stopped);
+                    match followup {
+                        CaptureFollowup::Continue => {
+                            // A newer press may already have armed recording.
+                            // Loop again instead of waiting for a Start that
+                            // this capture might already have consumed.
+                        }
+                        CaptureFollowup::Unload => {
+                            if let Some(engine) = loaded.take() {
+                                engine.shutdown();
+                                emit_event(&emit, Event::Status("模型已卸载".to_string()));
+                            }
+                            break;
+                        }
+                        CaptureFollowup::Exit => {
+                            exit_worker = true;
+                            break;
+                        }
+                    }
+                }
+                drop(mic);
+                if exit_worker {
+                    break;
+                }
+            }
+            Command::Stop(stopped_id) => {
+                if press_id.load(Ordering::Relaxed) == stopped_id {
+                    recording.store(false, Ordering::Relaxed);
+                }
+            }
+            Command::Unload => {
+                recording.store(false, Ordering::Relaxed);
+                if let Some(engine) = loaded.take() {
+                    engine.shutdown();
+                    emit_event(&emit, Event::Status("模型已卸载".to_string()));
+                }
+            }
+            Command::Enroll { clips, reply } => {
+                if recording.load(Ordering::Relaxed) {
+                    let _ = reply.send(Err("请先结束当前听写再生成声纹".to_string()));
                     continue;
                 }
-                let tx = seg_tx.clone();
-                let partial = partial_tx.clone();
-                let result = capture(CaptureArgs {
-                    vad: &vad,
-                    seg_tx: &tx,
-                    partial_tx: &partial,
-                    device: config.device.as_deref(),
-                    recording: &recording,
-                    emit: &emit,
-                    strictness: config.strictness,
-                    use_vad: config.use_vad,
-                });
-                recording.store(false, Ordering::Relaxed);
-                if let Err(error) = result {
-                    emit_event(&emit, Event::Error(format!("{error:#}")));
+                let needs_reload = loaded
+                    .as_ref()
+                    .map(|engine| !engine.has_speaker)
+                    .unwrap_or(true);
+                if needs_reload {
+                    if let Some(engine) = loaded.take() {
+                        engine.shutdown();
+                    }
+                    match spawn_engine(&config, &emit, true) {
+                        Ok(engine) => loaded = Some(engine),
+                        Err(error) => {
+                            let _ = reply.send(Err(format!("{error:#}")));
+                            continue;
+                        }
+                    }
                 }
-                emit_event(&emit, Event::Stopped);
-            }
-            Command::Stop => {
-                recording.store(false, Ordering::Relaxed);
+                let engine = loaded.as_ref().expect("engine loaded");
+                let mut speech_clips = Vec::new();
+                let mut failed = None;
+                for (index, clip) in clips.iter().enumerate() {
+                    if clip.is_empty() {
+                        failed = Some(format!("第 {} 段是空的", index + 1));
+                        break;
+                    }
+                    engine.vad.reset();
+                    let joined = gate::join_speech(gate::extract_speech(&engine.vad, clip));
+                    if joined.is_empty() {
+                        failed = Some(format!("第 {} 段没有检测到语音", index + 1));
+                        break;
+                    }
+                    speech_clips.push(joined);
+                }
+                if let Some(error) = failed {
+                    let _ = reply.send(Err(error));
+                    continue;
+                }
+                if engine
+                    .seg_tx
+                    .send(RecogMsg::Enroll {
+                        clips: speech_clips,
+                        reply: reply.clone(),
+                    })
+                    .is_err()
+                {
+                    let _ = reply.send(Err("识别线程已退出".to_string()));
+                }
             }
             Command::Exit => break,
         }
     }
 
-    // Dropping the last senders lets the recognition thread finish.
-    drop(seg_tx);
-    drop(partial_tx);
+    if let Some(engine) = loaded.take() {
+        engine.shutdown();
+    }
     recording.store(false, Ordering::Relaxed);
 }
 
 fn load_engine(
     config: &SessionConfig,
+    need_speaker: bool,
 ) -> Result<(RecognitionParts, Vad, Option<Voiceprint>, Option<String>)> {
     let store = Store::with_models_dir(config.home.clone(), config.models_dir.clone());
     let voiceprint = match &config.voiceprint {
@@ -306,7 +513,7 @@ fn load_engine(
         language: config.language.as_deref(),
         threads: config.threads.max(1),
         need_vad: true,
-        need_speaker: voiceprint.is_some(),
+        need_speaker: need_speaker || voiceprint.is_some(),
     })?;
     let version = engine.sherpa_version();
     let (parts, vad) = engine.into_parts();
@@ -315,87 +522,84 @@ fn load_engine(
 }
 
 struct CaptureArgs<'a> {
+    mic: &'a MicInput,
     vad: &'a Vad,
     seg_tx: &'a Sender<RecogMsg>,
     partial_tx: &'a Sender<Vec<f32>>,
-    device: Option<&'a str>,
     recording: &'a AtomicBool,
+    press_id: &'a AtomicU64,
+    started_id: u64,
+    commands: &'a Receiver<Command>,
     emit: &'a SharedEmit,
     strictness: GateThresholds,
     use_vad: bool,
+    live_preview: bool,
 }
 
-fn capture(args: CaptureArgs<'_>) -> Result<()> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaptureFollowup {
+    Continue,
+    Unload,
+    Exit,
+}
+
+fn poll_capture_commands(
+    commands: &Receiver<Command>,
+    recording: &AtomicBool,
+    started_id: u64,
+) -> CaptureFollowup {
+    let mut followup = CaptureFollowup::Continue;
+    loop {
+        match commands.try_recv() {
+            // A newer press already armed recording; leave that Start for the
+            // worker after this capture winds down.
+            Ok(Command::Start) => {}
+            Ok(Command::Stop(stopped_id)) => {
+                if stopped_id == started_id {
+                    recording.store(false, Ordering::Relaxed);
+                }
+            }
+            Ok(Command::Unload) => {
+                recording.store(false, Ordering::Relaxed);
+                followup = CaptureFollowup::Unload;
+            }
+            Ok(Command::Enroll { reply, .. }) => {
+                let _ = reply.send(Err("请先结束当前听写再生成声纹".to_string()));
+            }
+            Ok(Command::Exit) | Err(TryRecvError::Disconnected) => {
+                recording.store(false, Ordering::Relaxed);
+                return CaptureFollowup::Exit;
+            }
+            Err(TryRecvError::Empty) => return followup,
+        }
+    }
+}
+
+fn capture(args: CaptureArgs<'_>) -> Result<CaptureFollowup> {
     let CaptureArgs {
+        mic,
         vad,
         seg_tx,
         partial_tx,
-        device,
         recording,
+        press_id,
+        started_id,
+        commands,
         emit,
         strictness,
         use_vad,
+        live_preview,
     } = args;
 
-    // The device is re-enumerated on every capture, so plugging in a headset
-    // takes effect on the next press without restarting the session.
-    let host = cpal::default_host();
-    let device = match device {
-        Some(name) => host
-            .input_devices()
-            .context("cannot enumerate input devices")?
-            .find(|device| {
-                device
-                    .name()
-                    .map(|value| value.eq_ignore_ascii_case(name))
-                    .unwrap_or(false)
-            })
-            .with_context(|| format!("no input device named {name}"))?,
-        None => host
-            .default_input_device()
-            .context("no default input device")?,
-    };
-
-    let device_label = device.name().unwrap_or_else(|_| "<unknown>".to_string());
-    let supported = device
-        .default_input_config()
-        .context("cannot read the default input configuration")?;
-    let sample_format = supported.sample_format();
-    let config: cpal::StreamConfig = supported.into();
-    let channels = config.channels as usize;
-    let source_rate = config.sample_rate.0;
-
-    let mic_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-    let (sender, receiver) = mpsc::channel::<Vec<f32>>();
-    let error_sender = sender.clone();
-    let error_flag = Arc::clone(&mic_error);
-
-    let stream = match sample_format {
-        cpal::SampleFormat::F32 => {
-            build_stream::<f32>(&device, &config, channels, sender, error_sender, error_flag)?
-        }
-        cpal::SampleFormat::I16 => {
-            build_stream::<i16>(&device, &config, channels, sender, error_sender, error_flag)?
-        }
-        cpal::SampleFormat::U16 => {
-            build_stream::<u16>(&device, &config, channels, sender, error_sender, error_flag)?
-        }
-        other => bail!("unsupported input sample format {other:?}"),
-    };
-
-    stream.play().context("cannot start the microphone")?;
-
-    emit_event(
-        emit,
-        Event::Status(format!("正在监听：{device_label}（{source_rate} Hz）")),
-    );
-
-    let mut resampler = StreamResampler::new(source_rate, TARGET_RATE);
+    let mut resampler = StreamResampler::new(mic.sample_rate, TARGET_RATE);
     vad.reset();
 
     let mut partial_buffer = TrimBuffer::new(PARTIAL_WINDOW_SECONDS);
     let mut session_audio = TrimBuffer::new(VAD_BUFFER_SECONDS);
+    let mut raw = Vec::new();
+    let mut chunk = Vec::new();
     let mut last_partial = Instant::now();
+    let mut last_preview_len = 0usize;
     let mut speaking = false;
     let mut last_segment_end: Option<usize> = None;
     // Whether any VAD segment of this capture reached the recognizer. The
@@ -404,27 +608,38 @@ fn capture(args: CaptureArgs<'_>) -> Result<()> {
     // worker's emitted count raced with queued segments and produced
     // duplicated text).
     let mut forwarded_any = false;
+    let mut followup = CaptureFollowup::Continue;
 
-    while recording.load(Ordering::Relaxed) {
-        let mic_failure = mic_error
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
-        if let Some(message) = mic_failure {
+    while recording.load(Ordering::Relaxed) && press_id.load(Ordering::Relaxed) == started_id {
+        match poll_capture_commands(commands, recording, started_id) {
+            CaptureFollowup::Continue => {}
+            other => {
+                followup = other;
+                break;
+            }
+        }
+        if let Some(message) = mic.take_error() {
             // The stream is dead (device unplugged, driver reset). End this
             // capture with the audio collected so far; the next press picks
             // the current default device again.
             emit_event(emit, Event::Error(format!("麦克风流错误：{message}")));
             break;
         }
+        let dropped = mic.take_dropped();
+        if dropped > 0 {
+            emit_event(
+                emit,
+                Event::Error(format!("麦克风缓冲已满，丢掉了 {dropped} 个采样")),
+            );
+        }
 
-        let raw = match receiver.recv_timeout(IDLE_TIMEOUT) {
-            Ok(chunk) => chunk,
-            Err(RecvTimeoutError::Timeout) => Vec::new(),
-            Err(RecvTimeoutError::Disconnected) => break,
-        };
+        mic.wait_drain_into(IDLE_TIMEOUT, &mut raw);
+        if press_id.load(Ordering::Relaxed) != started_id {
+            mic.unread(&mut raw);
+            break;
+        }
 
-        let chunk = resampler.push(&raw);
+        resampler.push_into(&raw, &mut chunk);
         if !chunk.is_empty() {
             let was_speaking = speaking;
             if use_vad {
@@ -440,6 +655,7 @@ fn capture(args: CaptureArgs<'_>) -> Result<()> {
                 if !was_speaking {
                     partial_buffer.clear();
                     last_partial = Instant::now();
+                    last_preview_len = 0;
                 }
                 partial_buffer.push(&chunk);
             }
@@ -455,9 +671,19 @@ fn capture(args: CaptureArgs<'_>) -> Result<()> {
             }
         }
 
-        if speaking && last_partial.elapsed() >= PARTIAL_INTERVAL {
+        if live_preview
+            && speaking
+            && last_partial.elapsed() >= PARTIAL_INTERVAL
+            && partial_buffer.len() >= (PARTIAL_MIN_SECONDS * TARGET_RATE as f32) as usize
+            && partial_buffer.len()
+                >= last_preview_len + (PARTIAL_GROW_SECONDS * TARGET_RATE as f32) as usize
+        {
             last_partial = Instant::now();
-            let snapshot = partial_buffer.as_slice().to_vec();
+            last_preview_len = partial_buffer.len();
+            let slice = partial_buffer.as_slice();
+            let keep = (PREVIEW_DECODE_SECONDS * TARGET_RATE as f32) as usize;
+            let start = slice.len().saturating_sub(keep);
+            let snapshot = slice[start..].to_vec();
             // The recognizer drains this channel and keeps only the newest
             // snapshot, so previews never pile up or block audio consumption.
             let _ = partial_tx.send(snapshot);
@@ -465,12 +691,17 @@ fn capture(args: CaptureArgs<'_>) -> Result<()> {
     }
 
     collect_tail(
-        &receiver,
+        mic,
         &mut resampler,
         vad,
         &mut partial_buffer,
         &mut session_audio,
+        &mut raw,
+        &mut chunk,
         use_vad,
+        emit,
+        press_id,
+        started_id,
     );
 
     // Short utterances (a single word) transcribe far better as one whole
@@ -520,28 +751,49 @@ fn capture(args: CaptureArgs<'_>) -> Result<()> {
     let _ = done_rx.recv_timeout(Duration::from_secs(30));
 
     vad.reset();
-    drop(stream);
-    Ok(())
+    Ok(followup)
 }
 
 /// Keep reading the microphone briefly after release so the last syllable is
 /// not cut off; silence ends the wait early, audio extends it a little.
 fn collect_tail(
-    receiver: &Receiver<Vec<f32>>,
+    mic: &MicInput,
     resampler: &mut StreamResampler,
     vad: &Vad,
     partial_buffer: &mut TrimBuffer,
     session_audio: &mut TrimBuffer,
+    raw: &mut Vec<f32>,
+    chunk: &mut Vec<f32>,
     use_vad: bool,
+    emit: &SharedEmit,
+    press_id: &AtomicU64,
+    started_id: u64,
 ) {
     let hard_deadline = Instant::now() + TAIL_HARD_LIMIT;
     let mut quiet_ms: u32 = 0;
-    while Instant::now() < hard_deadline {
-        let raw = match receiver.recv_timeout(TAIL_STEP) {
-            Ok(raw) => raw,
-            Err(_) => break, // the microphone stopped delivering data
-        };
-        let chunk = resampler.push(&raw);
+    while Instant::now() < hard_deadline && press_id.load(Ordering::Relaxed) == started_id {
+        if mic.take_error().is_some() {
+            break;
+        }
+        let dropped = mic.take_dropped();
+        if dropped > 0 {
+            emit_event(
+                emit,
+                Event::Error(format!("麦克风缓冲已满，丢掉了 {dropped} 个采样")),
+            );
+        }
+        mic.wait_drain_into(TAIL_STEP, raw);
+        // A newer press may have started while this wait was blocked. Leave
+        // those samples for the next capture instead of folding them into the
+        // utterance that just ended.
+        if press_id.load(Ordering::Relaxed) != started_id {
+            mic.unread(raw);
+            break;
+        }
+        if raw.is_empty() {
+            break;
+        }
+        resampler.push_into(raw, chunk);
         if chunk.is_empty() {
             continue;
         }
@@ -563,6 +815,15 @@ fn collect_tail(
                 break;
             }
         }
+    }
+
+    resampler.flush_into(chunk);
+    if !chunk.is_empty() {
+        if use_vad {
+            vad.accept(chunk);
+        }
+        partial_buffer.push(chunk);
+        session_audio.push(chunk);
     }
 }
 
@@ -711,7 +972,31 @@ fn recognition_worker(
             latest_partial = Some(buffer);
         }
         if let Some(buffer) = latest_partial {
-            if let Ok(raw) = parts.transcribe_buffer(&buffer, TARGET_RATE) {
+            if buffer.len() < (PARTIAL_MIN_SECONDS * TARGET_RATE as f32) as usize {
+                continue;
+            }
+            let preview = parts.transcribe_buffer(&buffer, TARGET_RATE);
+            // A final segment or finish may have arrived while the preview
+            // was decoding. Prefer that result and drop the stale draft.
+            match seg_rx.try_recv() {
+                Ok(message) => {
+                    if !handle_message(
+                        message,
+                        &parts,
+                        &dictionary,
+                        voiceprint.as_ref(),
+                        &emit,
+                        &mut partial_shown,
+                        &partial_rx,
+                    ) {
+                        break;
+                    }
+                    continue;
+                }
+                Err(TryRecvError::Disconnected) => break,
+                Err(TryRecvError::Empty) => {}
+            }
+            if let Ok(raw) = preview {
                 let text = read_dictionary(&dictionary).correct(&raw);
                 if !text.is_empty() {
                     partial_shown = true;
@@ -802,6 +1087,21 @@ fn handle_message(
             let _ = done.send(());
             true
         }
+        RecogMsg::Enroll { clips, reply } => {
+            let Some(extractor) = &parts.extractor else {
+                let _ = reply.send(Err("声纹模型未加载".to_string()));
+                return true;
+            };
+            match gate::build_enrollment(extractor, &clips, TARGET_RATE) {
+                Ok(print) => {
+                    let _ = reply.send(Ok(print));
+                }
+                Err(error) => {
+                    let _ = reply.send(Err(format!("{error:#}")));
+                }
+            }
+            true
+        }
     }
 }
 
@@ -834,48 +1134,4 @@ fn gate_allows(
         Some(embedding) => print.score(&embedding) >= threshold,
         None => false,
     }
-}
-
-fn build_stream<T>(
-    device: &cpal::Device,
-    config: &cpal::StreamConfig,
-    channels: usize,
-    sender: mpsc::Sender<Vec<f32>>,
-    error_sender: mpsc::Sender<Vec<f32>>,
-    error_flag: Arc<Mutex<Option<String>>>,
-) -> Result<cpal::Stream>
-where
-    T: cpal::SizedSample,
-    f32: cpal::FromSample<T>,
-{
-    let channels = channels.max(1);
-    let stream = device
-        .build_input_stream(
-            config,
-            move |data: &[T], _| {
-                let frames = data.len() / channels;
-                let mut mixed = Vec::with_capacity(frames);
-                for frame in 0..frames {
-                    let base = frame * channels;
-                    let mut sum = 0.0f32;
-                    for channel in 0..channels {
-                        sum += f32::from_sample(data[base + channel]);
-                    }
-                    // Guard against phase-aligned channels pushing the mix
-                    // outside the [-1, 1] range.
-                    mixed.push((sum / channels as f32).clamp(-1.0, 1.0));
-                }
-                let _ = sender.send(mixed);
-            },
-            move |error| {
-                let _ = writeln!(std::io::stderr(), "microphone error: {error}");
-                if let Ok(mut flag) = error_flag.lock() {
-                    *flag = Some(error.to_string());
-                }
-                let _ = error_sender.send(Vec::new());
-            },
-            None,
-        )
-        .context("cannot open the microphone stream")?;
-    Ok(stream)
 }

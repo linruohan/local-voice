@@ -1,7 +1,7 @@
 use std::ffi::{c_char, c_float, c_void, CStr, CString};
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{bail, Context, Result};
 use libloading::Library;
@@ -39,6 +39,10 @@ const SPEAKER_PROVIDER_OFFSET: usize = 16;
 
 const RESULT_TEXT_OFFSET: usize = 0;
 const RESULT_LANG_OFFSET: usize = 48;
+const RESULT_SIZE: usize = 128;
+const SEGMENT_SIZE: usize = 24;
+const SEGMENT_SAMPLES_OFFSET: usize = 8;
+const SEGMENT_N_OFFSET: usize = 16;
 
 #[repr(C, align(8))]
 struct RecognizerConfig([u8; RECOGNIZER_CONFIG_SIZE]);
@@ -269,11 +273,7 @@ impl Sherpa {
             }
         }
 
-        let mut paths = std::env::var_os("PATH").unwrap_or_default();
-        let mut entries = vec![dir.to_path_buf()];
-        entries.extend(std::env::split_paths(&paths));
-        paths = std::env::join_paths(entries).context("failed to extend PATH for DLL lookup")?;
-        std::env::set_var("PATH", paths);
+        prefer_dll_dir(dir)?;
 
         let ort_path = dir.join("onnxruntime.dll");
         let ort = unsafe { Library::new(&ort_path) }
@@ -408,6 +408,23 @@ impl Sherpa {
                 version,
             })
         }
+    }
+
+    /// Reuse one loaded runtime per library directory so enrollment and the
+    /// live session do not map onnxruntime twice.
+    pub fn shared(dir: &Path) -> Result<Arc<Self>> {
+        static CACHE: Mutex<Option<(PathBuf, Arc<Sherpa>)>> = Mutex::new(None);
+        let mut guard = CACHE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((cached, sherpa)) = guard.as_ref() {
+            if cached == dir {
+                return Ok(Arc::clone(sherpa));
+            }
+        }
+        let sherpa = Arc::new(Self::load(dir)?);
+        *guard = Some((dir.to_path_buf(), Arc::clone(&sherpa)));
+        Ok(sherpa)
     }
 
     pub fn version(&self) -> String {
@@ -551,6 +568,36 @@ pub struct Transcription {
 pub struct Vad {
     sherpa: Arc<Sherpa>,
     ptr: *const c_void,
+    window: usize,
+    pending: Mutex<Vec<f32>>,
+}
+
+/// sherpa-onnx 1.13.8 advances the VAD state machine once per AcceptWaveform
+/// call and ORs every window in that call into a single speech flag. Feeding
+/// anything other than one model window therefore shifts segment boundaries.
+/// Keep leftovers here and only hand the detector full windows.
+fn take_full_windows(pending: &mut Vec<f32>, window: usize, mut on_window: impl FnMut(&[f32])) {
+    if window == 0 {
+        pending.clear();
+        return;
+    }
+    let mut offset = 0;
+    while offset + window <= pending.len() {
+        on_window(&pending[offset..offset + window]);
+        offset += window;
+    }
+    if offset > 0 {
+        pending.drain(..offset);
+    }
+}
+
+fn pad_window(pending: &mut Vec<f32>, window: usize) -> bool {
+    if pending.is_empty() || window == 0 {
+        pending.clear();
+        return false;
+    }
+    pending.resize(window, 0.0);
+    true
 }
 
 /// Tuning for the silero voice activity detector, grouped so call sites stay
@@ -590,16 +637,29 @@ impl Vad {
             );
         }
 
+        let window = params.window_size.max(1) as usize;
         Ok(Self {
             sherpa: Arc::clone(sherpa),
             ptr,
+            window,
+            pending: Mutex::new(Vec::with_capacity(window)),
         })
     }
 
     pub fn accept(&self, samples: &[f32]) {
-        for window in samples.chunks(512) {
-            unsafe { (self.sherpa.vad_accept)(self.ptr, window.as_ptr(), window.len() as i32) };
+        if samples.is_empty() {
+            return;
         }
+        let mut pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        pending.extend_from_slice(samples);
+        let ptr = self.ptr;
+        let accept = self.sherpa.vad_accept;
+        take_full_windows(&mut pending, self.window, |window| unsafe {
+            accept(ptr, window.as_ptr(), window.len() as i32);
+        });
     }
 
     pub fn is_empty(&self) -> bool {
@@ -634,10 +694,29 @@ impl Vad {
     }
 
     pub fn flush(&self) {
+        {
+            let mut pending = self
+                .pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // 1.13.8 Flush() emits the open segment from processed windows and
+            // drops whatever is still sitting in the detector's leftover
+            // buffer. Pad the tail so the last syllable is classified.
+            if pad_window(&mut pending, self.window) {
+                unsafe {
+                    (self.sherpa.vad_accept)(self.ptr, pending.as_ptr(), pending.len() as i32)
+                };
+                pending.clear();
+            }
+        }
         unsafe { (self.sherpa.vad_flush)(self.ptr) };
     }
 
     pub fn reset(&self) {
+        self.pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
         unsafe { (self.sherpa.vad_reset)(self.ptr) };
     }
 }
@@ -757,6 +836,29 @@ unsafe fn read_c_string_at(base: *const c_void, offset: usize) -> String {
     }
 }
 
+fn prefer_dll_dir(dir: &Path) -> Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::System::LibraryLoader::SetDllDirectoryW;
+        let wide: Vec<u16> = dir
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let ok = unsafe { SetDllDirectoryW(wide.as_ptr()) };
+        if ok == 0 {
+            bail!("failed to prefer DLL directory {}", dir.display());
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = dir;
+        Ok(())
+    }
+}
+
 pub fn abi_layout_report() -> Vec<(String, usize, usize)> {
     vec![
         (
@@ -786,10 +888,11 @@ pub fn abi_offsets_ok() -> bool {
     let rec = std::mem::size_of::<RecognizerConfig>() == RECOGNIZER_CONFIG_SIZE;
     let vad = std::mem::size_of::<VadConfig>() == VAD_CONFIG_SIZE;
     let speaker = std::mem::size_of::<SpeakerConfig>() == SPEAKER_CONFIG_SIZE;
-    let segment = std::mem::size_of::<SpeechSegment>() == 24
-        && std::mem::offset_of!(SpeechSegment, samples) == 8
-        && std::mem::offset_of!(SpeechSegment, n) == 16;
-    rec && vad && speaker && segment
+    let segment = std::mem::size_of::<SpeechSegment>() == SEGMENT_SIZE
+        && std::mem::offset_of!(SpeechSegment, samples) == SEGMENT_SAMPLES_OFFSET
+        && std::mem::offset_of!(SpeechSegment, n) == SEGMENT_N_OFFSET;
+    let result = RESULT_TEXT_OFFSET == 0 && RESULT_LANG_OFFSET < RESULT_SIZE;
+    rec && vad && speaker && segment && result
 }
 
 #[cfg(test)]
@@ -809,5 +912,190 @@ mod tests {
         assert_eq!(SENSE_VOICE_MODEL_OFFSET + 8, SENSE_VOICE_LANGUAGE_OFFSET);
         assert_eq!(SENSE_VOICE_LANGUAGE_OFFSET + 8, SENSE_VOICE_ITN_OFFSET);
         assert!(abi_offsets_ok());
+    }
+
+    #[test]
+    fn vad_windows_keep_a_short_tail() {
+        let mut pending = Vec::new();
+        pending.extend_from_slice(&[1.0, 2.0, 3.0, 4.0, 5.0]);
+        let mut windows = Vec::new();
+        take_full_windows(&mut pending, 2, |window| windows.push(window.to_vec()));
+        assert_eq!(windows, vec![vec![1.0, 2.0], vec![3.0, 4.0]]);
+        assert_eq!(pending, vec![5.0]);
+        pending.extend_from_slice(&[6.0, 7.0]);
+        take_full_windows(&mut pending, 2, |window| windows.push(window.to_vec()));
+        assert_eq!(windows[2], vec![5.0, 6.0]);
+        assert_eq!(pending, vec![7.0]);
+        assert!(pad_window(&mut pending, 2));
+        assert_eq!(pending, vec![7.0, 0.0]);
+    }
+
+    #[test]
+    fn handwritten_offsets_match_vendored_header() {
+        let measured = measure_header_layout();
+        let expected = [
+            ("recognizer_size", RECOGNIZER_CONFIG_SIZE),
+            ("feat_sample_rate", 0),
+            ("feat_dim", 4),
+            ("tokens", MODEL_TOKENS_OFFSET),
+            ("num_threads", MODEL_NUM_THREADS_OFFSET),
+            ("debug", MODEL_DEBUG_OFFSET),
+            ("provider", MODEL_PROVIDER_OFFSET),
+            ("sense_model", SENSE_VOICE_MODEL_OFFSET),
+            ("sense_lang", SENSE_VOICE_LANGUAGE_OFFSET),
+            ("sense_itn", SENSE_VOICE_ITN_OFFSET),
+            ("decoding", DECODING_METHOD_OFFSET),
+            ("vad_size", VAD_CONFIG_SIZE),
+            ("vad_model", VAD_MODEL_OFFSET),
+            ("vad_threshold", VAD_THRESHOLD_OFFSET),
+            ("vad_min_silence", VAD_MIN_SILENCE_OFFSET),
+            ("vad_min_speech", VAD_MIN_SPEECH_OFFSET),
+            ("vad_window", VAD_WINDOW_SIZE_OFFSET),
+            ("vad_max_speech", VAD_MAX_SPEECH_OFFSET),
+            ("vad_sample_rate", VAD_SAMPLE_RATE_OFFSET),
+            ("vad_threads", VAD_NUM_THREADS_OFFSET),
+            ("vad_provider", VAD_PROVIDER_OFFSET),
+            ("vad_debug", VAD_DEBUG_OFFSET),
+            ("speaker_size", SPEAKER_CONFIG_SIZE),
+            ("speaker_model", SPEAKER_MODEL_OFFSET),
+            ("speaker_threads", SPEAKER_NUM_THREADS_OFFSET),
+            ("speaker_debug", SPEAKER_DEBUG_OFFSET),
+            ("speaker_provider", SPEAKER_PROVIDER_OFFSET),
+            ("segment_size", SEGMENT_SIZE),
+            ("segment_samples", SEGMENT_SAMPLES_OFFSET),
+            ("segment_n", SEGMENT_N_OFFSET),
+            ("result_size", RESULT_SIZE),
+            ("result_text", RESULT_TEXT_OFFSET),
+            ("result_lang", RESULT_LANG_OFFSET),
+        ];
+        for (name, value) in expected {
+            let got = measured
+                .get(name)
+                .copied()
+                .unwrap_or_else(|| panic!("header probe missing {name}"));
+            assert_eq!(got, value, "{name} drifted from third_party/sherpa-onnx/c-api.h");
+        }
+    }
+
+    fn measure_header_layout() -> std::collections::HashMap<String, usize> {
+        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let source = manifest.join("tests").join("sherpa_abi_layout.c");
+        let include = manifest.join("third_party").join("sherpa-onnx");
+        let output = std::env::temp_dir().join(format!(
+            "local-voice-abi-layout-{}.exe",
+            std::process::id()
+        ));
+        compile_header_probe(&source, &include, &output);
+        let probe = std::process::Command::new(&output)
+            .output()
+            .expect("run ABI layout probe");
+        let _ = std::fs::remove_file(&output);
+        assert!(
+            probe.status.success(),
+            "ABI layout probe failed: {}",
+            String::from_utf8_lossy(&probe.stderr)
+        );
+        String::from_utf8_lossy(&probe.stdout)
+            .lines()
+            .filter_map(|line| {
+                let mut parts = line.split_whitespace();
+                let name = parts.next()?.to_string();
+                let value = parts.next()?.parse().ok()?;
+                Some((name, value))
+            })
+            .collect()
+    }
+
+    fn compile_header_probe(source: &Path, include: &Path, output: &Path) {
+        if compile_with("clang", source, include, output)
+            || compile_with("gcc", source, include, output)
+            || compile_with_msvc(source, include, output)
+        {
+            return;
+        }
+        panic!("need clang, gcc, or MSVC cl to verify sherpa ABI against c-api.h");
+    }
+
+    fn compile_with(compiler: &str, source: &Path, include: &Path, output: &Path) -> bool {
+        std::process::Command::new(compiler)
+            .arg(format!("-I{}", include.display()))
+            .arg("-o")
+            .arg(output)
+            .arg(source)
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    }
+
+    fn compile_with_msvc(source: &Path, include: &Path, output: &Path) -> bool {
+        if std::process::Command::new("cl")
+            .arg("/nologo")
+            .arg(format!("/I{}", include.display()))
+            .arg(format!("/Fe:{}", output.display()))
+            .arg(source)
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+        {
+            return true;
+        }
+
+        let vswhere = PathBuf::from(
+            r"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe",
+        );
+        if !vswhere.is_file() {
+            return false;
+        }
+        let Ok(found) = std::process::Command::new(&vswhere)
+            .args([
+                "-latest",
+                "-products",
+                "*",
+                "-requires",
+                "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+                "-property",
+                "installationPath",
+            ])
+            .output()
+        else {
+            return false;
+        };
+        let install = String::from_utf8_lossy(&found.stdout).trim().to_string();
+        if install.is_empty() {
+            return false;
+        }
+        let vcvars = PathBuf::from(install)
+            .join("VC")
+            .join("Auxiliary")
+            .join("Build")
+            .join("vcvars64.bat");
+        if !vcvars.is_file() {
+            return false;
+        }
+        let command = format!(
+            "call \"{}\" && cl /nologo /I\"{}\" /Fe:\"{}\" \"{}\"",
+            vcvars.display(),
+            include.display(),
+            output.display(),
+            source.display()
+        );
+        std::process::Command::new("cmd")
+            .args(["/C", &command])
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    }
+
+    #[test]
+    fn loads_shared_runtime_when_libs_are_present() {
+        let Ok(dir) = resolve_lib_dir(None) else {
+            return;
+        };
+        let sherpa = Sherpa::shared(&dir).expect("sherpa runtime");
+        let version = sherpa.version();
+        assert!(
+            version.starts_with("1.13."),
+            "unexpected sherpa version {version}"
+        );
     }
 }

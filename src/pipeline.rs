@@ -116,7 +116,7 @@ pub struct EngineOptions<'a> {
 impl Engine {
     pub fn new(options: EngineOptions<'_>) -> Result<Self> {
         let lib_dir = crate::abi::resolve_lib_dir(options.lib_dir)?;
-        let sherpa = Arc::new(Sherpa::load(&lib_dir)?);
+        let sherpa = Sherpa::shared(&lib_dir)?;
 
         let model = options.store.require(Role::AsrModel)?;
         let tokens = options.store.require(Role::AsrTokens)?;
@@ -170,91 +170,114 @@ impl Engine {
         }
 
         let mut pieces: Vec<String> = Vec::new();
-        let speech = if use_vad {
-            match &self.vad {
-                Some(vad) => {
-                    if duration < SHORT_UTTERANCE_SECONDS {
-                        vec![samples.to_vec()]
-                    } else {
-                        vad.reset();
-                        gate::extract_speech(vad, samples)
-                    }
-                }
-                None => vec![samples.to_vec()],
+        let split_with_vad = use_vad
+            && self.vad.is_some()
+            && duration >= SHORT_UTTERANCE_SECONDS;
+
+        if split_with_vad {
+            let vad = self.vad.as_ref().expect("vad present");
+            vad.reset();
+            let speech =
+                gate::merge_short_neighbors(gate::extract_speech(vad, samples), sample_rate);
+            for clip in speech {
+                let clip_seconds = clip.samples.len() as f32 / sample_rate as f32;
+                let start = clip.start.max(0) as f32 / sample_rate as f32;
+                self.recognize_clip(
+                    &clip.samples,
+                    start,
+                    start + clip_seconds,
+                    sample_rate,
+                    voiceprint,
+                    thresholds,
+                    &mut report,
+                    &mut pieces,
+                )?;
             }
         } else {
-            vec![samples.to_vec()]
-        };
-
-        let mut offset = 0.0f32;
-
-        for clip in speech {
-            let clip_seconds = clip.len() as f32 / sample_rate as f32;
-            let start = offset;
-            let end = offset + clip_seconds;
-            offset = end;
-
-            let mut score = None;
-            let mut rejected = false;
-
-            if let (Some(print), Some(extractor)) = (voiceprint, &self.extractor) {
-                if let Some(embedding) = extractor.embed(&clip) {
-                    let value = print.score(&embedding);
-                    score = Some(value);
-                    if value < thresholds.threshold
-                        && gate::enough_speech_for_gate(&clip, sample_rate)
-                    {
-                        rejected = true;
-                    }
-                }
-            }
-
-            if rejected {
-                report.rejected_seconds += clip_seconds;
-                report.segments.push(SegmentReport {
-                    start,
-                    end,
-                    text: String::new(),
-                    lang: None,
-                    speaker_score: score,
-                    rejected: true,
-                });
-                continue;
-            }
-
-            let mut text_pieces = Vec::new();
-            let mut lang = None;
-
-            let input = padded_for_asr(&clip, sample_rate);
-            for span in chunker::split(&input, sample_rate as usize) {
-                let window = &input[span.start..span.end];
-                let result = self.recognizer.transcribe(window, sample_rate as i32)?;
-                let cleaned = chunker::clean_text(&result.text);
-                if lang.is_none() {
-                    lang = result.lang.clone();
-                }
-                if !cleaned.is_empty() {
-                    text_pieces.push(cleaned);
-                }
-            }
-
-            let text = chunker::join_pieces(&text_pieces);
-            if !text.is_empty() {
-                pieces.push(text.clone());
-            }
-
-            report.segments.push(SegmentReport {
-                start,
-                end,
-                text,
-                lang,
-                speaker_score: score,
-                rejected: false,
-            });
+            self.recognize_clip(
+                samples,
+                0.0,
+                duration,
+                sample_rate,
+                voiceprint,
+                thresholds,
+                &mut report,
+                &mut pieces,
+            )?;
         }
 
         report.text = chunker::join_pieces(&pieces);
         Ok(report)
+    }
+
+    fn recognize_clip(
+        &self,
+        samples: &[f32],
+        start: f32,
+        end: f32,
+        sample_rate: u32,
+        voiceprint: Option<&Voiceprint>,
+        thresholds: GateThresholds,
+        report: &mut Report,
+        pieces: &mut Vec<String>,
+    ) -> Result<()> {
+        let clip_seconds = (end - start).max(0.0);
+        let mut score = None;
+        let mut rejected = false;
+
+        if let (Some(print), Some(extractor)) = (voiceprint, &self.extractor) {
+            if let Some(embedding) = extractor.embed(samples) {
+                let value = print.score(&embedding);
+                score = Some(value);
+                if value < thresholds.threshold && gate::enough_speech_for_gate(samples, sample_rate)
+                {
+                    rejected = true;
+                }
+            }
+        }
+
+        if rejected {
+            report.rejected_seconds += clip_seconds;
+            report.segments.push(SegmentReport {
+                start,
+                end,
+                text: String::new(),
+                lang: None,
+                speaker_score: score,
+                rejected: true,
+            });
+            return Ok(());
+        }
+
+        let mut text_pieces = Vec::new();
+        let mut lang = None;
+
+        let input = padded_for_asr(samples, sample_rate);
+        for span in chunker::split(&input, sample_rate as usize) {
+            let window = &input[span.start..span.end];
+            let result = self.recognizer.transcribe(window, sample_rate as i32)?;
+            let cleaned = chunker::clean_text(&result.text);
+            if lang.is_none() {
+                lang = result.lang.clone();
+            }
+            if !cleaned.is_empty() {
+                text_pieces.push(cleaned);
+            }
+        }
+
+        let text = chunker::join_pieces(&text_pieces);
+        report.segments.push(SegmentReport {
+            start,
+            end,
+            text: text.clone(),
+            lang,
+            speaker_score: score,
+            rejected: false,
+        });
+        if !text.is_empty() {
+            pieces.push(text);
+        }
+        Ok(())
     }
 
     pub fn transcribe_span(&self, samples: &[f32], sample_rate: u32, span: Span) -> Result<String> {

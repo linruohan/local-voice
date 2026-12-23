@@ -1,0 +1,64 @@
+#include <stddef.h>
+#include <stdio.h>
+
+#include "c-api.h"
+
+int main(void) {
+    printf("recognizer_size %zu\n", sizeof(SherpaOnnxOfflineRecognizerConfig));
+    printf("feat_sample_rate %zu\n",
+           offsetof(SherpaOnnxOfflineRecognizerConfig, feat_config.sample_rate));
+    printf("feat_dim %zu\n",
+           offsetof(SherpaOnnxOfflineRecognizerConfig, feat_config.feature_dim));
+    printf("tokens %zu\n",
+           offsetof(SherpaOnnxOfflineRecognizerConfig, model_config.tokens));
+    printf("num_threads %zu\n",
+           offsetof(SherpaOnnxOfflineRecognizerConfig, model_config.num_threads));
+    printf("debug %zu\n",
+           offsetof(SherpaOnnxOfflineRecognizerConfig, model_config.debug));
+    printf("provider %zu\n",
+           offsetof(SherpaOnnxOfflineRecognizerConfig, model_config.provider));
+    printf("sense_model %zu\n",
+           offsetof(SherpaOnnxOfflineRecognizerConfig, model_config.sense_voice.model));
+    printf("sense_lang %zu\n",
+           offsetof(SherpaOnnxOfflineRecognizerConfig, model_config.sense_voice.language));
+    printf("sense_itn %zu\n",
+           offsetof(SherpaOnnxOfflineRecognizerConfig, model_config.sense_voice.use_itn));
+    printf("decoding %zu\n",
+           offsetof(SherpaOnnxOfflineRecognizerConfig, decoding_method));
+
+    printf("vad_size %zu\n", sizeof(SherpaOnnxVadModelConfig));
+    printf("vad_model %zu\n", offsetof(SherpaOnnxVadModelConfig, silero_vad.model));
+    printf("vad_threshold %zu\n",
+           offsetof(SherpaOnnxVadModelConfig, silero_vad.threshold));
+    printf("vad_min_silence %zu\n",
+           offsetof(SherpaOnnxVadModelConfig, silero_vad.min_silence_duration));
+    printf("vad_min_speech %zu\n",
+           offsetof(SherpaOnnxVadModelConfig, silero_vad.min_speech_duration));
+    printf("vad_window %zu\n",
+           offsetof(SherpaOnnxVadModelConfig, silero_vad.window_size));
+    printf("vad_max_speech %zu\n",
+           offsetof(SherpaOnnxVadModelConfig, silero_vad.max_speech_duration));
+    printf("vad_sample_rate %zu\n", offsetof(SherpaOnnxVadModelConfig, sample_rate));
+    printf("vad_threads %zu\n", offsetof(SherpaOnnxVadModelConfig, num_threads));
+    printf("vad_provider %zu\n", offsetof(SherpaOnnxVadModelConfig, provider));
+    printf("vad_debug %zu\n", offsetof(SherpaOnnxVadModelConfig, debug));
+
+    printf("speaker_size %zu\n", sizeof(SherpaOnnxSpeakerEmbeddingExtractorConfig));
+    printf("speaker_model %zu\n",
+           offsetof(SherpaOnnxSpeakerEmbeddingExtractorConfig, model));
+    printf("speaker_threads %zu\n",
+           offsetof(SherpaOnnxSpeakerEmbeddingExtractorConfig, num_threads));
+    printf("speaker_debug %zu\n",
+           offsetof(SherpaOnnxSpeakerEmbeddingExtractorConfig, debug));
+    printf("speaker_provider %zu\n",
+           offsetof(SherpaOnnxSpeakerEmbeddingExtractorConfig, provider));
+
+    printf("segment_size %zu\n", sizeof(SherpaOnnxSpeechSegment));
+    printf("segment_samples %zu\n", offsetof(SherpaOnnxSpeechSegment, samples));
+    printf("segment_n %zu\n", offsetof(SherpaOnnxSpeechSegment, n));
+
+    printf("result_size %zu\n", sizeof(SherpaOnnxOfflineRecognizerResult));
+    printf("result_text %zu\n", offsetof(SherpaOnnxOfflineRecognizerResult, text));
+    printf("result_lang %zu\n", offsetof(SherpaOnnxOfflineRecognizerResult, lang));
+    return 0;
+}

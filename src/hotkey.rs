@@ -6,15 +6,15 @@ pub enum HoldEvent {
     Up,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeySpec {
     pub code: u32,
-    name: &'static str,
+    name: String,
 }
 
 impl KeySpec {
-    pub fn label(&self) -> &'static str {
-        self.name
+    pub fn label(&self) -> &str {
+        &self.name
     }
 
     pub fn parse(value: &str) -> Result<Self> {
@@ -29,7 +29,7 @@ impl KeySpec {
                 if (1..=24).contains(&index) {
                     return Ok(Self {
                         code: 0x70 + index - 1,
-                        name: leak_name(format!("F{index}")),
+                        name: format!("F{index}"),
                     });
                 }
             }
@@ -51,7 +51,10 @@ impl KeySpec {
             _ => None,
         };
         if let Some((code, name)) = named {
-            return Ok(Self { code, name });
+            return Ok(Self {
+                code,
+                name: name.to_string(),
+            });
         }
 
         if raw.chars().count() == 1 {
@@ -59,23 +62,19 @@ impl KeySpec {
             if ch.is_ascii_alphabetic() {
                 return Ok(Self {
                     code: ch.to_ascii_uppercase() as u32,
-                    name: leak_name(ch.to_ascii_uppercase().to_string()),
+                    name: ch.to_ascii_uppercase().to_string(),
                 });
             }
             if ch.is_ascii_digit() {
                 return Ok(Self {
                     code: ch as u32,
-                    name: leak_name(ch.to_string()),
+                    name: ch.to_string(),
                 });
             }
         }
 
         bail!("unknown key {raw}; use F1-F24, Ctrl, Alt, Shift, Space, CapsLock or a letter")
     }
-}
-
-fn leak_name(value: String) -> &'static str {
-    Box::leak(value.into_boxed_str())
 }
 
 impl KeySpec {
@@ -96,24 +95,27 @@ impl KeySpec {
             _ => None,
         };
         if let Some(name) = named {
-            return Some(Self { code, name });
+            return Some(Self {
+                code,
+                name: name.to_string(),
+            });
         }
         if (0x70..=0x87).contains(&code) {
             return Some(Self {
                 code,
-                name: leak_name(format!("F{}", code - 0x70 + 1)),
+                name: format!("F{}", code - 0x70 + 1),
             });
         }
         if (b'A' as u32..=b'Z' as u32).contains(&code) {
             return Some(Self {
                 code,
-                name: leak_name(((code as u8) as char).to_string()),
+                name: ((code as u8) as char).to_string(),
             });
         }
         if (b'0' as u32..=b'9' as u32).contains(&code) {
             return Some(Self {
                 code,
-                name: leak_name(((code as u8) as char).to_string()),
+                name: ((code as u8) as char).to_string(),
             });
         }
         None
@@ -124,7 +126,7 @@ impl Default for KeySpec {
     fn default() -> Self {
         Self {
             code: 0x77,
-            name: "F8",
+            name: "F8".to_string(),
         }
     }
 }
@@ -139,6 +141,12 @@ static HANDLER: std::sync::OnceLock<std::sync::Mutex<Option<Callback>>> =
 static TARGET_KEY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 #[cfg(windows)]
 static PRESSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(windows)]
+static HOOK_THREAD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+#[cfg(windows)]
+const WM_HOLD_DOWN: u32 = 0x8000 + 21;
+#[cfg(windows)]
+const WM_HOLD_UP: u32 = 0x8000 + 22;
 
 pub struct HoldListener {
     #[cfg(windows)]
@@ -188,19 +196,26 @@ impl HoldListener {
                     let info = &*(lparam as *const KBDLLHOOKSTRUCT);
                     let message = wparam as u32;
                     if info.vkCode == TARGET_KEY.load(Ordering::Relaxed) {
-                        if let Some(slot) = HANDLER.get() {
-                            if let Ok(mut guard) = slot.lock() {
-                                if let Some(callback) = guard.as_mut() {
-                                    if message == WM_KEYDOWN || message == WM_SYSKEYDOWN {
-                                        if !PRESSED.swap(true, Ordering::Relaxed) {
-                                            callback(HoldEvent::Down);
-                                        }
-                                    } else if (message == WM_KEYUP || message == WM_SYSKEYUP)
-                                        && PRESSED.swap(false, Ordering::Relaxed)
-                                    {
-                                        callback(HoldEvent::Up);
-                                    }
+                        let thread_id = HOOK_THREAD.load(Ordering::Relaxed);
+                        if thread_id != 0 {
+                            if message == WM_KEYDOWN || message == WM_SYSKEYDOWN {
+                                if !PRESSED.swap(true, Ordering::Relaxed) {
+                                    let _ = windows_sys::Win32::UI::WindowsAndMessaging::PostThreadMessageW(
+                                        thread_id,
+                                        WM_HOLD_DOWN,
+                                        0,
+                                        0,
+                                    );
                                 }
+                            } else if (message == WM_KEYUP || message == WM_SYSKEYUP)
+                                && PRESSED.swap(false, Ordering::Relaxed)
+                            {
+                                let _ = windows_sys::Win32::UI::WindowsAndMessaging::PostThreadMessageW(
+                                    thread_id,
+                                    WM_HOLD_UP,
+                                    0,
+                                    0,
+                                );
                             }
                         }
                     }
@@ -208,12 +223,15 @@ impl HoldListener {
                 CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
             }
 
+            let thread_id = GetCurrentThreadId();
+            HOOK_THREAD.store(thread_id, Ordering::Relaxed);
             let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), std::ptr::null_mut(), 0);
             if hook.is_null() {
+                HOOK_THREAD.store(0, Ordering::Relaxed);
                 let _ = ready_tx.send(Err("cannot install the keyboard hook".to_string()));
                 return;
             }
-            let _ = ready_tx.send(Ok(GetCurrentThreadId()));
+            let _ = ready_tx.send(Ok(thread_id));
 
             let mut message: MSG = std::mem::zeroed();
             while !stop_flag.load(Ordering::Relaxed) {
@@ -221,10 +239,25 @@ impl HoldListener {
                 if result <= 0 || message.message == WM_QUIT {
                     break;
                 }
+                if message.message == WM_HOLD_DOWN || message.message == WM_HOLD_UP {
+                    if let Some(slot) = HANDLER.get() {
+                        if let Ok(mut guard) = slot.lock() {
+                            if let Some(callback) = guard.as_mut() {
+                                callback(if message.message == WM_HOLD_DOWN {
+                                    HoldEvent::Down
+                                } else {
+                                    HoldEvent::Up
+                                });
+                            }
+                        }
+                    }
+                    continue;
+                }
                 TranslateMessage(&message);
                 DispatchMessageW(&message);
             }
             UnhookWindowsHookEx(hook);
+            HOOK_THREAD.store(0, Ordering::Relaxed);
         });
 
         let thread_id = match ready_rx.recv_timeout(std::time::Duration::from_secs(3)) {
@@ -268,6 +301,7 @@ impl HoldListener {
             }
         }
         TARGET_KEY.store(0, Ordering::Relaxed);
+        HOOK_THREAD.store(0, Ordering::Relaxed);
     }
 
     #[cfg(not(windows))]
@@ -282,8 +316,7 @@ impl Drop for HoldListener {
 
 #[cfg(windows)]
 pub fn capture_key(timeout: std::time::Duration) -> Result<KeySpec> {
-    use std::sync::mpsc;
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, DispatchMessageW, PeekMessageW, SetWindowsHookExW, TranslateMessage,
@@ -291,28 +324,39 @@ pub fn capture_key(timeout: std::time::Duration) -> Result<KeySpec> {
         WM_SYSKEYDOWN,
     };
 
-    static CAPTURE: OnceLock<Mutex<Option<mpsc::Sender<u32>>>> = OnceLock::new();
-    let slot = CAPTURE.get_or_init(|| Mutex::new(None));
-    let (sender, receiver) = mpsc::channel();
-    {
-        let mut guard = slot
-            .lock()
-            .map_err(|_| anyhow::anyhow!("key capture busy"))?;
-        *guard = Some(sender);
+    static CAPTURE_BUSY: AtomicBool = AtomicBool::new(false);
+    static CAPTURE_ARMED: AtomicBool = AtomicBool::new(false);
+    static CAPTURED_KEY: AtomicU32 = AtomicU32::new(0);
+
+    struct CaptureGuard;
+    impl Drop for CaptureGuard {
+        fn drop(&mut self) {
+            CAPTURE_ARMED.store(false, Ordering::Relaxed);
+            CAPTURED_KEY.store(0, Ordering::Relaxed);
+            CAPTURE_BUSY.store(false, Ordering::Relaxed);
+        }
     }
+
+    if CAPTURE_BUSY.swap(true, Ordering::SeqCst) {
+        bail!("key capture busy");
+    }
+    let _guard = CaptureGuard;
+    CAPTURED_KEY.store(0, Ordering::Relaxed);
+    CAPTURE_ARMED.store(true, Ordering::Relaxed);
 
     unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         if code >= 0 {
             let info = &*(lparam as *const KBDLLHOOKSTRUCT);
             let message = wparam as u32;
-            if message == WM_KEYDOWN || message == WM_SYSKEYDOWN {
-                if let Some(slot) = CAPTURE.get() {
-                    if let Ok(guard) = slot.lock() {
-                        if let Some(sender) = guard.as_ref() {
-                            let _ = sender.send(info.vkCode);
-                        }
-                    }
-                }
+            if (message == WM_KEYDOWN || message == WM_SYSKEYDOWN)
+                && CAPTURE_ARMED.load(Ordering::Relaxed)
+            {
+                let _ = CAPTURED_KEY.compare_exchange(
+                    0,
+                    info.vkCode,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                );
             }
         }
         CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
@@ -321,9 +365,6 @@ pub fn capture_key(timeout: std::time::Duration) -> Result<KeySpec> {
     let installed =
         unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), std::ptr::null_mut(), 0) };
     if installed.is_null() {
-        if let Ok(mut guard) = slot.lock() {
-            *guard = None;
-        }
         bail!("cannot install the keyboard hook");
     }
 
@@ -338,21 +379,19 @@ pub fn capture_key(timeout: std::time::Duration) -> Result<KeySpec> {
                 DispatchMessageW(&message);
             }
         }
-        match receiver.recv_timeout(std::time::Duration::from_millis(30)) {
-            Ok(code) => {
-                captured = Some(code);
-                break;
-            }
-            Err(_) => continue,
+        let code = CAPTURED_KEY.load(Ordering::Relaxed);
+        if code != 0 {
+            captured = Some(code);
+            break;
         }
+        std::thread::sleep(std::time::Duration::from_millis(30));
     }
 
     unsafe { UnhookWindowsHookEx(installed) };
-    if let Ok(mut guard) = slot.lock() {
-        *guard = None;
-    }
 
-    let code = captured.ok_or_else(|| anyhow::anyhow!("10 秒内没有捕获到按键"))?;
+    let code = captured.ok_or_else(|| {
+        anyhow::anyhow!("{} 秒内没有捕获到按键", timeout.as_secs().max(1))
+    })?;
     KeySpec::from_code(code)
         .ok_or_else(|| anyhow::anyhow!("这个按键不支持，改用 F1-F24、字母数字或 Ctrl/Alt/Shift"))
 }

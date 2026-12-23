@@ -47,19 +47,19 @@ pub fn active_speech_seconds(samples: &[f32], sample_rate: u32) -> f32 {
         return 0.0;
     }
     let frame = (sample_rate as usize / 50).max(1);
-    let rms: Vec<f32> = samples
-        .chunks(frame)
-        .map(|chunk| {
-            let sum: f32 = chunk.iter().map(|value| value * value).sum();
-            (sum / chunk.len() as f32).sqrt()
-        })
-        .collect();
-    let peak = rms.iter().cloned().fold(0.0f32, f32::max);
+    let mut peak = 0.0f32;
+    let mut energies = Vec::with_capacity(samples.len() / frame + 1);
+    for chunk in samples.chunks(frame) {
+        let sum: f32 = chunk.iter().map(|value| value * value).sum();
+        let rms = (sum / chunk.len() as f32).sqrt();
+        peak = peak.max(rms);
+        energies.push(rms);
+    }
     if peak <= f32::EPSILON {
         return 0.0;
     }
     let floor = (peak * 0.1).max(0.003);
-    let active = rms.iter().filter(|value| **value >= floor).count();
+    let active = energies.iter().filter(|rms| **rms >= floor).count();
     active as f32 * frame as f32 / sample_rate as f32
 }
 
@@ -135,25 +135,81 @@ pub fn normalize(values: &[f32]) -> Vec<f32> {
     values.iter().map(|value| value / norm).collect()
 }
 
-pub fn extract_speech(sherpa_vad: &Vad, samples: &[f32]) -> Vec<Vec<f32>> {
+/// One voiced region, with `start` counted in samples from the beginning of
+/// the clip that was fed to the detector.
+#[derive(Debug, Clone)]
+pub struct SpeechClip {
+    pub start: i32,
+    pub samples: Vec<f32>,
+}
+
+pub fn extract_speech(sherpa_vad: &Vad, samples: &[f32]) -> Vec<SpeechClip> {
     let mut segments = Vec::new();
-    for window in samples.chunks(512) {
-        sherpa_vad.accept(window);
-        while !sherpa_vad.is_empty() {
-            if let Some(segment) = sherpa_vad.front() {
-                segments.push(segment.samples);
-            }
-            sherpa_vad.pop();
-        }
-    }
+    sherpa_vad.accept(samples);
+    drain_vad(sherpa_vad, &mut segments);
     sherpa_vad.flush();
+    drain_vad(sherpa_vad, &mut segments);
+    segments
+}
+
+fn drain_vad(sherpa_vad: &Vad, segments: &mut Vec<SpeechClip>) {
     while !sherpa_vad.is_empty() {
         if let Some(segment) = sherpa_vad.front() {
-            segments.push(segment.samples);
+            segments.push(SpeechClip {
+                start: segment.start,
+                samples: segment.samples,
+            });
         }
         sherpa_vad.pop();
     }
-    segments
+}
+
+pub fn join_speech(segments: Vec<SpeechClip>) -> Vec<f32> {
+    segments.into_iter().flat_map(|clip| clip.samples).collect()
+}
+
+/// Merge a short VAD fragment into a neighbour when the gap is tiny. File
+/// transcription then spends fewer recognizer calls on leftover syllables,
+/// while ordinary sentence gaps stay split.
+pub const MERGE_SHORT_SECONDS: f32 = 1.0;
+pub const MERGE_GAP_SECONDS: f32 = 0.45;
+pub const MERGE_MAX_SECONDS: f32 = 20.0;
+
+pub fn merge_short_neighbors(clips: Vec<SpeechClip>, sample_rate: u32) -> Vec<SpeechClip> {
+    if clips.len() < 2 || sample_rate == 0 {
+        return clips;
+    }
+    let short = (MERGE_SHORT_SECONDS * sample_rate as f32) as usize;
+    let max_gap = (MERGE_GAP_SECONDS * sample_rate as f32) as i32;
+    let max_len = (MERGE_MAX_SECONDS * sample_rate as f32) as usize;
+
+    let mut merged = Vec::with_capacity(clips.len());
+    let mut current: Option<SpeechClip> = None;
+    for next in clips {
+        let Some(mut active) = current.take() else {
+            current = Some(next);
+            continue;
+        };
+        let gap = next.start - (active.start + active.samples.len() as i32);
+        let either_short = active.samples.len() < short || next.samples.len() < short;
+        let combined = active.samples.len() + gap.max(0) as usize + next.samples.len();
+        if either_short && gap >= 0 && gap <= max_gap && combined <= max_len {
+            // Keep the original timeline: later gap checks and JSON
+            // timestamps both assume start + samples.len() is the clip end.
+            active
+                .samples
+                .extend(std::iter::repeat(0.0).take(gap as usize));
+            active.samples.extend(next.samples);
+            current = Some(active);
+        } else {
+            merged.push(active);
+            current = Some(next);
+        }
+    }
+    if let Some(active) = current {
+        merged.push(active);
+    }
+    merged
 }
 
 pub fn build_enrollment(
@@ -284,5 +340,36 @@ mod tests {
         let mut padded = vec![0.0f32; rate as usize];
         padded[..rate as usize / 4].copy_from_slice(&vec![0.1f32; rate as usize / 4]);
         assert!(!enough_speech_for_gate(&padded, rate));
+    }
+
+    #[test]
+    fn merge_short_neighbors_joins_only_tiny_gaps() {
+        let rate = 16_000u32;
+        let clips = vec![
+            SpeechClip {
+                start: 0,
+                samples: vec![0.1; 8_000],
+            },
+            SpeechClip {
+                start: 8_000 + 3_200,
+                samples: vec![0.2; 24_000],
+            },
+            SpeechClip {
+                start: 8_000 + 3_200 + 24_000 + 16_000,
+                samples: vec![0.3; 4_000],
+            },
+        ];
+        let merged = merge_short_neighbors(clips, rate);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].start, 0);
+        assert_eq!(merged[0].samples.len(), 32_000 + 3_200);
+        assert!(merged[0].samples[8_000..8_000 + 3_200]
+            .iter()
+            .all(|sample| *sample == 0.0));
+        assert_eq!(
+            merged[0].start + merged[0].samples.len() as i32,
+            8_000 + 3_200 + 24_000
+        );
+        assert_eq!(merged[1].samples.len(), 4_000);
     }
 }

@@ -1,17 +1,16 @@
-use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use anyhow::{bail, Context, Result};
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::Sample;
+use anyhow::{bail, Result};
+use cpal::traits::{DeviceTrait, HostTrait};
 
 use crate::abi::{Sherpa, SpeakerExtractor, Vad};
 use crate::audio::{StreamResampler, TARGET_RATE};
+use crate::capture::MicInput;
 use crate::gate::{self, Voiceprint};
 use crate::models::{Role, Store};
 use crate::pipeline::VAD_PARAMS;
@@ -42,37 +41,54 @@ pub struct Recorder {
 
 impl Recorder {
     pub fn start(device: Option<&str>, max_seconds: f32) -> Result<Self> {
-        let host = cpal::default_host();
-        let input = match device {
-            Some(name) if !name.trim().is_empty() => host
-                .input_devices()
-                .context("cannot enumerate input devices")?
-                .find(|device| {
-                    device
-                        .name()
-                        .map(|value| value.eq_ignore_ascii_case(name))
-                        .unwrap_or(false)
-                })
-                .with_context(|| format!("no input device named {name}"))?,
-            _ => host
-                .default_input_device()
-                .context("no default input device")?,
-        };
-        let device_name = input.name().unwrap_or_else(|_| "default".to_string());
-
+        let device_name = device
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .unwrap_or("")
+            .to_string();
         let stop = Arc::new(AtomicBool::new(false));
         let samples = Arc::new(AtomicUsize::new(0));
         let flag = Arc::clone(&stop);
         let counter = Arc::clone(&samples);
         let limit = (max_seconds.max(1.0) * TARGET_RATE as f32) as usize;
+        let capture_device = device_name.clone();
 
-        let handle = std::thread::spawn(move || capture(&input, &flag, &counter, limit));
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let selected = if capture_device.is_empty() {
+                None
+            } else {
+                Some(capture_device.as_str())
+            };
+            match MicInput::open(selected) {
+                Ok(mic) => {
+                    let _ = ready_tx.send(Ok(mic.label.clone()));
+                    capture_from(mic, &flag, &counter, limit)
+                }
+                Err(error) => {
+                    let message = format!("{error:#}");
+                    let _ = ready_tx.send(Err(message.clone()));
+                    Err(anyhow::anyhow!(message))
+                }
+            }
+        });
+
+        let opened = ready_rx
+            .recv()
+            .unwrap_or_else(|_| Err("recording thread exited".to_string()));
+        let label = match opened {
+            Ok(label) => label,
+            Err(error) => {
+                let _ = handle.join();
+                bail!("{error}");
+            }
+        };
 
         Ok(Self {
             stop,
             samples,
             handle: Some(handle),
-            device: device_name,
+            device: label,
         })
     }
 
@@ -111,45 +127,31 @@ impl Drop for Recorder {
     }
 }
 
-fn capture(
-    device: &cpal::Device,
+fn capture_from(
+    mic: MicInput,
     stop: &AtomicBool,
     counter: &AtomicUsize,
     limit: usize,
 ) -> Result<Vec<f32>> {
-    let supported = device
-        .default_input_config()
-        .context("cannot read the default input configuration")?;
-    let format = supported.sample_format();
-    let config: cpal::StreamConfig = supported.into();
-    let channels = config.channels as usize;
-    let source_rate = config.sample_rate.0;
-
-    let (sender, receiver) = mpsc::channel::<Vec<f32>>();
-    let errors = sender.clone();
-
-    let stream = match format {
-        cpal::SampleFormat::F32 => build::<f32>(device, &config, channels, sender, errors)?,
-        cpal::SampleFormat::I16 => build::<i16>(device, &config, channels, sender, errors)?,
-        cpal::SampleFormat::U16 => build::<u16>(device, &config, channels, sender, errors)?,
-        other => bail!("unsupported input sample format {other:?}"),
-    };
-    stream.play().context("cannot start the microphone")?;
-
-    let mut resampler = StreamResampler::new(source_rate, TARGET_RATE);
+    let mut resampler = StreamResampler::new(mic.sample_rate, TARGET_RATE);
     let mut out: Vec<f32> = Vec::with_capacity(limit);
+    let mut raw = Vec::new();
+    let mut chunk = Vec::new();
     let started = Instant::now();
 
     while !stop.load(Ordering::Relaxed) && out.len() < limit {
         if started.elapsed() > Duration::from_secs(MAX_CLIP_SECONDS as u64 + 5) {
             break;
         }
-        let raw = match receiver.recv_timeout(Duration::from_millis(50)) {
-            Ok(chunk) => chunk,
-            Err(RecvTimeoutError::Timeout) => Vec::new(),
-            Err(RecvTimeoutError::Disconnected) => break,
-        };
-        let chunk = resampler.push(&raw);
+        if let Some(error) = mic.take_error() {
+            bail!("microphone error: {error}");
+        }
+        let dropped = mic.take_dropped();
+        if dropped > 0 {
+            bail!("麦克风缓冲已满，丢掉了 {dropped} 个采样，请重新朗读这一段");
+        }
+        mic.wait_drain_into(Duration::from_millis(50), &mut raw);
+        resampler.push_into(&raw, &mut chunk);
         if chunk.is_empty() {
             continue;
         }
@@ -159,46 +161,33 @@ fn capture(
         counter.store(out.len(), Ordering::Relaxed);
     }
 
-    drop(stream);
-    Ok(out)
-}
+    let dropped = mic.take_dropped();
+    if dropped > 0 {
+        bail!("麦克风缓冲已满，丢掉了 {dropped} 个采样，请重新朗读这一段");
+    }
+    mic.drain_into(&mut raw);
+    resampler.push_into(&raw, &mut chunk);
+    if !chunk.is_empty() && out.len() < limit {
+        let remaining = limit.saturating_sub(out.len());
+        let take = remaining.min(chunk.len());
+        out.extend_from_slice(&chunk[..take]);
+        counter.store(out.len(), Ordering::Relaxed);
+    }
+    if out.len() < limit {
+        resampler.flush_into(&mut chunk);
+        if !chunk.is_empty() {
+            let remaining = limit.saturating_sub(out.len());
+            let take = remaining.min(chunk.len());
+            out.extend_from_slice(&chunk[..take]);
+            counter.store(out.len(), Ordering::Relaxed);
+        }
+    }
+    let dropped = mic.take_dropped();
+    if dropped > 0 {
+        bail!("麦克风缓冲已满，丢掉了 {dropped} 个采样，请重新朗读这一段");
+    }
 
-fn build<T>(
-    device: &cpal::Device,
-    config: &cpal::StreamConfig,
-    channels: usize,
-    sender: mpsc::Sender<Vec<f32>>,
-    errors: mpsc::Sender<Vec<f32>>,
-) -> Result<cpal::Stream>
-where
-    T: cpal::SizedSample,
-    f32: cpal::FromSample<T>,
-{
-    let channels = channels.max(1);
-    let stream = device
-        .build_input_stream(
-            config,
-            move |data: &[T], _| {
-                let frames = data.len() / channels;
-                let mut mixed = Vec::with_capacity(frames);
-                for frame in 0..frames {
-                    let base = frame * channels;
-                    let mut sum = 0.0f32;
-                    for channel in 0..channels {
-                        sum += f32::from_sample(data[base + channel]);
-                    }
-                    mixed.push((sum / channels as f32).clamp(-1.0, 1.0));
-                }
-                let _ = sender.send(mixed);
-            },
-            move |error| {
-                let _ = writeln!(std::io::stderr(), "microphone error: {error}");
-                let _ = errors.send(Vec::new());
-            },
-            None,
-        )
-        .context("cannot open the microphone stream")?;
-    Ok(stream)
+    Ok(out)
 }
 
 pub struct Enrolled {
@@ -212,7 +201,7 @@ pub fn build_voiceprint(
     clips: &[Vec<f32>],
 ) -> Result<Enrolled> {
     let lib = crate::abi::resolve_lib_dir(lib_dir)?;
-    let sherpa = Arc::new(Sherpa::load(&lib)?);
+    let sherpa = Sherpa::shared(&lib)?;
     let vad_model = store.require(Role::Vad)?;
     let speaker_model = store.require(Role::Speaker)?;
 
@@ -227,8 +216,7 @@ pub fn build_voiceprint(
             bail!("第 {} 段是空的", index + 1);
         }
         vad.reset();
-        let speech = gate::extract_speech(&vad, clip);
-        let joined: Vec<f32> = speech.into_iter().flatten().collect();
+        let joined = gate::join_speech(gate::extract_speech(&vad, clip));
         let seconds = joined.len() as f32 / TARGET_RATE as f32;
         if seconds <= 0.0 {
             bail!("第 {} 段没有检测到语音", index + 1);

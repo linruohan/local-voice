@@ -303,44 +303,51 @@ impl Dictionary {
             return (text.to_string(), 0);
         }
 
-        let source: Vec<char> = text.chars().collect();
-        let mut out = String::with_capacity(text.len());
-        let mut replacements = 0usize;
-        let mut index = 0usize;
-
-        while index < source.len() {
-            let mut matched = false;
-            for pair in &compiled.pairs {
-                let pattern = &pair.pattern;
-                if index + pattern.len() > source.len() {
-                    continue;
-                }
-                let matches = source[index..index + pattern.len()]
-                    .iter()
-                    .zip(pattern.iter())
-                    .all(|(left, right)| left.eq_ignore_ascii_case(right));
-                if !matches {
-                    continue;
-                }
-                if pair.ascii
-                    && (is_word_char(before(&source, index))
-                        || is_word_char(source.get(index + pattern.len()).copied()))
-                {
-                    continue;
-                }
-                out.push_str(&pair.term);
-                index += pattern.len();
-                replacements += 1;
-                matched = true;
-                break;
-            }
-            if !matched {
-                out.push(source[index]);
-                index += 1;
-            }
+        thread_local! {
+            static SOURCE: std::cell::RefCell<Vec<char>> = const { std::cell::RefCell::new(Vec::new()) };
         }
+        SOURCE.with(|slot| {
+            let mut source = slot.borrow_mut();
+            source.clear();
+            source.extend(text.chars());
+            let mut out = String::with_capacity(text.len());
+            let mut replacements = 0usize;
+            let mut index = 0usize;
 
-        (out, replacements)
+            while index < source.len() {
+                let mut matched = false;
+                for pair in &compiled.pairs {
+                    let pattern = &pair.pattern;
+                    if index + pattern.len() > source.len() {
+                        continue;
+                    }
+                    let matches = source[index..index + pattern.len()]
+                        .iter()
+                        .zip(pattern.iter())
+                        .all(|(left, right)| left.eq_ignore_ascii_case(right));
+                    if !matches {
+                        continue;
+                    }
+                    if pair.ascii
+                        && (is_word_char(before(&source, index))
+                            || is_word_char(source.get(index + pattern.len()).copied()))
+                    {
+                        continue;
+                    }
+                    out.push_str(&pair.term);
+                    index += pattern.len();
+                    replacements += 1;
+                    matched = true;
+                    break;
+                }
+                if !matched {
+                    out.push(source[index]);
+                    index += 1;
+                }
+            }
+
+            (out, replacements)
+        })
     }
 
     pub fn learn(&mut self, heard: &str, corrected: &str) -> Vec<Change> {

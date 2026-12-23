@@ -1,5 +1,6 @@
 pub mod abi;
 pub mod audio;
+pub mod capture;
 pub mod chunker;
 pub mod config;
 pub mod dictionary;
