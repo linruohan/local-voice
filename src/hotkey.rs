@@ -210,12 +210,10 @@ impl HoldListener {
                             } else if (message == WM_KEYUP || message == WM_SYSKEYUP)
                                 && PRESSED.swap(false, Ordering::Relaxed)
                             {
-                                let _ = windows_sys::Win32::UI::WindowsAndMessaging::PostThreadMessageW(
-                                    thread_id,
-                                    WM_HOLD_UP,
-                                    0,
-                                    0,
-                                );
+                                let _ =
+                                    windows_sys::Win32::UI::WindowsAndMessaging::PostThreadMessageW(
+                                        thread_id, WM_HOLD_UP, 0, 0,
+                                    );
                             }
                         }
                     }
@@ -389,9 +387,8 @@ pub fn capture_key(timeout: std::time::Duration) -> Result<KeySpec> {
 
     unsafe { UnhookWindowsHookEx(installed) };
 
-    let code = captured.ok_or_else(|| {
-        anyhow::anyhow!("{} 秒内没有捕获到按键", timeout.as_secs().max(1))
-    })?;
+    let code = captured
+        .ok_or_else(|| anyhow::anyhow!("{} 秒内没有捕获到按键", timeout.as_secs().max(1)))?;
     KeySpec::from_code(code)
         .ok_or_else(|| anyhow::anyhow!("这个按键不支持，改用 F1-F24、字母数字或 Ctrl/Alt/Shift"))
 }

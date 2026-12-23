@@ -1,6 +1,6 @@
 use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, Thread};
 use std::time::Duration;
 
@@ -11,6 +11,17 @@ use cpal::Sample;
 /// Cap the pending microphone queue so a stalled consumer cannot grow without
 /// bound. 32 seconds of 48 kHz audio is far more than one hold-to-talk turn.
 const MAX_QUEUE_SECONDS: f32 = 32.0;
+
+/// WASAPI enumeration and stream setup are not safe to run from several
+/// threads at once. UI tests construct many apps together, and a refresh can
+/// overlap a capture open, so every host lookup takes this lock.
+static AUDIO_HOST: Mutex<()> = Mutex::new(());
+
+pub(crate) fn lock_audio_host() -> MutexGuard<'static, ()> {
+    AUDIO_HOST
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 /// Single-producer / single-consumer ring. The audio callback is the only
 /// writer and the capture thread is the only reader, so neither side needs a
@@ -133,6 +144,7 @@ pub struct MicInput {
 
 impl MicInput {
     pub fn open(device_name: Option<&str>) -> Result<Self> {
+        let _host_guard = lock_audio_host();
         let host = cpal::default_host();
         let device = match device_name {
             Some(name) if !name.trim().is_empty() => host
@@ -259,7 +271,9 @@ impl MicInput {
     }
 
     pub fn has_error(&self) -> bool {
-        self.shared.failed.load(std::sync::atomic::Ordering::Relaxed)
+        self.shared
+            .failed
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 

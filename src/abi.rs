@@ -973,7 +973,10 @@ mod tests {
                 .get(name)
                 .copied()
                 .unwrap_or_else(|| panic!("header probe missing {name}"));
-            assert_eq!(got, value, "{name} drifted from third_party/sherpa-onnx/c-api.h");
+            assert_eq!(
+                got, value,
+                "{name} drifted from third_party/sherpa-onnx/c-api.h"
+            );
         }
     }
 
@@ -981,10 +984,8 @@ mod tests {
         let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let source = manifest.join("tests").join("sherpa_abi_layout.c");
         let include = manifest.join("third_party").join("sherpa-onnx");
-        let output = std::env::temp_dir().join(format!(
-            "local-voice-abi-layout-{}.exe",
-            std::process::id()
-        ));
+        let output =
+            std::env::temp_dir().join(format!("local-voice-abi-layout-{}.exe", std::process::id()));
         compile_header_probe(&source, &include, &output);
         let probe = std::process::Command::new(&output)
             .output()
@@ -1040,9 +1041,8 @@ mod tests {
             return true;
         }
 
-        let vswhere = PathBuf::from(
-            r"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe",
-        );
+        let vswhere =
+            PathBuf::from(r"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe");
         if !vswhere.is_file() {
             return false;
         }

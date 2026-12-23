@@ -87,7 +87,8 @@ impl Voiceprint {
             }
         }
         let text = serde_json::to_string_pretty(self)?;
-        fs::write(path, text).with_context(|| format!("cannot write {}", path.display()))?;
+        crate::fsutil::write_atomic(path, text)
+            .with_context(|| format!("cannot write {}", path.display()))?;
         Ok(())
     }
 
@@ -165,7 +166,12 @@ fn drain_vad(sherpa_vad: &Vad, segments: &mut Vec<SpeechClip>) {
 }
 
 pub fn join_speech(segments: Vec<SpeechClip>) -> Vec<f32> {
-    segments.into_iter().flat_map(|clip| clip.samples).collect()
+    let total = segments.iter().map(|clip| clip.samples.len()).sum();
+    let mut joined = Vec::with_capacity(total);
+    for clip in segments {
+        joined.extend(clip.samples);
+    }
+    joined
 }
 
 /// Merge a short VAD fragment into a neighbour when the gap is tiny. File

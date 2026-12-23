@@ -12,10 +12,11 @@ impl VoiceApp {
         let thresholds = self.settings.gate_thresholds();
         let thresholds = format!("{}/{}", thresholds.threshold, thresholds.continue_threshold);
         format!(
-            "{}|{}|{}|{}|{}|{}|{}",
+            "{}|{}|{}|{}|{}|{}|{}|{}",
             self.settings.device_name().unwrap_or_default(),
             self.settings.language_hint().unwrap_or_default(),
             self.settings.threads,
+            self.settings.use_voiceprint,
             self.settings
                 .voiceprint()
                 .map(|path| path.display().to_string())
@@ -30,6 +31,9 @@ impl VoiceApp {
     /// last check; otherwise device/language/threads changes would silently
     /// keep using the old session.
     pub(super) fn check_session_signature(&mut self) {
+        if self.recording || self.recorder.is_some() {
+            return;
+        }
         let signature = self.session_signature();
         if signature != self.session_signature {
             self.session_signature = signature;
@@ -53,27 +57,37 @@ impl VoiceApp {
         }
     }
 
-    pub(super) fn ensure_session(&mut self) {
+    pub(super) fn ensure_session(&mut self) -> bool {
+        if self.settings.use_voiceprint {
+            match self.settings.voiceprint() {
+                Some(path) if path.is_file() => {}
+                Some(_) => {
+                    self.status = "声纹文件不存在，先生成声纹或关掉门控".to_string();
+                    return false;
+                }
+                None => {
+                    self.status = "声纹门控已打开，先生成声纹或填写声纹文件".to_string();
+                    return false;
+                }
+            }
+        }
         if let Some(session) = &self.session {
             if !session.is_finished() {
-                return;
+                return true;
             }
         }
         if !local_voice::abi::abi_offsets_ok() {
             self.status =
                 "sherpa DLL 与程序的结构定义不匹配，请用 scripts/fetch-sherpa.ps1 重新获取"
                     .to_string();
-            return;
+            return false;
         }
-        if !self
-            .store
-            .ready_for_dictation(self.settings.voiceprint().is_some())
-        {
+        if !self.store.ready_for_dictation(self.settings.use_voiceprint) {
             self.status = self
                 .model_problem
                 .clone()
                 .unwrap_or_else(|| "模型不完整，去「模型」里补齐".to_string());
-            return;
+            return false;
         }
         // A previous verify may have failed only because the speaker model was
         // missing. Once the gate is off and the dictation files are present,
@@ -92,6 +106,7 @@ impl VoiceApp {
         self.receiver = Some(receiver);
         self.mic_source = true;
         self.ready = false;
+        true
     }
 
     pub(super) fn reset_session(&mut self) {
@@ -112,7 +127,25 @@ impl VoiceApp {
     pub(super) fn press(&mut self) {
         log_line(&self.home, "start capture");
         self.last_activity = Instant::now();
-        self.ensure_session();
+        if self.enrolling {
+            self.status = "正在生成声纹，请稍候".to_string();
+            return;
+        }
+        if self.recorder.is_some() {
+            self.status = "请先结束声纹录音".to_string();
+            return;
+        }
+        if self.downloading || self.importing {
+            self.status = "请先等模型下载或导入完成".to_string();
+            return;
+        }
+        if self.verifying {
+            self.status = "正在检测模型，请稍候".to_string();
+            return;
+        }
+        if !self.ensure_session() {
+            return;
+        }
         let Some(session) = &self.session else {
             return;
         };
@@ -129,6 +162,10 @@ impl VoiceApp {
     pub(super) fn release(&mut self) {
         log_line(&self.home, "stop capture");
         self.last_activity = Instant::now();
+        if !self.recording {
+            self.show_indicator = false;
+            return;
+        }
         if let Some(session) = &self.session {
             session.release();
         }
@@ -139,7 +176,14 @@ impl VoiceApp {
 
     pub(super) fn maybe_idle_unload(&mut self) {
         let seconds = self.settings.idle_unload_seconds;
-        if seconds == 0 || self.recording || self.downloading || self.enrolling || !self.ready {
+        if seconds == 0
+            || self.recording
+            || self.downloading
+            || self.importing
+            || self.enrolling
+            || self.recorder.is_some()
+            || !self.ready
+        {
             return;
         }
         if self.last_activity.elapsed() < Duration::from_secs(seconds as u64) {

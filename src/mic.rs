@@ -64,6 +64,7 @@ pub enum Command {
     Exit,
 }
 
+#[derive(Clone)]
 pub struct SessionConfig {
     pub home: PathBuf,
     pub lib_dir: Option<PathBuf>,
@@ -271,7 +272,11 @@ impl LoadedEngine {
     }
 }
 
-fn spawn_engine(config: &SessionConfig, emit: &SharedEmit, need_speaker: bool) -> Result<LoadedEngine> {
+fn spawn_engine(
+    config: &SessionConfig,
+    emit: &SharedEmit,
+    need_speaker: bool,
+) -> Result<LoadedEngine> {
     emit_event(emit, Event::Status("正在加载模型…".to_string()));
     let (parts, vad, voiceprint, version) = load_engine(config, need_speaker)?;
     let (seg_tx, seg_rx) = mpsc::channel::<RecogMsg>();
@@ -449,7 +454,11 @@ fn worker(
                     if let Some(engine) = loaded.take() {
                         engine.shutdown();
                     }
-                    match spawn_engine(&config, &emit, true) {
+                    // Enrollment builds a new print; it must not fail just
+                    // because the previous voiceprint file is missing.
+                    let mut enroll_config = config.clone();
+                    enroll_config.voiceprint = None;
+                    match spawn_engine(&enroll_config, &emit, true) {
                         Ok(engine) => loaded = Some(engine),
                         Err(error) => {
                             let _ = reply.send(Err(format!("{error:#}")));

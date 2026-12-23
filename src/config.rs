@@ -53,9 +53,28 @@ impl Default for Settings {
 
 impl Settings {
     pub fn load(path: &Path) -> Self {
+        Self::load_reporting(path).0
+    }
+
+    /// Load settings, and if the file exists but cannot be parsed, move it
+    /// aside so a later save does not overwrite the original bytes.
+    pub fn load_reporting(path: &Path) -> (Self, Option<String>) {
         match fs::read_to_string(path) {
-            Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
-            Err(_) => Self::default(),
+            Ok(text) => match serde_json::from_str(&text) {
+                Ok(settings) => (settings, None),
+                Err(error) => {
+                    let backup = backup_corrupt(path);
+                    (
+                        Self::default(),
+                        Some(format!(
+                            "设置文件无法解析（{error}），已改名为 {}",
+                            backup.display()
+                        )),
+                    )
+                }
+            },
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (Self::default(), None),
+            Err(error) => (Self::default(), Some(format!("无法读取设置文件：{error}"))),
         }
     }
 
@@ -65,8 +84,9 @@ impl Settings {
                 fs::create_dir_all(parent)?;
             }
         }
-        let text = serde_json::to_string_pretty(self).unwrap_or_default();
-        fs::write(path, text)
+        let text = serde_json::to_string_pretty(self)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        crate::fsutil::write_atomic(path, text)
     }
 
     pub fn language_hint(&self) -> Option<String> {
@@ -123,6 +143,17 @@ pub fn settings_path(home: &Path) -> PathBuf {
     home.join("settings.json")
 }
 
+fn backup_corrupt(path: &Path) -> PathBuf {
+    let mut backup = path.as_os_str().to_os_string();
+    backup.push(".bad");
+    let backup = PathBuf::from(backup);
+    if backup.exists() {
+        let _ = fs::remove_file(&backup);
+    }
+    let _ = fs::rename(path, &backup);
+    backup
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -141,5 +172,33 @@ mod tests {
     fn unknown_fields_fall_back() {
         let settings = Settings::load(Path::new("does-not-exist.json"));
         assert_eq!(settings.strictness, "standard");
+    }
+
+    #[test]
+    fn save_roundtrip_keeps_threads() {
+        let dir = std::env::temp_dir().join(format!("local-voice-settings-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("settings.json");
+        let mut settings = Settings::default();
+        settings.threads = 3;
+        settings.save(&path).expect("save");
+        let loaded = Settings::load(&path);
+        assert_eq!(loaded.threads, 3);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_settings_are_moved_aside() {
+        let dir =
+            std::env::temp_dir().join(format!("local-voice-settings-bad-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("settings.json");
+        fs::write(&path, "{not json").expect("write");
+        let (settings, problem) = Settings::load_reporting(&path);
+        assert_eq!(settings.language, "auto");
+        assert!(problem.is_some());
+        assert!(!path.exists());
+        assert!(dir.join("settings.json.bad").exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

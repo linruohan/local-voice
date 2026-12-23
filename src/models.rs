@@ -181,11 +181,20 @@ impl Store {
     }
 
     pub fn is_installed(&self, asset: &Asset) -> bool {
-        let path = self.path(asset);
-        match fs::metadata(&path) {
-            Ok(meta) => meta.len() == asset.bytes && self.marker(asset).is_file(),
-            Err(_) => false,
-        }
+        self.is_present(asset) && self.marker(asset).is_file()
+    }
+
+    /// File is on disk with the expected size, even if it has not been hashed yet.
+    pub fn is_present(&self, asset: &Asset) -> bool {
+        fs::metadata(self.path(asset))
+            .map(|meta| meta.len() == asset.bytes)
+            .unwrap_or(false)
+    }
+
+    pub fn needs_verify(&self) -> bool {
+        ASSETS
+            .iter()
+            .any(|asset| self.is_present(asset) && !self.marker(asset).is_file())
     }
 
     pub fn statuses(&self) -> Vec<(&'static Asset, bool)> {
@@ -199,6 +208,12 @@ impl Store {
         let asset = asset(role);
         if self.is_installed(asset) {
             return Ok(self.path(asset));
+        }
+        if self.is_present(asset) {
+            bail!(
+                "model {} is present but not verified; run `local-voice models verify`",
+                asset.file
+            );
         }
         bail!(
             "model {} is missing; run `local-voice models download` or `local-voice models import <dir>`",
@@ -244,7 +259,7 @@ impl Store {
         let mut hashes: HashMap<PathBuf, String> = HashMap::new();
 
         for asset in ASSETS.iter() {
-            if self.is_installed(asset) {
+            if self.adopt_if_valid(asset)? {
                 continue;
             }
 
@@ -275,9 +290,11 @@ impl Store {
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent)?;
             }
-            fs::copy(&path, &target).with_context(|| {
-                format!("cannot copy {} to {}", path.display(), target.display())
-            })?;
+            if !same_file(&path, &target) {
+                fs::copy(&path, &target).with_context(|| {
+                    format!("cannot copy {} to {}", path.display(), target.display())
+                })?;
+            }
             fs::write(self.marker(asset), b"ok")?;
             imported.push(format!("{} <- {}", asset.file, path.display()));
         }
@@ -297,7 +314,7 @@ impl Store {
         let mut downloaded = Vec::new();
 
         for asset in ASSETS.iter() {
-            if self.is_installed(asset) {
+            if self.adopt_if_valid(asset)? {
                 continue;
             }
 
@@ -340,7 +357,7 @@ impl Store {
         let mut missing = Vec::new();
 
         for asset in ASSETS.iter() {
-            if self.is_installed(asset) {
+            if self.adopt_if_valid(asset)? {
                 continue;
             }
             let (Some(repo), Some(file)) = (asset.hf_repo, asset.hf_file) else {
@@ -377,15 +394,9 @@ impl Store {
             downloaded.push(asset.file.to_string());
         }
 
-        if downloaded.is_empty() && !missing.is_empty() {
-            bail!(
-                "no HuggingFace mirror for: {}; use `models import <dir>` or `models pull`",
-                missing.join(", ")
-            );
-        }
         if !missing.is_empty() {
             eprintln!(
-                "note: {} has no HuggingFace mirror and was skipped",
+                "note: {} has no HuggingFace mirror and was skipped; use `models import <dir>` or `models pull`",
                 missing.join(", ")
             );
         }
@@ -437,8 +448,12 @@ impl Store {
             } else {
                 false
             };
-            if ok && !self.marker(asset).is_file() {
-                fs::write(self.marker(asset), b"ok")?;
+            if ok {
+                if !self.marker(asset).is_file() {
+                    fs::write(self.marker(asset), b"ok")?;
+                }
+            } else if self.marker(asset).is_file() {
+                let _ = fs::remove_file(self.marker(asset));
             }
             results.push((asset.file.to_string(), ok));
         }
@@ -447,6 +462,20 @@ impl Store {
 
     /// Files that must pass before live dictation. The speaker model is only
     /// required when the voiceprint gate is on.
+    fn adopt_if_valid(&self, asset: &Asset) -> Result<bool> {
+        if self.is_installed(asset) {
+            return Ok(true);
+        }
+        if !self.is_present(asset) {
+            return Ok(false);
+        }
+        if sha256_file(&self.path(asset))? == asset.sha256 {
+            fs::write(self.marker(asset), b"ok")?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     pub fn required_for_dictation(need_speaker: bool) -> impl Iterator<Item = &'static Asset> {
         ASSETS
             .iter()
@@ -456,6 +485,13 @@ impl Store {
 
 pub fn local_name(asset: &Asset) -> String {
     format!("{}-{}", &asset.sha256[..16], asset.file)
+}
+
+fn same_file(left: &Path, right: &Path) -> bool {
+    match (fs::canonicalize(left), fs::canonicalize(right)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => left == right,
+    }
 }
 
 fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
@@ -475,15 +511,23 @@ pub fn sha256_file(path: &Path) -> Result<String> {
     let mut file =
         fs::File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
     let mut hasher = Sha256::new();
-    let mut buffer = vec![0u8; 1 << 20];
-    loop {
-        let read = file.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
+    thread_local! {
+        static BUFFER: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     }
-    Ok(hex::encode(hasher.finalize()))
+    BUFFER.with(|slot| {
+        let mut buffer = slot.borrow_mut();
+        if buffer.len() != 1 << 20 {
+            buffer.resize(1 << 20, 0);
+        }
+        loop {
+            let read = file.read(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+        }
+        Ok(hex::encode(hasher.finalize()))
+    })
 }
 
 /// Incremental SHA-256 that can be checkpointed next to a `.part` file, so a
@@ -583,7 +627,8 @@ impl Sha256State {
         };
         fs::write(&tmp, record).with_context(|| format!("cannot write {}", tmp.display()))?;
         let _ = fs::remove_file(path);
-        fs::rename(&tmp, path).with_context(|| format!("cannot move {} into place", tmp.display()))?;
+        fs::rename(&tmp, path)
+            .with_context(|| format!("cannot move {} into place", tmp.display()))?;
         Ok(())
     }
 
@@ -727,7 +772,10 @@ fn response_total(
     expected: u64,
     linked: u64,
 ) -> u64 {
-    if let Some(total) = response.header("content-range").and_then(content_range_total) {
+    if let Some(total) = response
+        .header("content-range")
+        .and_then(content_range_total)
+    {
         return total;
     }
     if let Some(size) = header_u64(response, "x-linked-size") {
@@ -763,7 +811,10 @@ fn resolve_redirect(base: &str, location: &str) -> Result<String> {
     if location.starts_with('/') {
         Ok(format!("{origin}{location}"))
     } else {
-        let prefix = base.rsplit_once('/').map(|(head, _)| head).unwrap_or(origin);
+        let prefix = base
+            .rsplit_once('/')
+            .map(|(head, _)| head)
+            .unwrap_or(origin);
         Ok(format!("{prefix}/{location}"))
     }
 }
@@ -819,7 +870,10 @@ where
         Err(error)
             if existing > 0
                 && error.chain().any(|cause| {
-                    matches!(cause.downcast_ref::<ureq::Error>(), Some(ureq::Error::Status(416, _)))
+                    matches!(
+                        cause.downcast_ref::<ureq::Error>(),
+                        Some(ureq::Error::Status(416, _))
+                    )
                 }) =>
         {
             remove_download_part(target);
@@ -954,11 +1008,44 @@ mod tests {
     }
 
     #[test]
+    fn same_file_detects_identical_paths() {
+        let dir =
+            std::env::temp_dir().join(format!("local-voice-same-file-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("model.bin");
+        fs::write(&path, b"abc").expect("write");
+        assert!(same_file(&path, &path));
+        let other = dir.join("other.bin");
+        fs::write(&other, b"abc").expect("write");
+        assert!(!same_file(&path, &other));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn present_files_without_markers_need_verify() {
+        let dir =
+            std::env::temp_dir().join(format!("local-voice-unverified-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let store = Store::new(&dir);
+        let asset = asset(Role::Vad);
+        let path = store.path(asset);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let file = fs::File::create(&path).unwrap();
+        file.set_len(asset.bytes).unwrap();
+        assert!(store.is_present(asset));
+        assert!(!store.is_installed(asset));
+        assert!(store.needs_verify());
+        let error = store.require(Role::Vad).unwrap_err().to_string();
+        assert!(error.contains("not verified"), "{error}");
+        fs::write(store.marker(asset), b"ok").unwrap();
+        assert!(store.is_installed(asset));
+        assert!(!store.needs_verify());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn dictation_does_not_require_speaker_when_gate_is_off() {
-        let dir = std::env::temp_dir().join(format!(
-            "local-voice-ready-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("local-voice-ready-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let store = Store::new(&dir);
         assert!(!store.ready_for_dictation(false));
@@ -984,10 +1071,7 @@ mod tests {
         let split = 80_000;
         let mut hasher = Sha256State::new();
         hasher.update(&payload[..split]);
-        let dir = std::env::temp_dir().join(format!(
-            "local-voice-hasher-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("local-voice-hasher-{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         let sidecar = dir.join("model.part.sha");
         hasher.save(&sidecar).unwrap();

@@ -18,6 +18,7 @@ use crate::pipeline::VAD_PARAMS;
 pub const MAX_CLIP_SECONDS: f32 = 30.0;
 
 pub fn input_devices() -> Vec<String> {
+    let _host_guard = crate::capture::lock_audio_host();
     let host = cpal::default_host();
     let mut names = Vec::new();
     if let Ok(devices) = host.input_devices() {
@@ -244,5 +245,13 @@ mod tests {
     #[test]
     fn devices_list_does_not_panic() {
         let _ = input_devices();
+    }
+
+    #[test]
+    fn devices_list_is_safe_from_several_threads() {
+        let handles: Vec<_> = (0..8).map(|_| std::thread::spawn(input_devices)).collect();
+        for handle in handles {
+            let _ = handle.join().expect("device enumeration thread");
+        }
     }
 }

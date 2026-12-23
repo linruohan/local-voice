@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use cpui::{App, AppControl, Bitmap, Options, Ui, Waker, Window};
 use cpui_desktop::{Acquired, SingleInstance, Tray, TrayEvent};
 use local_voice::abi::{abi_offsets_ok, resolve_lib_dir};
+use local_voice::audio::TARGET_RATE;
 use local_voice::config::{settings_path, Settings};
 use local_voice::dictionary::{Change, Dictionary};
 use local_voice::enroll::{self, Recorder};
@@ -83,18 +84,23 @@ struct VoiceApp {
     store: Store,
     lib_dir: Option<PathBuf>,
     sherpa_version: Option<String>,
-    models: Vec<(&'static str, bool)>,
+    models: Vec<(&'static str, bool, bool)>,
     section: Section,
     devices: Vec<String>,
     device_options: Vec<(String, String)>,
-    clips: Vec<Vec<f32>>,
+    clips: [Option<Vec<f32>>; 3],
     recorder: Option<Recorder>,
     enrolling: bool,
     enroll_rx: Option<Receiver<EnrollMsg>>,
     downloading: bool,
     download_rx: Option<Receiver<String>>,
+    importing: bool,
+    import_rx: Option<Receiver<Result<Vec<String>, String>>>,
+    import_dir: String,
     verifying: bool,
     verify_rx: Option<Receiver<Result<Vec<(String, bool)>, String>>>,
+    auto_verified: bool,
+    enroll_slot: Option<usize>,
     type_tx: Option<mpsc::Sender<String>>,
     type_rx: Option<Receiver<Result<(), String>>>,
     instance: Option<SingleInstance>,
@@ -107,6 +113,7 @@ struct VoiceApp {
     hotkey: Option<HoldListener>,
     hotkey_events: Option<Receiver<HoldEvent>>,
     hotkey_name: Option<String>,
+    hotkey_retry_at: Option<Instant>,
     recording: bool,
     capturing: bool,
     capture_rx: Option<Receiver<std::result::Result<String, String>>>,
@@ -131,9 +138,10 @@ struct VoiceApp {
 
 impl VoiceApp {
     fn new(home: PathBuf, instance: Option<SingleInstance>) -> Self {
-        let settings = Settings::load(&settings_path(&home));
+        let (settings, settings_problem) = Settings::load_reporting(&settings_path(&home));
         let store = Store::with_models_dir(home.clone(), settings.models_path(&home));
-        let dictionary = Dictionary::load(&Dictionary::path_in(&home));
+        let (dictionary, dictionary_problem) =
+            Dictionary::load_reporting(&Dictionary::path_in(&home));
         let lib_dir = resolve_lib_dir(None).ok();
         // The sherpa version is reported by the session once the engine has
         // loaded; no extra DLL load at startup.
@@ -141,7 +149,7 @@ impl VoiceApp {
         let models = store
             .statuses()
             .into_iter()
-            .map(|(asset, installed)| (asset.file, installed))
+            .map(|(asset, installed)| (asset.file, installed, store.is_present(asset)))
             .collect();
         let devices = enroll::input_devices();
 
@@ -157,14 +165,19 @@ impl VoiceApp {
             section: Section::Recognition,
             devices,
             device_options: Vec::new(),
-            clips: Vec::new(),
+            clips: [None, None, None],
             recorder: None,
             enrolling: false,
             enroll_rx: None,
             downloading: false,
             download_rx: None,
+            importing: false,
+            import_rx: None,
+            import_dir: default_import_dir(),
             verifying: false,
             verify_rx: None,
+            auto_verified: false,
+            enroll_slot: None,
             type_tx: None,
             type_rx: None,
             instance,
@@ -177,6 +190,7 @@ impl VoiceApp {
             hotkey: None,
             hotkey_events: None,
             hotkey_name: None,
+            hotkey_retry_at: None,
             recording: false,
             capturing: false,
             capture_rx: None,
@@ -190,7 +204,10 @@ impl VoiceApp {
             corrected: String::new(),
             corrected_dirty: false,
             corrected_mirror: String::new(),
-            status: "空闲".to_string(),
+            status: settings_problem
+                .clone()
+                .or(dictionary_problem.clone())
+                .unwrap_or_else(|| "空闲".to_string()),
             saved: true,
             new_term: String::new(),
             new_variant: String::new(),
@@ -209,16 +226,17 @@ impl VoiceApp {
             app.status = "DLL 版本不匹配".to_string();
         }
         app.session_signature = app.session_signature();
+        if let (Some(settings_problem), Some(dictionary_problem)) =
+            (settings_problem, dictionary_problem)
+        {
+            app.status = format!("{settings_problem}；{dictionary_problem}");
+        }
         app
     }
 
     pub fn rebuild_device_options(&mut self) {
         self.device_options = std::iter::once(("".to_string(), "系统默认".to_string()))
-            .chain(
-                self.devices
-                    .iter()
-                    .map(|name| (name.clone(), name.clone())),
-            )
+            .chain(self.devices.iter().map(|name| (name.clone(), name.clone())))
             .collect();
     }
 
@@ -227,16 +245,29 @@ impl VoiceApp {
             .store
             .statuses()
             .into_iter()
-            .map(|(asset, installed)| (asset.file, installed))
+            .map(|(asset, installed)| (asset.file, installed, self.store.is_present(asset)))
             .collect();
     }
 
     fn missing_models(&self) -> usize {
-        let need_speaker = self.settings.voiceprint().is_some();
+        let need_speaker = self.settings.use_voiceprint;
         let speaker = asset(Role::Speaker).file;
         self.models
             .iter()
-            .filter(|(file, installed)| !*installed && (need_speaker || *file != speaker))
+            .filter(|(file, installed, present)| {
+                !*installed && !*present && (need_speaker || *file != speaker)
+            })
+            .count()
+    }
+
+    fn unverified_models(&self) -> usize {
+        let need_speaker = self.settings.use_voiceprint;
+        let speaker = asset(Role::Speaker).file;
+        self.models
+            .iter()
+            .filter(|(file, installed, present)| {
+                !*installed && *present && (need_speaker || *file != speaker)
+            })
             .count()
     }
 
@@ -319,6 +350,11 @@ impl VoiceApp {
         self.hotkey = None;
         self.hotkey_events = None;
         self.hotkey_name = None;
+        self.hotkey_retry_at = None;
+    }
+
+    fn defer_hotkey_retry(&mut self) {
+        self.hotkey_retry_at = Some(Instant::now() + Duration::from_secs(5));
     }
 
     fn ensure_hotkey(&mut self) {
@@ -331,10 +367,17 @@ impl VoiceApp {
         if self.hotkey.is_some() {
             return;
         }
+        if self
+            .hotkey_retry_at
+            .is_some_and(|retry_at| Instant::now() < retry_at)
+        {
+            return;
+        }
         let spec = match KeySpec::parse(&self.settings.hold_key) {
             Ok(spec) => spec,
             Err(error) => {
                 self.status = format!("按键无法识别：{error}");
+                self.defer_hotkey_retry();
                 return;
             }
         };
@@ -355,12 +398,14 @@ impl VoiceApp {
                 self.hotkey = Some(listener);
                 self.hotkey_events = Some(receiver);
                 self.hotkey_name = Some(label.clone());
+                self.hotkey_retry_at = None;
                 self.status = format!("按住 {label} 说话");
             }
             Err(error) => {
                 log_line(&self.home, &format!("hotkey failed: {error}"));
                 self.status = format!("无法注册按键：{error}");
                 self.hotkey_name = None;
+                self.defer_hotkey_retry();
             }
         }
     }
@@ -450,6 +495,37 @@ impl VoiceApp {
     }
 
     fn poll_background(&mut self) {
+        if let Some(receiver) = &self.import_rx {
+            let mut result = None;
+            while let Ok(value) = receiver.try_recv() {
+                result = Some(value);
+            }
+            if let Some(result) = result {
+                self.importing = false;
+                self.import_rx = None;
+                self.refresh_models();
+                if self.recording || self.recorder.is_some() {
+                    self.session_signature.clear();
+                } else {
+                    self.reset_session();
+                }
+                match result {
+                    Ok(imported) => {
+                        self.model_problem = None;
+                        self.status = if imported.is_empty() {
+                            "没有导入到匹配的模型".to_string()
+                        } else {
+                            format!("已导入 {} 个模型", imported.len())
+                        };
+                    }
+                    Err(error) => {
+                        self.model_problem = Some(format!("模型导入失败：{error}"));
+                        self.status = "模型导入失败".to_string();
+                    }
+                }
+            }
+        }
+
         if let Some(receiver) = &self.download_rx {
             let mut lines = Vec::new();
             while let Ok(line) = receiver.try_recv() {
@@ -459,10 +535,14 @@ impl VoiceApp {
                 if line == "done" {
                     self.downloading = false;
                     self.download_rx = None;
-                    self.reset_session();
                     self.refresh_models();
+                    if self.recording || self.recorder.is_some() {
+                        self.session_signature.clear();
+                    } else {
+                        self.reset_session();
+                    }
                     self.model_problem = None;
-                    let need_speaker = self.settings.voiceprint().is_some();
+                    let need_speaker = self.settings.use_voiceprint;
                     let speaker_missing = !self.store.is_installed(asset(Role::Speaker));
                     self.status = if !need_speaker && speaker_missing {
                         "听写模型已就绪；声纹模型仍需导入".to_string()
@@ -538,7 +618,7 @@ impl VoiceApp {
                         self.settings.voiceprint_path = path.display().to_string();
                         self.settings.use_voiceprint = true;
                         self.mark_settings_dirty();
-                        self.clips.clear();
+                        self.clips = [None, None, None];
                         self.status = format!("声纹已保存（{dim} 维，{clips} 段）");
                     }
                     EnrollMsg::Failed(error) => {
@@ -549,8 +629,35 @@ impl VoiceApp {
         }
     }
 
+    fn import_models(&mut self) {
+        if self.importing || self.downloading || self.verifying {
+            return;
+        }
+        let source = PathBuf::from(self.import_dir.trim());
+        if source.as_os_str().is_empty() {
+            self.status = "先填写要导入的目录".to_string();
+            return;
+        }
+        let store =
+            Store::with_models_dir(self.home.clone(), self.store.models_dir().to_path_buf());
+        let (sender, receiver) = mpsc::channel();
+        let waker = self.waker.clone();
+        self.importing = true;
+        self.import_rx = Some(receiver);
+        self.status = "正在导入模型…".to_string();
+        std::thread::spawn(move || {
+            let result = store
+                .import_dir(&source)
+                .map_err(|error| format!("{error:#}"));
+            let _ = sender.send(result);
+            if let Some(waker) = &waker {
+                waker.wake();
+            }
+        });
+    }
+
     fn download_models(&mut self) {
-        if self.downloading {
+        if self.downloading || self.importing || self.verifying {
             return;
         }
         let store =
@@ -562,7 +669,7 @@ impl VoiceApp {
         self.download_rx = Some(receiver);
         self.status = "正在从 HuggingFace 下载…".to_string();
 
-        let need_speaker = self.settings.voiceprint().is_some();
+        let need_speaker = self.settings.use_voiceprint;
         std::thread::spawn(move || {
             let result = store.download_hf(|file, done, total| {
                 let message = if total > 0 {
@@ -612,12 +719,76 @@ impl VoiceApp {
         });
     }
 
+    fn finish_enroll_recording(&mut self) {
+        let Some(index) = self.enroll_slot.take() else {
+            if let Some(mut recorder) = self.recorder.take() {
+                let _ = recorder.stop();
+            }
+            return;
+        };
+        let Some(mut recorder) = self.recorder.take() else {
+            return;
+        };
+        match recorder.stop() {
+            Ok(samples) => {
+                let seconds = samples.len() as f32 / TARGET_RATE as f32;
+                if seconds < 2.0 {
+                    self.status = "这段太短，至少 2 秒".to_string();
+                } else {
+                    self.clips[index] = Some(samples);
+                    self.status = "这段已录好".to_string();
+                }
+            }
+            Err(error) => self.status = format!("录制失败：{error}"),
+        }
+    }
+
+    fn poll_enroll_recorder(&mut self) {
+        if self
+            .recorder
+            .as_ref()
+            .is_some_and(local_voice::enroll::Recorder::is_finished)
+        {
+            self.finish_enroll_recording();
+        }
+    }
+
+    fn enrollment_clips(&self) -> Option<Vec<Vec<f32>>> {
+        let mut clips = Vec::with_capacity(3);
+        for clip in &self.clips {
+            clips.push(clip.clone()?);
+        }
+        Some(clips)
+    }
+
+    fn recorded_clip_count(&self) -> usize {
+        self.clips.iter().filter(|clip| clip.is_some()).count()
+    }
+
     fn start_enrollment(&mut self) {
         if self.enrolling {
             return;
         }
-        if self.clips.len() < 3 {
+        if self.recording {
+            self.status = "请先结束当前听写再生成声纹".to_string();
+            return;
+        }
+        if self.recorder.is_some() {
+            self.status = "请先结束声纹录音".to_string();
+            return;
+        }
+        if self.downloading || self.importing || self.verifying {
+            self.status = "请先等模型下载、导入或检测完成".to_string();
+            return;
+        }
+        let Some(clips) = self.enrollment_clips() else {
             self.status = "先录 3 段".to_string();
+            return;
+        };
+        if !self.store.is_installed(asset(Role::Vad))
+            || !self.store.is_installed(asset(Role::Speaker))
+        {
+            self.status = "生成声纹需要 VAD 和声纹模型".to_string();
             return;
         }
         let (sender, receiver) = mpsc::channel();
@@ -625,7 +796,6 @@ impl VoiceApp {
         let store =
             Store::with_models_dir(self.home.clone(), self.store.models_dir().to_path_buf());
         let lib_dir = self.lib_dir.clone();
-        let clips = self.clips.clone();
         let output = PathBuf::from(self.settings.voiceprint_path.trim());
         let output = if output.as_os_str().is_empty() {
             self.home.join("voiceprint.json")
@@ -635,8 +805,13 @@ impl VoiceApp {
         self.enrolling = true;
         self.enroll_rx = Some(receiver);
         self.status = "正在生成声纹…".to_string();
-        self.ensure_session();
-        let session = self.session.clone();
+        // Reuse a live dictation session when one is already running.
+        // Otherwise load only VAD and the speaker model; enrollment does not
+        // need ASR, and it must not depend on an existing voiceprint file.
+        let session = self
+            .session
+            .clone()
+            .filter(|session| !session.is_finished());
 
         std::thread::spawn(move || {
             let built = if let Some(session) = session {
@@ -736,9 +911,7 @@ impl App for VoiceApp {
     }
 
     fn close_requested(&mut self, _window: Window) -> bool {
-        if self.recording {
-            self.release();
-        }
+        self.stop_live_capture();
         true
     }
 
@@ -772,6 +945,9 @@ impl App for VoiceApp {
         }
 
         self.ensure_hotkey();
+        self.apply_runtime_settings();
+        self.maybe_verify_unmarked();
+        self.poll_enroll_recorder();
         self.maybe_idle_unload();
 
         if let Some(receiver) = &self.hotkey_events {
@@ -838,7 +1014,7 @@ impl App for VoiceApp {
                 TrayEvent::Clicked => self.open_settings(app),
                 TrayEvent::Menu(id) if id == MENU_OPEN => self.open_settings(app),
                 TrayEvent::Menu(id) if id == MENU_RESTART_ELEVATED => {
-                    self.release();
+                    self.stop_live_capture();
                     // Let go of the single-instance claim first so the
                     // elevated relaunch can take over.
                     self.instance = None;
@@ -851,7 +1027,7 @@ impl App for VoiceApp {
                     }
                 }
                 TrayEvent::Menu(id) if id == MENU_QUIT => {
-                    self.release();
+                    self.stop_live_capture();
                     app.quit();
                     return;
                 }
@@ -898,9 +1074,9 @@ impl VoiceApp {
             let waker = self.waker.clone();
             std::thread::spawn(move || {
                 while let Ok(text) = text_rx.recv() {
-                    let result = insert::type_text(&text).map(|_| ()).map_err(|error| {
-                        format!("{error:#}")
-                    });
+                    let result = insert::type_text(&text)
+                        .map(|_| ())
+                        .map_err(|error| format!("{error:#}"));
                     let _ = result_tx.send(result);
                     if let Some(waker) = &waker {
                         waker.wake();
@@ -919,8 +1095,27 @@ impl VoiceApp {
         }
     }
 
+    fn maybe_verify_unmarked(&mut self) {
+        if self.auto_verified
+            || self.verifying
+            || self.downloading
+            || self.importing
+            || self.waker.is_none()
+        {
+            return;
+        }
+        self.auto_verified = true;
+        if self.store.needs_verify() {
+            self.verify_models();
+        }
+    }
+
     fn verify_models(&mut self) {
         if self.verifying {
+            return;
+        }
+        if self.downloading || self.importing {
+            self.status = "请先等模型下载或导入完成".to_string();
             return;
         }
         let store = self.store.clone();
@@ -930,9 +1125,7 @@ impl VoiceApp {
         self.verify_rx = Some(receiver);
         self.status = "正在检测模型…".to_string();
         std::thread::spawn(move || {
-            let result = store
-                .verify()
-                .map_err(|error| format!("{error:#}"));
+            let result = store.verify().map_err(|error| format!("{error:#}"));
             let _ = sender.send(result);
             if let Some(waker) = &waker {
                 waker.wake();
@@ -945,7 +1138,7 @@ impl VoiceApp {
         self.verify_rx = None;
         match result {
             Ok(results) => {
-                let need_speaker = self.settings.voiceprint().is_some();
+                let need_speaker = self.settings.use_voiceprint;
                 let bad: Vec<String> = results
                     .iter()
                     .filter(|(file, ok)| {
@@ -955,7 +1148,8 @@ impl VoiceApp {
                     .map(|(file, _)| file.clone())
                     .collect();
                 let speaker_missing = results.iter().any(|(file, ok)| {
-                    !ok && file == local_voice::models::asset(local_voice::models::Role::Speaker).file
+                    !ok && file
+                        == local_voice::models::asset(local_voice::models::Role::Speaker).file
                 });
                 if bad.is_empty() {
                     self.model_problem = None;
@@ -976,21 +1170,50 @@ impl VoiceApp {
         }
         self.refresh_models();
     }
+    fn stop_live_capture(&mut self) {
+        if self.recording {
+            self.release();
+        }
+        if let Some(mut recorder) = self.recorder.take() {
+            let _ = recorder.stop();
+        }
+        self.enroll_slot = None;
+    }
+
     fn auto_save(&mut self) {
         if self.saved {
             return;
         }
         self.settings.clamp();
+        match self.settings.save(&settings_path(&self.home)) {
+            Ok(()) => {
+                self.saved = true;
+                self.apply_runtime_settings();
+            }
+            Err(error) => {
+                self.status = format!("设置保存失败：{error}");
+            }
+        }
+    }
+
+    fn apply_runtime_settings(&mut self) {
+        if self.recording
+            || self.recorder.is_some()
+            || self.verifying
+            || self.downloading
+            || self.importing
+            || self.enrolling
+        {
+            return;
+        }
         let models = self.settings.models_path(&self.home);
         if models != self.store.models_dir() {
             self.store = Store::with_models_dir(self.home.clone(), models);
             self.refresh_models();
+            self.auto_verified = false;
             self.reset_session();
         }
-        if self.settings.save(&settings_path(&self.home)).is_ok() {
-            self.saved = true;
-            self.check_session_signature();
-        }
+        self.check_session_signature();
     }
 }
 
@@ -1096,6 +1319,18 @@ fn timestamp() -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
     format!("{}", now.as_secs())
+}
+
+fn default_import_dir() -> String {
+    let Some(appdata) = std::env::var_os("APPDATA") else {
+        return String::new();
+    };
+    let path = PathBuf::from(appdata).join("Cindy").join("voice-models");
+    if path.is_dir() {
+        path.display().to_string()
+    } else {
+        String::new()
+    }
 }
 
 fn mic_icon() -> Bitmap {
@@ -1210,12 +1445,12 @@ mod tests {
         let mut harness = harness("modelstate");
         harness.app.section = Section::Models;
         harness.frame();
-        let errors = harness
+        let missing = harness
             .all(Role::Label)
             .iter()
-            .filter(|element| element.name() == Some("错误"))
+            .filter(|element| element.name() == Some("缺失"))
             .count();
-        assert!(errors >= 1, "expected at least one error badge");
+        assert!(missing >= 1, "expected at least one missing badge");
         harness.app.verify_models();
         for _ in 0..80 {
             harness.frame();
@@ -1323,7 +1558,9 @@ mod tests {
         harness.app.section = Section::Models;
         harness.frame();
         assert!(harness.find(Role::Button, "下载缺失模型").is_some());
+        assert!(harness.find(Role::Button, "从目录导入").is_some());
         assert!(harness.find(Role::TextInput, "模型目录").is_some());
+        assert!(harness.find(Role::TextInput, "导入目录").is_some());
     }
 
     #[test]

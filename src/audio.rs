@@ -225,7 +225,13 @@ impl StreamResampler {
             } else {
                 live[base - 1]
             };
-            out.push(cubic(p0, live[base], live[base + 1], live[base + 2], fraction));
+            out.push(cubic(
+                p0,
+                live[base],
+                live[base + 1],
+                live[base + 2],
+                fraction,
+            ));
             self.position += ratio;
         }
 
@@ -447,10 +453,8 @@ mod tests {
 
     #[test]
     fn stereo_wav_mixes_to_mono() {
-        let path = std::env::temp_dir().join(format!(
-            "local-voice-stereo-{}.wav",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("local-voice-stereo-{}.wav", std::process::id()));
         let spec = hound::WavSpec {
             channels: 2,
             sample_rate: 16_000,

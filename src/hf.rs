@@ -204,11 +204,7 @@ pub(crate) fn retry_delay(attempt: u32, status: Option<u16>, retry_after: Option
 fn get(url: &str) -> Result<String> {
     let mut last_error = None;
     for attempt in 1..=4 {
-        match agent()
-            .get(url)
-            .set("User-Agent", "local-voice")
-            .call()
-        {
+        match agent().get(url).set("User-Agent", "local-voice").call() {
             Ok(response) => {
                 return response
                     .into_string()
@@ -244,7 +240,12 @@ fn encode(value: &str) -> String {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
                 out.push(byte as char)
             }
-            _ => out.push_str(&format!("%{byte:02X}")),
+            _ => {
+                const HEX: &[u8; 16] = b"0123456789ABCDEF";
+                out.push('%');
+                out.push(HEX[(byte >> 4) as usize] as char);
+                out.push(HEX[(byte & 0x0f) as usize] as char);
+            }
         }
     }
     out

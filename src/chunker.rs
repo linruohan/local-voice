@@ -108,7 +108,8 @@ fn is_cjk_punct(value: char) -> bool {
 }
 
 pub fn join_pieces(pieces: &[String]) -> String {
-    let mut out = String::new();
+    let capacity = pieces.iter().map(|piece| piece.len()).sum::<usize>() + pieces.len();
+    let mut out = String::with_capacity(capacity);
 
     for piece in pieces {
         let trimmed = piece.trim();
@@ -179,7 +180,11 @@ pub fn clean_text(text: &str) -> String {
         } else {
             collapsed.push(value);
             last_space = false;
-            last_punct = if is_cjk_punct(value) { Some(value) } else { None };
+            last_punct = if is_cjk_punct(value) {
+                Some(value)
+            } else {
+                None
+            };
         }
     }
 

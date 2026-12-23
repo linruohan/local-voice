@@ -31,7 +31,12 @@ impl VoiceApp {
                 ui.text(&self.status).muted();
                 ui.spacer();
                 let missing = self.missing_models();
-                if missing > 0 {
+                let unverified = self.unverified_models();
+                if self.verifying {
+                    ui.badge("正在检测模型");
+                } else if unverified > 0 {
+                    ui.badge(format!("{unverified} 个模型未检测"));
+                } else if missing > 0 {
                     ui.badge(format!("缺 {missing} 个模型")).danger();
                 }
             });
@@ -107,14 +112,13 @@ impl VoiceApp {
                             .changed()
                         {
                             self.mark_settings_dirty();
-                            self.reset_session();
                         }
                     });
                 ui.field("空闲卸载")
                     .description("空闲一段时间后释放模型内存；0 表示一直常驻。下次按键会重新加载")
                     .children(|ui| {
                         let mut seconds = self.settings.idle_unload_seconds as i32;
-                        if ui.slider(&mut seconds, 0..=600).changed() {
+                        if ui.slider(&mut seconds, 0..=3600).changed() {
                             self.settings.idle_unload_seconds = if seconds <= 0 {
                                 0
                             } else {
@@ -382,47 +386,49 @@ impl VoiceApp {
                 ui.card().p(12).gap(6).w_fill().children(|ui| {
                     ui.row().gap(8).w_fill().children(|ui| {
                         ui.text(format!("第 {} / 3 段", index + 1));
-                        if let Some(clip) = self.clips.get(index) {
+                        if let Some(clip) = self.clips[index].as_ref() {
                             let seconds = clip.len() as f32 / TARGET_RATE as f32;
                             ui.text(format!("已录好 {seconds:.1} 秒")).muted();
                             ui.spacer();
-                            if ui.button("重录").small().clicked() {
-                                self.clips.remove(index);
+                            if ui
+                                .button("重录")
+                                .small()
+                                .disabled(self.recorder.is_some() || self.enrolling)
+                                .clicked()
+                            {
+                                self.clips[index] = None;
                             }
                         } else {
                             ui.spacer();
                             let busy = self.recorder.is_some();
-                            if self.recorder.is_some() && self.clips.len() == index {
-                                if ui.button("结束录音").primary().clicked() {
-                                    if let Some(mut recorder) = self.recorder.take() {
-                                        match recorder.stop() {
-                                            Ok(samples) => {
-                                                let seconds =
-                                                    samples.len() as f32 / TARGET_RATE as f32;
-                                                if seconds < 2.0 {
-                                                    self.status = "这段太短，至少 2 秒".to_string();
-                                                } else {
-                                                    self.clips.push(samples);
-                                                    self.status = "这段已录好".to_string();
-                                                }
-                                            }
-                                            Err(error) => self.status = format!("录制失败：{error}"),
-                                        }
-                                    }
+                            if self.recorder.is_some() && self.enroll_slot == Some(index) {
+                                if let Some(recorder) = &self.recorder {
+                                    ui.text(format!("已录 {:.1} 秒", recorder.recorded_seconds()))
+                                        .muted();
                                 }
-                            } else if !busy && ui.button("开始朗读").clicked() {
+                                if ui.button("结束录音").primary().clicked() {
+                                    self.finish_enroll_recording();
+                                }
+                            } else if !busy
+                                && !self.recording
+                                && !self.enrolling
+                                && ui.button("开始朗读").clicked()
+                            {
                                 match Recorder::start(
                                     self.settings.device_name().as_deref(),
                                     30.0,
                                 ) {
                                     Ok(recorder) => {
                                         self.recorder = Some(recorder);
+                                        self.enroll_slot = Some(index);
                                         self.status = "正在录音，读完后点「结束录音」".to_string();
                                     }
                                     Err(error) => self.status = format!("无法录音：{error}"),
                                 }
                             } else if busy {
                                 ui.text("先完成上一段").muted();
+                            } else if self.recording {
+                                ui.text("先结束当前听写").muted();
                             }
                         }
                     });
@@ -431,7 +437,12 @@ impl VoiceApp {
             }
 
             ui.row().gap(8).children(|ui| {
-                let ready = self.clips.len() == 3 && !self.enrolling;
+                let ready = self.recorded_clip_count() == 3
+                    && !self.enrolling
+                    && !self.recording
+                    && !self.downloading
+                    && !self.importing
+                    && !self.verifying;
                 if ui
                     .button("生成并保存声纹")
                     .primary()
@@ -442,10 +453,14 @@ impl VoiceApp {
                 }
                 if ui
                     .button("清空录制")
-                    .disabled(self.clips.is_empty())
+                    .disabled(self.recorded_clip_count() == 0 && self.recorder.is_none())
                     .clicked()
                 {
-                    self.clips.clear();
+                    if let Some(mut recorder) = self.recorder.take() {
+                        let _ = recorder.stop();
+                    }
+                    self.enroll_slot = None;
+                    self.clips = [None, None, None];
                     self.status = "已清空录制".to_string();
                 }
                 if self.enrolling {
@@ -483,14 +498,16 @@ impl VoiceApp {
             ui.text(self.store.models_dir().display().to_string())
                 .muted();
 
-            for (file, installed) in &self.models {
+            for (file, installed, present) in &self.models {
                 ui.row().gap(8).w_fill().children(|ui| {
                     ui.text(*file);
                     ui.spacer();
                     if *installed {
-                        ui.badge("检测通过").success();
+                        ui.badge("已安装").success();
+                    } else if *present {
+                        ui.badge("未检测");
                     } else {
-                        ui.badge("错误").danger();
+                        ui.badge("缺失").danger();
                     }
                 });
             }
@@ -499,23 +516,40 @@ impl VoiceApp {
                 ui.text(problem).text_color(Color::hex(0xF87171));
             }
 
+            ui.field("导入目录")
+                .description("按 sha256 匹配，可从 Cindy 的 voice-models 目录补齐声纹模型")
+                .children(|ui| {
+                    ui.text_input(&mut self.import_dir)
+                        .placeholder("例如 %APPDATA%\\Cindy\\voice-models");
+                });
             ui.row().gap(8).children(|ui| {
                 if ui
                     .button("下载缺失模型")
                     .primary()
-                    .disabled(self.downloading)
+                    .disabled(self.downloading || self.importing || self.verifying)
                     .clicked()
                 {
                     self.download_models();
                 }
-                if ui.button("检测模型").clicked() {
-                    self.verify_models();
+                if ui
+                    .button("从目录导入")
+                    .disabled(self.downloading || self.importing || self.verifying)
+                    .clicked()
+                {
+                    self.import_models();
                 }
-                if ui.button("重新检测").clicked() {
+                if ui
+                    .button("检测模型")
+                    .disabled(self.downloading || self.importing || self.verifying)
+                    .clicked()
+                {
                     self.verify_models();
                 }
                 if self.downloading {
                     ui.text("下载中…").muted();
+                }
+                if self.importing {
+                    ui.text("导入中…").muted();
                 }
             });
             ui.text("下载源：HuggingFace（边下边做 sha256 校验，中断后从断点续传）。声纹模型没有同校验和镜像，需导入或单独拉取。")

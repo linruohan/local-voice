@@ -177,7 +177,7 @@ fn run() -> Result<()> {
             strictness,
             threads,
         } => {
-            let settings = Settings::load(&settings_path(&home));
+            let settings = load_settings(&home);
             let language = language.unwrap_or_else(|| settings.language.clone());
             let strictness = strictness.unwrap_or_else(|| settings.strictness.clone());
             // File transcription stays opt-in for the speaker gate: a WAV on
@@ -217,10 +217,13 @@ fn run() -> Result<()> {
             hold_key,
             trigger,
         } => {
-            let settings = Settings::load(&settings_path(&home));
+            let settings = load_settings(&home);
             let language = language.unwrap_or_else(|| settings.language.clone());
             let strictness = strictness.unwrap_or_else(|| settings.strictness.clone());
             let voiceprint = voiceprint.or_else(|| settings.voiceprint());
+            if settings.use_voiceprint && voiceprint.is_none() {
+                bail!("voiceprint gate is on, but no voiceprint file is configured");
+            }
             let device = device.or_else(|| settings.device_name());
             mic_mode(
                 &store,
@@ -248,7 +251,7 @@ fn doctor(store: &Store, lib_dir: Option<&Path>, json: bool) -> Result<()> {
     let mut lib_error = None;
 
     match &lib {
-            Ok(dir) => match Sherpa::shared(dir) {
+        Ok(dir) => match Sherpa::shared(dir) {
             Ok(sherpa) => {
                 lib_ok = true;
                 version = Some(sherpa.version());
@@ -264,7 +267,7 @@ fn doctor(store: &Store, lib_dir: Option<&Path>, json: bool) -> Result<()> {
         .map(|(asset, installed)| (asset.file, installed, asset.bytes))
         .collect();
 
-    let dictionary = Dictionary::load(&Dictionary::path_in(store.home()));
+    let dictionary = load_dictionary(store.home());
 
     if json {
         let payload = serde_json::json!({
@@ -276,11 +279,17 @@ fn doctor(store: &Store, lib_dir: Option<&Path>, json: bool) -> Result<()> {
             "threads": default_threads(),
             "dictionary_terms": dictionary.entries.len(),
             "dictionary_variants": dictionary.variant_count(),
-            "models": statuses.iter().map(|(file, installed, bytes)| serde_json::json!({
-                "file": file,
-                "installed": installed,
-                "bytes": bytes,
-            })).collect::<Vec<_>>(),
+            "ready_for_dictation": store.ready_for_dictation(false),
+            "speaker_installed": store.is_installed(asset(Role::Speaker)),
+            "models": statuses.iter().map(|(file, installed, bytes)| {
+                let present = ASSETS.iter().find(|asset| asset.file == *file).map(|asset| store.is_present(asset)).unwrap_or(false);
+                serde_json::json!({
+                    "file": file,
+                    "installed": installed,
+                    "present": present,
+                    "bytes": bytes,
+                })
+            }).collect::<Vec<_>>(),
         });
         println!("{}", serde_json::to_string_pretty(&payload)?);
         return Ok(());
@@ -314,13 +323,19 @@ fn doctor(store: &Store, lib_dir: Option<&Path>, json: bool) -> Result<()> {
     );
     println!();
     for asset in ASSETS.iter() {
-        let installed = store.is_installed(asset);
+        let label = if store.is_installed(asset) {
+            "ok"
+        } else if store.is_present(asset) {
+            "unverified"
+        } else {
+            "missing"
+        };
         println!(
             "{:<12} {:<40} {:>10} {}",
             asset.role.label(),
             asset.file,
             human_bytes(asset.bytes),
-            if installed { "ok" } else { "missing" }
+            label
         );
     }
     println!();
@@ -333,23 +348,50 @@ fn doctor(store: &Store, lib_dir: Option<&Path>, json: bool) -> Result<()> {
             println!("detail: {error}");
         }
     }
-    if !store.all_present() {
+    if store.needs_verify() {
+        println!(
+            "hint: model files are present but not checksummed; run `local-voice models verify`"
+        );
+    }
+    if store.missing_for_dictation(false) > 0 {
         println!("hint: `local-voice models download --source hf`, `models import <dir>` or `models pull <repo> <file>`");
+    } else if !store.is_installed(asset(Role::Speaker)) {
+        println!("note: speaker model is missing; dictation works with the voiceprint gate off, enrollment still needs `models import` or `models pull`");
     }
 
     Ok(())
+}
+
+fn report_unready_models(store: &Store) {
+    for asset in ASSETS.iter() {
+        if store.is_installed(asset) {
+            continue;
+        }
+        if store.is_present(asset) {
+            println!("still unverified {} ({})", asset.file, asset.role.label());
+        } else {
+            println!("still missing {} ({})", asset.file, asset.role.label());
+        }
+    }
 }
 
 fn models(store: &Store, command: ModelsCommand) -> Result<()> {
     match command {
         ModelsCommand::Status => {
             for (asset, installed) in store.statuses() {
+                let label = if installed {
+                    "ok"
+                } else if store.is_present(asset) {
+                    "unverified"
+                } else {
+                    "missing"
+                };
                 println!(
                     "{:<12} {:<40} {:>10} {}",
                     asset.role.label(),
                     asset.file,
                     human_bytes(asset.bytes),
-                    if installed { "ok" } else { "missing" }
+                    label
                 );
             }
             Ok(())
@@ -357,7 +399,19 @@ fn models(store: &Store, command: ModelsCommand) -> Result<()> {
         ModelsCommand::Verify => {
             let mut failures = 0;
             for (file, ok) in store.verify()? {
-                println!("{file:<44} {}", if ok { "ok" } else { "BAD" });
+                let present = ASSETS
+                    .iter()
+                    .find(|asset| asset.file == file)
+                    .map(|asset| store.path(asset).is_file())
+                    .unwrap_or(false);
+                let label = if ok {
+                    "ok"
+                } else if present {
+                    "BAD"
+                } else {
+                    "missing"
+                };
+                println!("{file:<44} {label}");
                 if !ok {
                     failures += 1;
                 }
@@ -393,12 +447,13 @@ fn models(store: &Store, command: ModelsCommand) -> Result<()> {
                     })?;
                     eprintln!();
                     if downloaded.is_empty() {
-                        println!("all models already installed");
+                        println!("no HuggingFace models needed downloading");
                     } else {
                         for file in downloaded {
                             println!("downloaded {file} from HuggingFace");
                         }
                     }
+                    report_unready_models(store);
                     Ok(())
                 }
                 _ => {
@@ -421,6 +476,7 @@ fn models(store: &Store, command: ModelsCommand) -> Result<()> {
                             println!("downloaded {file}");
                         }
                     }
+                    report_unready_models(store);
                     Ok(())
                 }
             }
@@ -470,9 +526,25 @@ fn models(store: &Store, command: ModelsCommand) -> Result<()> {
     }
 }
 
+fn load_settings(home: &Path) -> Settings {
+    let (settings, problem) = Settings::load_reporting(&settings_path(home));
+    if let Some(problem) = problem {
+        eprintln!("warning: {problem}");
+    }
+    settings
+}
+
+fn load_dictionary(home: &Path) -> Dictionary {
+    let (dictionary, problem) = Dictionary::load_reporting(&Dictionary::path_in(home));
+    if let Some(problem) = problem {
+        eprintln!("warning: {problem}");
+    }
+    dictionary
+}
+
 fn dict(home: &Path, command: DictCommand) -> Result<()> {
     let path = Dictionary::path_in(home);
-    let mut dictionary = Dictionary::load(&path);
+    let mut dictionary = load_dictionary(home);
 
     match command {
         DictCommand::List => {
@@ -565,7 +637,7 @@ fn transcribe(
     let dictionary = if no_dict {
         Dictionary::default()
     } else {
-        Dictionary::load(&Dictionary::path_in(store.home()))
+        load_dictionary(store.home())
     };
 
     let clip = read_wav(wav)?;
@@ -661,6 +733,11 @@ fn mic_mode(
 ) -> Result<()> {
     let limits = thresholds(strictness)?;
     let normalized = chunker::normalize_language(language);
+    if let Some(path) = &voiceprint {
+        if !path.is_file() {
+            bail!("voiceprint file missing: {}", path.display());
+        }
+    }
 
     let mut config = SessionConfig::new(store.home().to_path_buf());
     config.lib_dir = lib_dir.map(|path| path.to_path_buf());
@@ -669,9 +746,7 @@ fn mic_mode(
     config.threads = threads;
     config.voiceprint = voiceprint;
     config.strictness = limits;
-    config.dictionary = Arc::new(RwLock::new(Dictionary::load(&Dictionary::path_in(
-        store.home(),
-    ))));
+    config.dictionary = Arc::new(RwLock::new(load_dictionary(store.home())));
     config.use_vad = use_vad;
     config.live_preview = live_preview;
     config.models_dir = store.models_dir().to_path_buf();
@@ -685,33 +760,29 @@ fn mic_mode(
     let activity = std::sync::Arc::clone(&last_activity);
     let engine_ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let ready_flag = std::sync::Arc::clone(&engine_ready);
-    let session = std::sync::Arc::new(Session::start(
-        config,
-        spec.is_none(),
-        move |event| {
-            activity.store(now_millis(), std::sync::atomic::Ordering::Relaxed);
-            match event {
-                Event::Ready => {
-                    ready_flag.store(true, std::sync::atomic::Ordering::Relaxed);
-                    eprintln!("ready");
-                }
-                Event::Status(message) => {
-                    if message == "模型已卸载" {
-                        ready_flag.store(false, std::sync::atomic::Ordering::Relaxed);
-                    }
-                    eprintln!("{message}");
-                }
-                Event::Partial(text) => eprint!("\r{text:<80}"),
-                Event::Final(text) => {
-                    eprint!("\r{:<80}\r", "");
-                    println!("{text}");
-                }
-                Event::Error(message) => eprintln!("error: {message}"),
-                Event::Stopped => eprintln!("[stopped]"),
-                Event::Version(_) => {}
+    let session = std::sync::Arc::new(Session::start(config, spec.is_none(), move |event| {
+        activity.store(now_millis(), std::sync::atomic::Ordering::Relaxed);
+        match event {
+            Event::Ready => {
+                ready_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                eprintln!("ready");
             }
-        },
-    ));
+            Event::Status(message) => {
+                if message == "模型已卸载" {
+                    ready_flag.store(false, std::sync::atomic::Ordering::Relaxed);
+                }
+                eprintln!("{message}");
+            }
+            Event::Partial(text) => eprint!("\r{text:<80}"),
+            Event::Final(text) => {
+                eprint!("\r{:<80}\r", "");
+                println!("{text}");
+            }
+            Event::Error(message) => eprintln!("error: {message}"),
+            Event::Stopped => eprintln!("[stopped]"),
+            Event::Version(_) => {}
+        }
+    }));
 
     let toggling = match trigger.trim().to_ascii_lowercase().as_str() {
         "toggle" => true,
@@ -760,9 +831,8 @@ fn mic_mode(
         {
             continue;
         }
-        let idle_ms = now_millis().saturating_sub(
-            last_activity.load(std::sync::atomic::Ordering::Relaxed),
-        );
+        let idle_ms =
+            now_millis().saturating_sub(last_activity.load(std::sync::atomic::Ordering::Relaxed));
         if idle_ms >= u64::from(idle_unload_seconds) * 1_000 {
             session.unload();
             last_activity.store(now_millis(), std::sync::atomic::Ordering::Relaxed);

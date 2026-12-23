@@ -5,6 +5,7 @@ pub mod chunker;
 pub mod config;
 pub mod dictionary;
 pub mod enroll;
+pub mod fsutil;
 pub mod gate;
 pub mod hf;
 pub mod hotkey;

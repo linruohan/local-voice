@@ -170,9 +170,7 @@ impl Engine {
         }
 
         let mut pieces: Vec<String> = Vec::new();
-        let split_with_vad = use_vad
-            && self.vad.is_some()
-            && duration >= SHORT_UTTERANCE_SECONDS;
+        let split_with_vad = use_vad && self.vad.is_some() && duration >= SHORT_UTTERANCE_SECONDS;
 
         if split_with_vad {
             let vad = self.vad.as_ref().expect("vad present");
@@ -229,7 +227,8 @@ impl Engine {
             if let Some(embedding) = extractor.embed(samples) {
                 let value = print.score(&embedding);
                 score = Some(value);
-                if value < thresholds.threshold && gate::enough_speech_for_gate(samples, sample_rate)
+                if value < thresholds.threshold
+                    && gate::enough_speech_for_gate(samples, sample_rate)
                 {
                     rejected = true;
                 }

@@ -140,13 +140,31 @@ pub struct LearnOutcome {
 
 impl Dictionary {
     pub fn load(path: &Path) -> Self {
+        Self::load_reporting(path).0
+    }
+
+    /// Load the dictionary, and if the file exists but cannot be parsed, move
+    /// it aside so a later save does not overwrite the original terms.
+    pub fn load_reporting(path: &Path) -> (Self, Option<String>) {
         match fs::read_to_string(path) {
-            Ok(text) => {
-                let mut dictionary: Dictionary = serde_json::from_str(&text).unwrap_or_default();
-                dictionary.normalize_variants();
-                dictionary
-            }
-            Err(_) => Self::default(),
+            Ok(text) => match serde_json::from_str::<Dictionary>(&text) {
+                Ok(mut dictionary) => {
+                    dictionary.normalize_variants();
+                    (dictionary, None)
+                }
+                Err(error) => {
+                    let backup = backup_corrupt(path);
+                    (
+                        Self::default(),
+                        Some(format!(
+                            "词库文件无法解析（{error}），已改名为 {}",
+                            backup.display()
+                        )),
+                    )
+                }
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (Self::default(), None),
+            Err(error) => (Self::default(), Some(format!("无法读取词库文件：{error}"))),
         }
     }
 
@@ -206,7 +224,8 @@ impl Dictionary {
             }
         }
         let text = serde_json::to_string_pretty(self)?;
-        fs::write(path, text).with_context(|| format!("cannot write {}", path.display()))?;
+        crate::fsutil::write_atomic(path, text)
+            .with_context(|| format!("cannot write {}", path.display()))?;
         Ok(())
     }
 
@@ -398,6 +417,17 @@ impl Dictionary {
         }
         outcome
     }
+}
+
+fn backup_corrupt(path: &Path) -> PathBuf {
+    let mut backup = path.as_os_str().to_os_string();
+    backup.push(".bad");
+    let backup = PathBuf::from(backup);
+    if backup.exists() {
+        let _ = fs::remove_file(&backup);
+    }
+    let _ = fs::rename(path, &backup);
+    backup
 }
 
 /// Maximum characters fed into the learning diff per side.
@@ -651,5 +681,20 @@ mod tests {
         dictionary.add_variant("Rust", "拉斯特");
         dictionary.enabled = false;
         assert_eq!(dictionary.correct("拉斯特很好"), "拉斯特很好");
+    }
+
+    #[test]
+    fn corrupt_dictionary_is_moved_aside() {
+        let dir =
+            std::env::temp_dir().join(format!("local-voice-dictionary-bad-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("dictionary.json");
+        fs::write(&path, "{not json").expect("write");
+        let (dictionary, problem) = Dictionary::load_reporting(&path);
+        assert!(dictionary.entries.is_empty());
+        assert!(problem.is_some());
+        assert!(!path.exists());
+        assert!(dir.join("dictionary.json.bad").exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }
