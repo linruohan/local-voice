@@ -27,6 +27,17 @@ fn indicator_window() -> Window {
     Window::named("indicator")
 }
 
+fn file_stamp(path: &std::path::Path) -> Option<(u64, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let modified = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_millis() as u64;
+    Some((modified, meta.len()))
+}
+
 const PASSAGES: [&str; 3] = [
     "今天上午我先整理一下这周的工作安排，下午再把需要讨论的问题列出来，发给大家提前看看。",
     "如果明天的天气不错，我们可以早点出发，路上顺便买些水果和零食，中午就在公园里吃饭。",
@@ -35,27 +46,74 @@ const PASSAGES: [&str; 3] = [
 const MENU_OPEN: &str = "open";
 const MENU_QUIT: &str = "quit";
 const MENU_RESTART_ELEVATED: &str = "restart-elevated";
+const MENU_PAUSE: &str = "pause";
+const MENU_FIELD_CANDIDATE: &str = "field-candidate";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CaptureTarget {
+    Hold,
+    Correct,
+    Snippet,
+}
+/// Keep a post-dictation edit candidate in memory for one minute.
+const FIELD_CANDIDATE_TTL: Duration = Duration::from_secs(60);
 /// Keep only the most recent characters of the recognition history, so the
 /// learning diff and the UI stay fast during long sessions.
 const MAX_HISTORY_CHARS: usize = 4_000;
 /// After this much silence following a manual edit, auto-learn writes the
 /// difference into the dictionary without needing the button.
 const AUTO_LEARN_DELAY: Duration = Duration::from_secs(2);
+/// Wait for the typed final to land before watching the field.
+const FIELD_SETTLE: Duration = Duration::from_millis(800);
+/// Watch a native field for a manual edit of the last utterance.
+const FIELD_WATCH: Duration = Duration::from_secs(12);
+
+enum TypeCmd {
+    Reset,
+    Live(String),
+    Commit(String),
+    Replace { previous: String, next: String },
+}
+
+#[derive(Clone)]
+struct CorrectionTarget {
+    hwnd: isize,
+    start: usize,
+    end: usize,
+    native: bool,
+    original: String,
+}
+
+struct FieldWatch {
+    until: Instant,
+    hwnd: isize,
+    before: String,
+    spoken: String,
+}
+
+#[derive(Clone)]
+struct FieldCandidate {
+    spoken: String,
+    edited: String,
+    until: Instant,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Section {
     Recognition,
     HoldKey,
     Dictionary,
+    Snippets,
     Voiceprint,
     Models,
 }
 
 impl Section {
-    const ALL: [Section; 5] = [
+    const ALL: [Section; 6] = [
         Section::Recognition,
         Section::HoldKey,
         Section::Dictionary,
+        Section::Snippets,
         Section::Voiceprint,
         Section::Models,
     ];
@@ -65,6 +123,7 @@ impl Section {
             Section::Recognition => "识别",
             Section::HoldKey => "按键设置",
             Section::Dictionary => "个人词库",
+            Section::Snippets => "语音模板",
             Section::Voiceprint => "声纹",
             Section::Models => "模型",
         }
@@ -101,12 +160,19 @@ struct VoiceApp {
     verify_rx: Option<Receiver<Result<Vec<(String, bool)>, String>>>,
     auto_verified: bool,
     enroll_slot: Option<usize>,
-    type_tx: Option<mpsc::Sender<String>>,
+    type_tx: Option<mpsc::Sender<TypeCmd>>,
     type_rx: Option<Receiver<Result<(), String>>>,
+    type_focus: isize,
+    live_type_ok: bool,
+    live_draft: local_voice::stability::Draft,
     instance: Option<SingleInstance>,
     tray: Option<Tray>,
     tray_tried: bool,
     tray_recording: Option<bool>,
+    tray_paused: Option<bool>,
+    tray_candidate: Option<bool>,
+    tray_tooltip: Option<String>,
+    paused: bool,
     session: Option<Arc<Session>>,
     receiver: Option<Receiver<Event>>,
     waker: Option<Waker>,
@@ -116,7 +182,10 @@ struct VoiceApp {
     hotkey_retry_at: Option<Instant>,
     recording: bool,
     capturing: bool,
+    capture_target: CaptureTarget,
     capture_rx: Option<Receiver<std::result::Result<String, String>>>,
+    uipi_checked_at: Instant,
+    uipi_warned: bool,
     model_problem: Option<String>,
     show_indicator: bool,
     indicator_open: bool,
@@ -134,6 +203,29 @@ struct VoiceApp {
     last_edit: Option<Instant>,
     session_signature: String,
     last_activity: Instant,
+    snippets: local_voice::snippets::SnippetBook,
+    new_trigger: String,
+    new_body: String,
+    trial_text: String,
+    trial_result: String,
+    trial_hits: usize,
+    last_typed: String,
+    last_field: Option<isize>,
+    redo_mode: bool,
+    snippet_mode: bool,
+    correction: Option<CorrectionTarget>,
+    correction_suggestions: Vec<String>,
+    new_alias: String,
+    dict_path: String,
+    field_watch: Option<FieldWatch>,
+    field_candidate: Option<FieldCandidate>,
+    watch_arm: Option<(Instant, isize, String)>,
+    import_backup: Option<Dictionary>,
+    conflict_variant: String,
+    post_final_hint: Option<(String, String)>,
+    settings_stamp: Option<(u64, u64)>,
+    dictionary_stamp: Option<(u64, u64)>,
+    snippets_stamp: Option<(u64, u64)>,
 }
 
 impl VoiceApp {
@@ -142,6 +234,9 @@ impl VoiceApp {
         let store = Store::with_models_dir(home.clone(), settings.models_path(&home));
         let (dictionary, dictionary_problem) =
             Dictionary::load_reporting(&Dictionary::path_in(&home));
+        let snippets = local_voice::snippets::SnippetBook::load(
+            &local_voice::snippets::SnippetBook::path_in(&home),
+        );
         let lib_dir = resolve_lib_dir(None).ok();
         // The sherpa version is reported by the session once the engine has
         // loaded; no extra DLL load at startup.
@@ -152,6 +247,7 @@ impl VoiceApp {
             .map(|(asset, installed)| (asset.file, installed, store.is_present(asset)))
             .collect();
         let devices = enroll::input_devices();
+        let dict_path = home.join("dictionary-export.json").display().to_string();
 
         let mut app = Self {
             home,
@@ -180,10 +276,17 @@ impl VoiceApp {
             enroll_slot: None,
             type_tx: None,
             type_rx: None,
+            type_focus: 0,
+            live_type_ok: true,
+            live_draft: local_voice::stability::Draft::default(),
             instance,
             tray: None,
             tray_tried: false,
             tray_recording: None,
+            tray_paused: None,
+            tray_candidate: None,
+            tray_tooltip: None,
+            paused: false,
             session: None,
             receiver: None,
             waker: None,
@@ -193,7 +296,10 @@ impl VoiceApp {
             hotkey_retry_at: None,
             recording: false,
             capturing: false,
+            capture_target: CaptureTarget::Hold,
             capture_rx: None,
+            uipi_checked_at: Instant::now(),
+            uipi_warned: false,
             model_problem: None,
             show_indicator: false,
             indicator_open: false,
@@ -214,10 +320,34 @@ impl VoiceApp {
             last_edit: None,
             session_signature: String::new(),
             last_activity: Instant::now(),
+            snippets,
+            new_trigger: String::new(),
+            new_body: String::new(),
+            trial_text: String::new(),
+            trial_result: String::new(),
+            trial_hits: 0,
+            last_typed: String::new(),
+            last_field: None,
+            redo_mode: false,
+            snippet_mode: false,
+            correction: None,
+            correction_suggestions: Vec::new(),
+            new_alias: String::new(),
+            dict_path,
+            field_watch: None,
+            field_candidate: None,
+            watch_arm: None,
+            import_backup: None,
+            conflict_variant: String::new(),
+            post_final_hint: None,
+            settings_stamp: None,
+            dictionary_stamp: None,
+            snippets_stamp: None,
         };
         app.rebuild_device_options();
         app.rebuild_dictionary_rows();
         app.settings.clamp();
+        app.refresh_file_stamps();
         if !abi_offsets_ok() {
             app.model_problem = Some(
                 "sherpa DLL 与程序的结构定义不匹配，请用 scripts/fetch-sherpa.ps1 重新获取"
@@ -281,10 +411,14 @@ impl VoiceApp {
             .entries
             .iter()
             .map(|entry| {
-                let variants = if entry.variants.is_empty() {
+                let mut parts = entry.variants.clone();
+                for alias in &entry.aliases {
+                    parts.push(format!("候选:{alias}"));
+                }
+                let variants = if parts.is_empty() {
                     "—".to_string()
                 } else {
-                    entry.variants.join("，")
+                    parts.join("，")
                 };
                 (entry.term.clone(), variants)
             })
@@ -292,6 +426,7 @@ impl VoiceApp {
     }
 
     fn save_dictionary(&mut self) {
+        self.import_backup = None;
         self.rebuild_dictionary_rows();
         match self.dictionary.save(&Dictionary::path_in(&self.home)) {
             Ok(()) => {
@@ -300,6 +435,7 @@ impl VoiceApp {
                 if let Some(session) = &self.session {
                     session.set_dictionary(self.dictionary.clone());
                 }
+                self.dictionary_stamp = file_stamp(&Dictionary::path_in(&self.home));
                 self.status = "词库已保存，已实时生效".to_string();
             }
             Err(error) => self.status = format!("词库保存失败：{error}"),
@@ -329,9 +465,21 @@ impl VoiceApp {
             return;
         }
         let outcome = self.dictionary.learn_outcome(&self.last, &self.corrected);
-        if !outcome.applied.is_empty() {
-            self.status = format!("已自动学习 {}", summarize_changes(&outcome.applied));
+        if !outcome.applied.is_empty() || !outcome.pending.is_empty() || !outcome.undone.is_empty()
+        {
             self.save_dictionary();
+        }
+        if !outcome.applied.is_empty() {
+            self.status = format!("已确认并生效 {}", summarize_changes(&outcome.applied));
+            self.sync_corrected_to_last();
+        } else if !outcome.undone.is_empty() {
+            self.status = format!("已撤销 {}", summarize_changes(&outcome.undone));
+            self.sync_corrected_to_last();
+        } else if !outcome.pending.is_empty() {
+            self.status = format!(
+                "已记下候选 {}，再改一次才会生效",
+                summarize_changes(&outcome.pending)
+            );
             self.sync_corrected_to_last();
         } else if !outcome.known.is_empty() {
             self.status = format!(
@@ -358,7 +506,7 @@ impl VoiceApp {
     }
 
     fn ensure_hotkey(&mut self) {
-        if !self.settings.hold_to_talk {
+        if self.paused || !self.settings.hold_to_talk {
             self.reset_hotkey();
             return;
         }
@@ -386,7 +534,9 @@ impl VoiceApp {
         self.hotkey_events = None;
         let (sender, receiver) = mpsc::channel();
         let waker = self.waker.clone();
-        let result = HoldListener::start(spec, move |event| {
+        let correct = KeySpec::parse(&self.settings.correct_key).ok();
+        let snippet = KeySpec::parse(&self.settings.snippet_key).ok();
+        let result = HoldListener::start_watch(spec, correct, snippet, move |event| {
             let _ = sender.send(event);
             if let Some(waker) = &waker {
                 waker.wake();
@@ -411,6 +561,10 @@ impl VoiceApp {
     }
 
     fn poll_events(&mut self) {
+        self.poll_user_activity();
+        self.flush_stable_draft();
+        self.poll_field_edit();
+        self.expire_field_candidate();
         let Some(receiver) = &self.receiver else {
             return;
         };
@@ -437,17 +591,75 @@ impl VoiceApp {
                     }
                     self.status = message;
                 }
-                Event::Partial(text) => self.partial = text,
+                Event::Partial(text) => {
+                    if self.mic_source
+                        && self.settings.type_at_cursor
+                        && self.live_type_ok
+                        && !self.redo_mode
+                        && !self.snippet_mode
+                    {
+                        if let Some(stable) = self.live_draft.observe(&text, Instant::now()) {
+                            self.type_live(&stable);
+                        } else if self.live_draft.pending() {
+                            self.schedule_stable_flush();
+                        }
+                    }
+                    self.partial = text;
+                }
                 Event::Final(text) => {
-                    if self.mic_source && self.settings.type_at_cursor && !text.is_empty() {
+                    let committed = self.live_draft.commit(&text);
+                    if self.snippet_mode {
+                        self.snippet_mode = false;
+                        if let Some(body) = self.snippets.expand(&committed) {
+                            if self.mic_source && self.settings.type_at_cursor {
+                                self.enqueue_type(TypeCmd::Commit(body.clone()));
+                            }
+                            self.status = "已插入模板".to_string();
+                        } else {
+                            self.status = "没有匹配的模板口令".to_string();
+                        }
+                    } else if self.redo_mode {
+                        self.redo_mode = false;
+                        if self.mic_source
+                            && self.settings.type_at_cursor
+                            && !committed.is_empty()
+                            && self.can_replace_last()
+                        {
+                            self.enqueue_type(TypeCmd::Replace {
+                                previous: self.last_typed.clone(),
+                                next: committed.clone(),
+                            });
+                            self.last_typed = committed.clone();
+                            self.status = "已用重说结果替换上一段".to_string();
+                        } else {
+                            self.status = "重说未替换，上一段仍保留".to_string();
+                        }
+                    } else if self.mic_source
+                        && self.settings.type_at_cursor
+                        && !committed.is_empty()
+                    {
                         if insert::foreground_blocks_typing() {
                             log_line(&self.home, "typing blocked: target window is elevated");
                             self.status =
                                 "目标窗口以管理员身份运行，请在托盘菜单选择「以管理员身份重启」"
                                     .to_string();
-                        } else {
-                            self.enqueue_typing(text.clone());
+                        } else if self.live_type_ok {
+                            self.enqueue_type(TypeCmd::Commit(committed.clone()));
+                            self.last_typed = committed.clone();
+                            self.last_field = local_voice::field::snapshot_focus()
+                                .filter(|snapshot| snapshot.native)
+                                .map(|snapshot| snapshot.hwnd);
+                            if let Some(hwnd) = self.last_field {
+                                self.watch_arm = Some((Instant::now(), hwnd, committed.clone()));
+                                self.schedule_field_watch();
+                            }
+                            self.post_final_hint = self.dictionary.find_tail_variant(&committed);
+                            if let Some((wrong, right)) = &self.post_final_hint {
+                                self.status = format!("定稿里有「{wrong}」，可改成 {right}");
+                            }
                         }
+                    } else if self.mic_source && self.settings.type_at_cursor {
+                        self.enqueue_type(TypeCmd::Commit(String::new()));
                     }
                     if !text.is_empty() {
                         if self.corrected != self.corrected_mirror {
@@ -462,6 +674,9 @@ impl VoiceApp {
                         }
                         self.corrected_mirror = self.corrected.clone();
                         self.last_edit = Some(Instant::now());
+                    }
+                    if !committed.is_empty() && self.dictionary.touch_terms(&committed) {
+                        self.save_dictionary();
                     }
                     self.partial.clear();
                 }
@@ -570,7 +785,11 @@ impl VoiceApp {
                 self.capture_rx = None;
                 match result {
                     Ok(label) => {
-                        self.settings.hold_key = label.clone();
+                        match self.capture_target {
+                            CaptureTarget::Hold => self.settings.hold_key = label.clone(),
+                            CaptureTarget::Correct => self.settings.correct_key = label.clone(),
+                            CaptureTarget::Snippet => self.settings.snippet_key = label.clone(),
+                        }
                         self.mark_settings_dirty();
                         self.reset_hotkey();
                         self.status = format!("按键改为 {label}");
@@ -852,6 +1071,8 @@ impl App for VoiceApp {
         self.poll_events();
         self.poll_background();
         self.poll_auto_learn();
+        self.poll_field_edit();
+        self.expire_field_candidate();
 
         ui.column().fill().children(|ui| {
             ui.row().fill().items_start().children(|ui| {
@@ -898,6 +1119,7 @@ impl App for VoiceApp {
                             Section::Recognition => self.section_recognition(ui),
                             Section::HoldKey => self.section_hold(ui),
                             Section::Dictionary => self.section_dictionary(ui),
+                            Section::Snippets => self.section_snippets(ui),
                             Section::Voiceprint => self.section_voiceprint(ui),
                             Section::Models => self.section_models(ui),
                         });
@@ -928,13 +1150,16 @@ impl App for VoiceApp {
 
         if !self.tray_tried {
             self.tray_tried = true;
-            match Tray::new(APP_ID, &mic_icon()) {
+            match Tray::new(APP_ID, &mic_icon(false)) {
                 Ok(tray) => {
                     log_line(&self.home, "tray ready");
                     tray.wake_with(app.waker());
                     tray.set_tooltip("本地语音输入");
                     tray.set_menu(&self.menu());
                     self.tray_recording = Some(false);
+                    self.tray_paused = Some(false);
+                    self.tray_candidate = Some(false);
+                    self.tray_tooltip = Some("本地语音输入".to_string());
                     self.tray = Some(tray);
                 }
                 Err(error) => {
@@ -945,6 +1170,8 @@ impl App for VoiceApp {
         }
 
         self.ensure_hotkey();
+        self.poll_uipi();
+        self.poll_external_files();
         self.apply_runtime_settings();
         self.maybe_verify_unmarked();
         self.poll_enroll_recorder();
@@ -968,13 +1195,51 @@ impl App for VoiceApp {
                             if running {
                                 self.release();
                             } else {
+                                self.redo_mode = false;
+                                self.snippet_mode = false;
                                 self.press();
                             }
                         } else {
+                            self.redo_mode = false;
+                            self.snippet_mode = false;
                             self.press();
                         }
                     }
                     HoldEvent::Up => {
+                        if !toggling {
+                            self.release();
+                        }
+                    }
+                    HoldEvent::RedoDown => {
+                        if toggling {
+                            self.status = "重说请用按住说话".to_string();
+                        } else {
+                            self.press_redo();
+                        }
+                    }
+                    HoldEvent::RedoUp => {
+                        if !toggling {
+                            self.release();
+                        }
+                    }
+                    HoldEvent::Correct => self.begin_correction(app),
+                    HoldEvent::SnippetDown => {
+                        if toggling {
+                            let running = self
+                                .session
+                                .as_ref()
+                                .map(|session| session.is_recording())
+                                .unwrap_or(false);
+                            if running {
+                                self.release();
+                            } else {
+                                self.press_snippet();
+                            }
+                        } else {
+                            self.press_snippet();
+                        }
+                    }
+                    HoldEvent::SnippetUp => {
                         if !toggling {
                             self.release();
                         }
@@ -998,6 +1263,7 @@ impl App for VoiceApp {
                     .focused(false),
             );
             self.indicator_open = true;
+            self.schedule_indicator_pulse();
         } else if !self.show_indicator && self.indicator_open {
             app.close_window(indicator_window());
             self.indicator_open = false;
@@ -1013,6 +1279,12 @@ impl App for VoiceApp {
             match event {
                 TrayEvent::Clicked => self.open_settings(app),
                 TrayEvent::Menu(id) if id == MENU_OPEN => self.open_settings(app),
+                TrayEvent::Menu(id) if id == MENU_PAUSE => self.set_paused(!self.paused),
+                TrayEvent::Menu(id) if id == MENU_FIELD_CANDIDATE => {
+                    self.section = Section::Dictionary;
+                    self.open_settings(app);
+                    self.status = "确认或丢掉这次改字候选".to_string();
+                }
                 TrayEvent::Menu(id) if id == MENU_RESTART_ELEVATED => {
                     self.stop_live_capture();
                     // Let go of the single-instance claim first so the
@@ -1046,7 +1318,23 @@ impl App for VoiceApp {
 }
 
 impl VoiceApp {
-    fn start_key_capture(&mut self) {
+    fn poll_uipi(&mut self) {
+        if self.uipi_checked_at.elapsed() < Duration::from_secs(2) {
+            return;
+        }
+        self.uipi_checked_at = Instant::now();
+        if !insert::is_elevated() && insert::foreground_blocks_typing() {
+            if !self.uipi_warned {
+                self.status =
+                    "目标窗口以管理员身份运行，请在托盘菜单选择「以管理员身份重启」".to_string();
+                self.uipi_warned = true;
+            }
+        } else {
+            self.uipi_warned = false;
+        }
+    }
+
+    fn start_key_capture(&mut self, target: CaptureTarget) {
         if self.capturing {
             return;
         }
@@ -1054,6 +1342,7 @@ impl VoiceApp {
         let (sender, receiver) = mpsc::channel();
         let waker = self.waker.clone();
         self.capturing = true;
+        self.capture_target = target;
         self.capture_rx = Some(receiver);
         self.status = "请按下新的按键…".to_string();
         std::thread::spawn(move || {
@@ -1067,16 +1356,337 @@ impl VoiceApp {
         });
     }
 
-    fn enqueue_typing(&mut self, text: String) {
+    fn poll_user_activity(&mut self) {
+        if !local_voice::hotkey::take_user_activity() {
+            return;
+        }
+        if self.live_type_ok && (self.recording || !self.partial.is_empty()) {
+            self.live_type_ok = false;
+            self.live_draft.reset();
+            self.status = "检测到键盘或鼠标操作，停止改写已上屏的草稿".to_string();
+        }
+    }
+
+    fn flush_stable_draft(&mut self) {
+        if !(self.mic_source && self.settings.type_at_cursor && self.live_type_ok) {
+            return;
+        }
+        if let Some(text) = self.live_draft.flush(Instant::now()) {
+            self.type_live(&text);
+        } else if self.live_draft.pending() {
+            self.schedule_stable_flush();
+        }
+    }
+
+    fn schedule_stable_flush(&self) {
+        let waker = self.waker.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(local_voice::stability::STABLE_AFTER);
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+        });
+    }
+
+    fn can_replace_last(&self) -> bool {
+        if self.last_typed.is_empty() {
+            return false;
+        }
+        if self.type_focus != 0 && insert::foreground_id() != self.type_focus {
+            return false;
+        }
+        if local_voice::hotkey::take_user_activity() {
+            return false;
+        }
+        let Some(hwnd) = self.last_field else {
+            return false;
+        };
+        local_voice::field::text_still_contains(hwnd, &self.last_typed)
+    }
+
+    fn schedule_indicator_pulse(&self) {
+        let waker = self.waker.clone();
+        std::thread::spawn(move || {
+            for _ in 0..1500 {
+                std::thread::sleep(Duration::from_millis(80));
+                if let Some(waker) = &waker {
+                    waker.wake();
+                }
+            }
+        });
+    }
+
+    fn set_paused(&mut self, paused: bool) {
+        if self.paused == paused {
+            return;
+        }
+        self.paused = paused;
+        if paused {
+            if self.recording {
+                self.release();
+            }
+            self.reset_hotkey();
+            self.status = "听写已暂停".to_string();
+        } else {
+            self.status = "听写已恢复".to_string();
+        }
+    }
+
+    fn begin_correction(&mut self, app: &mut AppControl<'_>) {
+        let snapshot = local_voice::field::snapshot_focus();
+        let selected =
+            local_voice::field::selected_text_with_clipboard(self.settings.selection_clipboard);
+        let Some(original) = selected.filter(|text| !text.trim().is_empty()) else {
+            self.status = "先选中要纠正的词，再按纠错键".to_string();
+            return;
+        };
+        let nearby = snapshot
+            .as_ref()
+            .filter(|item| item.native)
+            .map(|item| item.nearby())
+            .unwrap_or_default();
+        self.correction_suggestions = self.dictionary.suggest(&original, &nearby, 5);
+        self.last = original.clone();
+        self.corrected = original.clone();
+        self.corrected_mirror = original.clone();
+        self.corrected_dirty = false;
+        self.correction = snapshot.map(|snapshot| CorrectionTarget {
+            hwnd: snapshot.hwnd,
+            start: snapshot.sel_start,
+            end: snapshot.sel_end,
+            native: snapshot.native,
+            original: original.clone(),
+        });
+        if self.correction.is_none() {
+            self.correction = Some(CorrectionTarget {
+                hwnd: 0,
+                start: 0,
+                end: 0,
+                native: false,
+                original,
+            });
+        }
+        self.section = Section::Dictionary;
+        self.open_settings(app);
+        self.status = "改好选中的词后，可只改这次或记住纠错".to_string();
+    }
+
+    fn schedule_field_watch(&self) {
+        let waker = self.waker.clone();
+        std::thread::spawn(move || {
+            for _ in 0..32 {
+                std::thread::sleep(Duration::from_millis(400));
+                if let Some(waker) = &waker {
+                    waker.wake();
+                }
+            }
+        });
+    }
+
+    fn poll_field_edit(&mut self) {
+        if let Some((armed_at, hwnd, spoken)) = self.watch_arm.clone() {
+            if armed_at.elapsed() >= FIELD_SETTLE {
+                self.watch_arm = None;
+                if let Some(before) = local_voice::field::native_text(hwnd) {
+                    if before.contains(&spoken) {
+                        self.field_watch = Some(FieldWatch {
+                            until: Instant::now() + FIELD_WATCH,
+                            hwnd,
+                            before,
+                            spoken,
+                        });
+                    }
+                }
+            }
+        }
+        let Some(watch) = self.field_watch.as_ref() else {
+            return;
+        };
+        if Instant::now() >= watch.until {
+            self.field_watch = None;
+            return;
+        }
+        let Some(after) = local_voice::field::native_text(watch.hwnd) else {
+            self.field_watch = None;
+            return;
+        };
+        if after == watch.before {
+            return;
+        }
+        let spoken = watch.spoken.clone();
+        let before = watch.before.clone();
+        self.field_watch = None;
+        let Some(edited) = local_voice::field::replaced_span(&before, &after, &spoken) else {
+            return;
+        };
+        if !self.dictionary.auto_learn {
+            return;
+        }
+        self.field_candidate = Some(FieldCandidate {
+            spoken,
+            edited,
+            until: Instant::now() + FIELD_CANDIDATE_TTL,
+        });
+        self.status = "已看到这次改字，确认后才写入词库".to_string();
+        self.schedule_field_candidate_expiry();
+    }
+
+    fn schedule_field_candidate_expiry(&self) {
+        let waker = self.waker.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(FIELD_CANDIDATE_TTL);
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+        });
+    }
+
+    fn expire_field_candidate(&mut self) {
+        if self
+            .field_candidate
+            .as_ref()
+            .is_some_and(|candidate| Instant::now() >= candidate.until)
+        {
+            self.field_candidate = None;
+        }
+    }
+
+    fn confirm_field_candidate(&mut self) {
+        let Some(candidate) = self.field_candidate.take() else {
+            return;
+        };
+        let outcome = self
+            .dictionary
+            .learn_outcome(&candidate.spoken, &candidate.edited);
+        for change in &outcome.pending {
+            self.dictionary.confirm_pending(&change.from, &change.to);
+        }
+        if !outcome.applied.is_empty()
+            || !outcome.pending.is_empty()
+            || !outcome.undone.is_empty()
+            || !outcome.known.is_empty()
+        {
+            self.save_dictionary();
+        }
+        if !outcome.undone.is_empty() {
+            self.status = format!("已撤销 {}", summarize_changes(&outcome.undone));
+        } else if !outcome.applied.is_empty() || !outcome.pending.is_empty() {
+            self.status = "已把这次改字写入词库".to_string();
+        } else if !outcome.known.is_empty() {
+            self.status = format!(
+                "这处差别词库已经记过了：{}",
+                summarize_changes(&outcome.known)
+            );
+        } else {
+            self.status = "这次改字没有可写入的词条".to_string();
+        }
+    }
+
+    fn refresh_file_stamps(&mut self) {
+        self.settings_stamp = file_stamp(&settings_path(&self.home));
+        self.dictionary_stamp = file_stamp(&Dictionary::path_in(&self.home));
+        self.snippets_stamp = file_stamp(&local_voice::snippets::SnippetBook::path_in(&self.home));
+    }
+
+    fn poll_external_files(&mut self) {
+        if self.recording || self.recorder.is_some() {
+            return;
+        }
+        let settings_path = settings_path(&self.home);
+        let settings_stamp = file_stamp(&settings_path);
+        if self.saved && settings_stamp != self.settings_stamp {
+            let (settings, problem) = Settings::load_reporting(&settings_path);
+            self.settings = settings;
+            self.settings.clamp();
+            self.settings_stamp = settings_stamp;
+            self.reset_hotkey();
+            if let Some(problem) = problem {
+                self.status = problem;
+            } else {
+                self.status = "已重新载入设置".to_string();
+            }
+        }
+        let dictionary_path = Dictionary::path_in(&self.home);
+        let dictionary_stamp = file_stamp(&dictionary_path);
+        if dictionary_stamp != self.dictionary_stamp {
+            let (dictionary, problem) = Dictionary::load_reporting(&dictionary_path);
+            self.dictionary = dictionary;
+            self.rebuild_dictionary_rows();
+            if let Some(session) = &self.session {
+                session.set_dictionary(self.dictionary.clone());
+            }
+            self.dictionary_stamp = dictionary_stamp;
+            if let Some(problem) = problem {
+                self.status = problem;
+            }
+        }
+        let snippets_path = local_voice::snippets::SnippetBook::path_in(&self.home);
+        let snippets_stamp = file_stamp(&snippets_path);
+        if snippets_stamp != self.snippets_stamp {
+            self.snippets = local_voice::snippets::SnippetBook::load(&snippets_path);
+            self.snippets_stamp = snippets_stamp;
+        }
+    }
+
+    fn save_snippets(&mut self) {
+        if let Err(error) = self
+            .snippets
+            .save(&local_voice::snippets::SnippetBook::path_in(&self.home))
+        {
+            self.status = format!("模板保存失败：{error}");
+        } else {
+            self.snippets_stamp =
+                file_stamp(&local_voice::snippets::SnippetBook::path_in(&self.home));
+        }
+    }
+
+    fn type_live(&mut self, text: &str) {
+        if insert::foreground_blocks_typing() {
+            self.live_type_ok = false;
+            return;
+        }
+        if self.type_focus != 0 && insert::foreground_id() != self.type_focus {
+            self.live_type_ok = false;
+            self.status = "焦点已离开，停止改写已上屏的草稿".to_string();
+            return;
+        }
+        self.enqueue_type(TypeCmd::Live(text.to_string()));
+    }
+
+    fn enqueue_type(&mut self, command: TypeCmd) {
         if self.type_tx.is_none() {
-            let (text_tx, text_rx) = mpsc::channel::<String>();
+            let (text_tx, text_rx) = mpsc::channel::<TypeCmd>();
             let (result_tx, result_rx) = mpsc::channel();
             let waker = self.waker.clone();
             std::thread::spawn(move || {
-                while let Ok(text) = text_rx.recv() {
-                    let result = insert::type_text(&text)
-                        .map(|_| ())
-                        .map_err(|error| format!("{error:#}"));
+                let mut typed = String::new();
+                while let Ok(command) = text_rx.recv() {
+                    let result = match command {
+                        TypeCmd::Reset => {
+                            typed.clear();
+                            Ok(())
+                        }
+                        TypeCmd::Live(text) => {
+                            let outcome = insert::replace_typed(&typed, &text)
+                                .map_err(|error| format!("{error:#}"));
+                            if outcome.is_ok() {
+                                typed = text;
+                            }
+                            outcome
+                        }
+                        TypeCmd::Commit(text) => {
+                            let outcome = insert::replace_typed(&typed, &text)
+                                .map_err(|error| format!("{error:#}"));
+                            typed.clear();
+                            outcome
+                        }
+                        TypeCmd::Replace { previous, next } => {
+                            let outcome = insert::replace_typed(&previous, &next)
+                                .map_err(|error| format!("{error:#}"));
+                            typed.clear();
+                            outcome
+                        }
+                    };
                     let _ = result_tx.send(result);
                     if let Some(waker) = &waker {
                         waker.wake();
@@ -1087,7 +1697,7 @@ impl VoiceApp {
             self.type_rx = Some(result_rx);
         }
         if let Some(sender) = &self.type_tx {
-            if sender.send(text).is_err() {
+            if sender.send(command).is_err() {
                 self.type_tx = None;
                 self.type_rx = None;
                 self.status = "无法输入到光标：输入线程已退出".to_string();
@@ -1188,6 +1798,7 @@ impl VoiceApp {
         match self.settings.save(&settings_path(&self.home)) {
             Ok(()) => {
                 self.saved = true;
+                self.settings_stamp = file_stamp(&settings_path(&self.home));
                 self.apply_runtime_settings();
             }
             Err(error) => {
@@ -1333,9 +1944,14 @@ fn default_import_dir() -> String {
     }
 }
 
-fn mic_icon() -> Bitmap {
+fn mic_icon(listening: bool) -> Bitmap {
     const SIZE: usize = 32;
     let mut rgba = vec![0u8; SIZE * SIZE * 4];
+    let (red, green, blue) = if listening {
+        (245, 158, 11)
+    } else {
+        (235, 240, 245)
+    };
     for y in 0..SIZE {
         for x in 0..SIZE {
             let fx = x as f32;
@@ -1362,11 +1978,18 @@ fn mic_icon() -> Bitmap {
                 alpha = 1.0;
             }
 
+            if listening
+                && ((3.0..=5.0).contains(&fx) || (26.0..=28.0).contains(&fx))
+                && (11.0..=20.0).contains(&fy)
+            {
+                alpha = 1.0;
+            }
+
             if alpha > 0.0 {
                 let index = (y * SIZE + x) * 4;
-                rgba[index] = 235;
-                rgba[index + 1] = 240;
-                rgba[index + 2] = 245;
+                rgba[index] = red;
+                rgba[index + 1] = green;
+                rgba[index + 2] = blue;
                 rgba[index + 3] = (alpha * 255.0) as u8;
             }
         }
@@ -1393,7 +2016,9 @@ fn main() -> Result<(), cpui::Error> {
         .unwrap_or_else(|_| PathBuf::from("."));
     let app = VoiceApp::new(home, instance);
     cpui::run_in_background(
-        Options::new("本地语音输入").app_id(APP_ID).icon(mic_icon()),
+        Options::new("本地语音输入")
+            .app_id(APP_ID)
+            .icon(mic_icon(false)),
         app,
     )
 }
@@ -1430,9 +2055,10 @@ mod tests {
     }
 
     #[test]
-    fn sections_are_five_without_test_or_about() {
+    fn sections_are_six_without_test_or_about() {
         let harness = harness("nav2");
-        for label in ["识别", "按键设置", "个人词库", "声纹", "模型"] {
+        for label in ["识别", "按键设置", "个人词库", "语音模板", "声纹", "模型"]
+        {
             assert!(harness.find(Role::Link, label).is_some(), "missing {label}");
         }
         assert!(harness.find(Role::Link, "测试").is_none());

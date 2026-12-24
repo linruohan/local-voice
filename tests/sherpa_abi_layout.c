@@ -60,5 +60,31 @@ int main(void) {
     printf("result_size %zu\n", sizeof(SherpaOnnxOfflineRecognizerResult));
     printf("result_text %zu\n", offsetof(SherpaOnnxOfflineRecognizerResult, text));
     printf("result_lang %zu\n", offsetof(SherpaOnnxOfflineRecognizerResult, lang));
+
+    printf("online_config_size %zu\n", sizeof(SherpaOnnxOnlineRecognizerConfig));
+    printf("online_encoder %zu\n",
+           offsetof(SherpaOnnxOnlineRecognizerConfig, model_config.transducer.encoder));
+    printf("online_decoder %zu\n",
+           offsetof(SherpaOnnxOnlineRecognizerConfig, model_config.transducer.decoder));
+    printf("online_joiner %zu\n",
+           offsetof(SherpaOnnxOnlineRecognizerConfig, model_config.transducer.joiner));
+    printf("online_tokens %zu\n",
+           offsetof(SherpaOnnxOnlineRecognizerConfig, model_config.tokens));
+    printf("online_threads %zu\n",
+           offsetof(SherpaOnnxOnlineRecognizerConfig, model_config.num_threads));
+    printf("online_provider %zu\n",
+           offsetof(SherpaOnnxOnlineRecognizerConfig, model_config.provider));
+    printf("online_debug %zu\n",
+           offsetof(SherpaOnnxOnlineRecognizerConfig, model_config.debug));
+    printf("online_decoding %zu\n",
+           offsetof(SherpaOnnxOnlineRecognizerConfig, decoding_method));
+    printf("online_modeling_unit %zu\n",
+           offsetof(SherpaOnnxOnlineRecognizerConfig, model_config.modeling_unit));
+    printf("online_bpe_vocab %zu\n",
+           offsetof(SherpaOnnxOnlineRecognizerConfig, model_config.bpe_vocab));
+    printf("online_max_active_paths %zu\n",
+           offsetof(SherpaOnnxOnlineRecognizerConfig, max_active_paths));
+    printf("online_hotwords_score %zu\n",
+           offsetof(SherpaOnnxOnlineRecognizerConfig, hotwords_score));
     return 0;
 }

@@ -47,14 +47,23 @@ impl VoiceApp {
     }
 
     pub(super) fn indicator_ui(&mut self, ui: &mut Ui<'_>) {
+        let (x, y) = super::cursor_position();
+        ui.set_window_position(x + 16.0, y + 16.0);
+        let millis = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_millis())
+            .unwrap_or(0);
+        let wave = ((millis / 80) % 10) as f32 / 10.0;
+        let pulse = 0.72 + 0.28 * (1.0 - (wave - 0.5).abs() * 2.0);
         ui.column()
             .fill()
             .items_center()
             .justify_center()
+            .opacity(self.settings.recording_indicator_opacity() * pulse)
             .children(|ui| {
                 ui.icon(IconName::Mic)
                     .size(45)
-                    .text_color(Color::hex(0x22C55E));
+                    .text_color(Color::hex(0xF59E0B));
             });
     }
 
@@ -104,8 +113,62 @@ impl VoiceApp {
                             self.mark_settings_dirty();
                         }
                     });
+                ui.field("数字写法")
+                    .description("把「三点」「百分之七十六」收成 3、76%；算式模式还会把加减乘除收成符号")
+                    .children(|ui| {
+                        let options = vec![
+                            ("math".to_string(), "数字和算式".to_string()),
+                            ("arabic".to_string(), "只转数字".to_string()),
+                            ("off".to_string(), "保持汉字".to_string()),
+                        ];
+                        if ui.select(&mut self.settings.number_style, &options).changed() {
+                            self.mark_settings_dirty();
+                        }
+                    });
+                ui.field("字母拼读")
+                    .description("把 H T M L 收成 HTML；known 只合并常见缩写，always 合并所有拆开的字母")
+                    .children(|ui| {
+                        let options = vec![
+                            ("known".to_string(), "常见缩写".to_string()),
+                            ("always".to_string(), "全部合并".to_string()),
+                            ("off".to_string(), "保持拆开".to_string()),
+                        ];
+                        if ui.select(&mut self.settings.join_letters, &options).changed() {
+                            self.mark_settings_dirty();
+                        }
+                    });
+                ui.field("大写拼读")
+                    .description("把词典里没有的 X Y Z 也收成 XYZ")
+                    .children(|ui| {
+                        if ui
+                            .switch(&mut self.settings.join_spaced_uppercase, "合并大写字母")
+                            .changed()
+                        {
+                            self.mark_settings_dirty();
+                        }
+                    });
+                ui.field("额外缩写")
+                    .description("逗号分隔，参与字母合并和热词，例如 XYZ, KVM")
+                    .children(|ui| {
+                        if ui
+                            .text_input(&mut self.settings.letter_words)
+                            .placeholder("XYZ, KVM")
+                            .changed()
+                        {
+                            self.mark_settings_dirty();
+                        }
+                    });
+                ui.field("热词强度")
+                    .description("流式热词加分，常用 1.5")
+                    .children(|ui| {
+                        let mut tenths = (self.settings.hotword_score() * 10.0).round() as i32;
+                        if ui.slider(&mut tenths, 1..=50).changed() {
+                            self.settings.hotword_score = tenths as f32 / 10.0;
+                            self.mark_settings_dirty();
+                        }
+                    });
                 ui.field("实时草稿")
-                    .description("按住说话时大约每 1.2 秒用最近 6 秒音频刷新草稿；关闭可降低 CPU")
+                    .description("按住说话时用 X-ASR 流式出字；模型缺失时退回 SenseVoice 草稿。关闭后仍可用 X-ASR 出最终文本")
                     .children(|ui| {
                         if ui
                             .switch(&mut self.settings.live_preview, "显示实时草稿")
@@ -172,32 +235,45 @@ impl VoiceApp {
                     });
                 ui.field("按键").children(|ui| {
                     ui.row().gap(8).w_fill().children(|ui| {
-                        ui.text(if self.capturing {
-                            "请按下新按键…".to_string()
-                        } else {
-                            self.hotkey_name
-                                .clone()
-                                .unwrap_or_else(|| self.settings.hold_key.clone())
-                        });
+                        ui.text(
+                            if self.capturing && self.capture_target == super::CaptureTarget::Hold {
+                                "请按下新按键…".to_string()
+                            } else {
+                                self.hotkey_name
+                                    .clone()
+                                    .unwrap_or_else(|| self.settings.hold_key.clone())
+                            },
+                        );
                         ui.spacer();
                         if ui
-                            .button(if self.capturing {
-                                "取消"
-                            } else {
-                                "按下新按键"
-                            })
+                            .button(
+                                if self.capturing
+                                    && self.capture_target == super::CaptureTarget::Hold
+                                {
+                                    "取消"
+                                } else {
+                                    "按下新按键"
+                                },
+                            )
                             .clicked()
                         {
-                            if self.capturing {
+                            if self.capturing && self.capture_target == super::CaptureTarget::Hold {
                                 self.capturing = false;
                                 self.capture_rx = None;
                             } else {
-                                self.start_key_capture();
+                                self.start_key_capture(super::CaptureTarget::Hold);
                             }
                         }
                     });
                 });
                 let presets: Vec<(String, String)> = [
+                    "F1",
+                    "F2",
+                    "F3",
+                    "F4",
+                    "F5",
+                    "F6",
+                    "F7",
                     "F8",
                     "F9",
                     "F10",
@@ -207,6 +283,8 @@ impl VoiceApp {
                     "RightAlt",
                     "CapsLock",
                     "Space",
+                    "Mouse4",
+                    "Mouse5",
                 ]
                 .iter()
                 .map(|name| (name.to_string(), name.to_string()))
@@ -221,12 +299,178 @@ impl VoiceApp {
                     }
                 });
                 ui.field("输出")
-                    .description("识别完成后把文字输入到当前光标位置")
+                    .description("边说边把草稿改到光标处；焦点离开后停止改写，避免误删别处文字")
                     .children(|ui| {
                         if ui
                             .switch(&mut self.settings.type_at_cursor, "输入到光标位置")
                             .changed()
                         {
+                            self.mark_settings_dirty();
+                        }
+                    });
+                ui.field("纠错键")
+                    .description("选中错词后按这个键，打开个人词库改字。留空则关闭")
+                    .children(|ui| {
+                        ui.row().gap(8).w_fill().children(|ui| {
+                            if ui
+                                .text_input(&mut self.settings.correct_key)
+                                .placeholder("F9")
+                                .changed()
+                            {
+                                self.mark_settings_dirty();
+                                self.reset_hotkey();
+                            }
+                            if ui
+                                .button(
+                                    if self.capturing
+                                        && self.capture_target == super::CaptureTarget::Correct
+                                    {
+                                        "取消"
+                                    } else {
+                                        "按下新按键"
+                                    },
+                                )
+                                .clicked()
+                            {
+                                if self.capturing
+                                    && self.capture_target == super::CaptureTarget::Correct
+                                {
+                                    self.capturing = false;
+                                    self.capture_rx = None;
+                                } else {
+                                    self.start_key_capture(super::CaptureTarget::Correct);
+                                }
+                            }
+                        });
+                    });
+                ui.field("模板键")
+                    .description("按住这个键说口令，命中后插入模板。留空则关闭")
+                    .children(|ui| {
+                        ui.row().gap(8).w_fill().children(|ui| {
+                            if ui
+                                .text_input(&mut self.settings.snippet_key)
+                                .placeholder("例如 F10")
+                                .changed()
+                            {
+                                self.mark_settings_dirty();
+                                self.reset_hotkey();
+                            }
+                            if ui
+                                .button(
+                                    if self.capturing
+                                        && self.capture_target == super::CaptureTarget::Snippet
+                                    {
+                                        "取消"
+                                    } else {
+                                        "按下新按键"
+                                    },
+                                )
+                                .clicked()
+                            {
+                                if self.capturing
+                                    && self.capture_target == super::CaptureTarget::Snippet
+                                {
+                                    self.capturing = false;
+                                    self.capture_rx = None;
+                                } else {
+                                    self.start_key_capture(super::CaptureTarget::Snippet);
+                                }
+                            }
+                        });
+                    });
+                ui.field("定稿标点")
+                    .description("中文句子结尾没有标点时补上句号")
+                    .children(|ui| {
+                        if ui
+                            .switch(&mut self.settings.final_punctuation, "定稿补句号")
+                            .changed()
+                        {
+                            self.mark_settings_dirty();
+                        }
+                    });
+                ui.field("上下文热词")
+                    .description("原生输入框里光标附近已出现的词库词，本场优先加权")
+                    .children(|ui| {
+                        if ui
+                            .switch(&mut self.settings.context_hotwords, "读取附近文字")
+                            .changed()
+                        {
+                            self.mark_settings_dirty();
+                        }
+                    });
+                ui.field("预卷收音")
+                    .description("模型仍在时保持麦克风，按下前保留最近一段音频。0 表示说完就关麦")
+                    .children(|ui| {
+                        let mut millis = self.settings.preroll_ms as i32;
+                        if ui.slider(&mut millis, 0..=1000).changed() {
+                            self.settings.preroll_ms = if millis <= 0 {
+                                0
+                            } else {
+                                millis.max(100) as u32
+                            };
+                            self.mark_settings_dirty();
+                        }
+                    });
+                ui.field("缩写热词")
+                    .description("把 HTML 这类缩写直接交给流式解码")
+                    .children(|ui| {
+                        if ui
+                            .switch(&mut self.settings.letter_hotwords, "缩写进入热词")
+                            .changed()
+                        {
+                            self.mark_settings_dirty();
+                        }
+                    });
+                ui.field("选区备用读取")
+                    .description("控件读不到选区时临时复制文字，并尽量恢复原剪贴板")
+                    .children(|ui| {
+                        if ui
+                            .switch(&mut self.settings.selection_clipboard, "允许临时复制")
+                            .changed()
+                        {
+                            self.mark_settings_dirty();
+                        }
+                    });
+                ui.field("话筒提示")
+                    .description("录音时在光标旁显示话筒，可调透明度")
+                    .children(|ui| {
+                        if ui
+                            .switch(&mut self.settings.recording_indicator, "显示话筒提示")
+                            .changed()
+                        {
+                            self.mark_settings_dirty();
+                        }
+                        let mut opacity =
+                            (self.settings.recording_indicator_opacity() * 100.0) as i32;
+                        if ui.slider(&mut opacity, 30..=100).changed() {
+                            self.settings.recording_indicator_opacity = opacity as f32 / 100.0;
+                            self.mark_settings_dirty();
+                        }
+                    });
+                ui.field("短句补录")
+                    .description("按住短于该毫秒时，松手后再采一段尾音")
+                    .children(|ui| {
+                        let mut hold = self.settings.short_hold_ms as i32;
+                        if ui.slider(&mut hold, 0..=3000).changed() {
+                            self.settings.short_hold_ms = hold.max(0) as u32;
+                            self.mark_settings_dirty();
+                        }
+                        let mut tail = self.settings.tail_grace_ms as i32;
+                        if ui.slider(&mut tail, 200..=5000).changed() {
+                            self.settings.tail_grace_ms = tail as u32;
+                            self.mark_settings_dirty();
+                        }
+                    });
+                ui.field("开关静音停止")
+                    .description("按一下开关模式下，说完后静音达到设定毫秒就自动结束。0 表示关闭")
+                    .children(|ui| {
+                        let mut millis = self.settings.toggle_silence_ms as i32;
+                        if ui.slider(&mut millis, 0..=10000).changed() {
+                            self.settings.toggle_silence_ms = if millis <= 0 {
+                                0
+                            } else {
+                                millis.max(800) as u32
+                            };
                             self.mark_settings_dirty();
                         }
                     });
@@ -259,7 +503,7 @@ impl VoiceApp {
                 .muted();
                 ui.spacer();
             });
-            ui.text("把「杰森」改成「JSON」这类同音错词，识别后就地替换；多种错法用逗号分隔。")
+            ui.text("把「杰森」改成「JSON」这类同音错词。手动添加立刻生效；从修改里学习要见到两次才会替换，改回去会撤销。")
                 .muted();
             ui.row().gap(16).children(|ui| {
                 if ui
@@ -283,17 +527,90 @@ impl VoiceApp {
                     .placeholder("常见错法，如 杰森（可留空）");
                 if ui.button("添加").clicked() {
                     let term = self.new_term.trim().to_string();
-                    let variant = self.new_variant.trim().to_string();
+                    let variant = self.new_variant.clone();
                     if term.is_empty() {
                         self.status = "先填词条".to_string();
+                    } else if self.dictionary.term(&term).is_some() && !variant.trim().is_empty() {
+                        if self.dictionary.replace_variants(&term, &variant) {
+                            self.save_dictionary();
+                            self.status = format!("已更新 {term} 的错法");
+                        }
+                        self.new_term.clear();
+                        self.new_variant.clear();
+                    } else if !variant.trim().is_empty()
+                        && self
+                            .dictionary
+                            .variant_owner(&variant)
+                            .is_some_and(|owner| owner != term)
+                    {
+                        self.conflict_variant = variant;
+                        self.status = format!(
+                            "「{}」已属于「{}」，可移到当前词条",
+                            self.conflict_variant.trim(),
+                            self.dictionary
+                                .variant_owner(&self.conflict_variant)
+                                .unwrap_or("")
+                        );
                     } else {
                         self.dictionary.add_term(&term);
-                        if !variant.is_empty() {
+                        if !variant.trim().is_empty() {
                             self.dictionary.add_variants(&term, &variant);
                         }
                         self.new_term.clear();
                         self.new_variant.clear();
+                        self.conflict_variant.clear();
                         self.save_dictionary();
+                    }
+                }
+            });
+            if !self.conflict_variant.is_empty() {
+                if ui.button("移到这个词条").clicked() {
+                    let term = self.new_term.trim().to_string();
+                    if self.dictionary.move_variant(&self.conflict_variant, &term) {
+                        self.new_term.clear();
+                        self.new_variant.clear();
+                        self.conflict_variant.clear();
+                        self.save_dictionary();
+                    }
+                }
+            }
+            ui.row().gap(8).w_fill().children(|ui| {
+                ui.text_input(&mut self.new_alias)
+                    .placeholder("候选别名，只加权不替换");
+                if ui.button("添加候选").clicked() {
+                    let term = self.new_term.trim().to_string();
+                    let alias = self.new_alias.trim().to_string();
+                    if term.is_empty() || alias.is_empty() {
+                        self.status = "先填词条和候选别名".to_string();
+                    } else if self.dictionary.add_alias(&term, &alias) {
+                        self.new_alias.clear();
+                        self.save_dictionary();
+                    } else {
+                        self.status = "候选别名没有加上".to_string();
+                    }
+                }
+            });
+            ui.row().gap(8).w_fill().children(|ui| {
+                ui.text_input(&mut self.dict_path).placeholder("词库文件路径");
+                if ui.button("导出词库").clicked() {
+                    match self.dictionary.save(std::path::Path::new(self.dict_path.trim())) {
+                        Ok(()) => self.status = "词库已导出".to_string(),
+                        Err(error) => self.status = format!("导出失败：{error:#}"),
+                    }
+                }
+                if ui.button("导入词库").clicked() {
+                    let backup = self.dictionary.clone();
+                    let incoming = Dictionary::load(std::path::Path::new(self.dict_path.trim()));
+                    let added = self.dictionary.merge_from(&incoming);
+                    self.save_dictionary();
+                    self.import_backup = Some(backup);
+                    self.status = format!("已合并 {added} 项");
+                }
+                if self.import_backup.is_some() && ui.button("撤销导入").clicked() {
+                    if let Some(backup) = self.import_backup.take() {
+                        self.dictionary = backup;
+                        self.save_dictionary();
+                        self.status = "已撤销最近一次导入".to_string();
                     }
                 }
             });
@@ -305,12 +622,99 @@ impl VoiceApp {
                 self.corrected_dirty = true;
                 self.last_edit = Some(Instant::now());
             }
+            if let Some(target) = self.correction.clone() {
+                ui.text(format!("选区纠错：{}", target.original)).muted();
+                if !self.correction_suggestions.is_empty() {
+                    ui.row().gap(8).children(|ui| {
+                        for suggestion in self.correction_suggestions.clone() {
+                            if ui.button(&suggestion).clicked() {
+                                self.corrected = suggestion;
+                                self.corrected_dirty = true;
+                                self.last_edit = Some(Instant::now());
+                            }
+                        }
+                    });
+                }
+                ui.row().gap(8).children(|ui| {
+                    if ui.button("仅改这次").clicked() {
+                        if target.native {
+                            let _ = local_voice::field::focus_window(target.hwnd);
+                            match local_voice::field::replace_native_selection(
+                                target.hwnd,
+                                target.start,
+                                target.end,
+                                self.corrected.trim(),
+                            ) {
+                                Ok(()) => self.status = "已改当前选区".to_string(),
+                                Err(error) => self.status = format!("{error:#}"),
+                            }
+                        } else {
+                            self.status = "这个输入框不能安全写回，可先记住纠错，下次听写生效"
+                                .to_string();
+                        }
+                    }
+                    if ui.button("改这次并记住").clicked() {
+                        let original = target.original.clone();
+                        let corrected = self.corrected.trim().to_string();
+                        if self.dictionary.add_variant(&corrected, &original) {
+                            self.save_dictionary();
+                        }
+                        if target.native {
+                            let _ = local_voice::field::focus_window(target.hwnd);
+                            let _ = local_voice::field::replace_native_selection(
+                                target.hwnd,
+                                target.start,
+                                target.end,
+                                &corrected,
+                            );
+                        }
+                        self.correction = None;
+                        self.status = format!("已记住 {original} → {corrected}");
+                    }
+                });
+            }
+
+            ui.row().gap(8).w_fill().children(|ui| {
+                ui.text_input(&mut self.trial_text)
+                    .placeholder("试句，如 把这个杰森存一下");
+                if ui.button("试句预览").clicked() {
+                    let polished = local_voice::rewrite::polish(
+                        &self.trial_text,
+                        &self.dictionary,
+                        &local_voice::rewrite::PolishOptions::from_settings(&self.settings),
+                    );
+                    self.trial_result = local_voice::rewrite::finish_sentence(
+                        &polished,
+                        self.settings.final_punctuation,
+                    );
+                    self.trial_hits = self.dictionary.correct_counted(&self.trial_text).1;
+                }
+            });
+            if !self.trial_result.is_empty() {
+                ui.text(&self.trial_result);
+                ui.text(format!("词库命中 {} 处", self.trial_hits)).muted();
+            }
+
             ui.row().gap(8).children(|ui| {
                 if ui.button("学习这处修改").clicked() {
                     let outcome = self.dictionary.learn_outcome(&self.last, &self.corrected);
-                    if !outcome.applied.is_empty() {
-                        self.status = format!("学到 {}", summarize_changes(&outcome.applied));
+                    if !outcome.applied.is_empty()
+                        || !outcome.pending.is_empty()
+                        || !outcome.undone.is_empty()
+                    {
                         self.save_dictionary();
+                    }
+                    if !outcome.applied.is_empty() {
+                        self.status = format!("已确认并生效 {}", summarize_changes(&outcome.applied));
+                        self.sync_corrected_to_last();
+                    } else if !outcome.undone.is_empty() {
+                        self.status = format!("已撤销 {}", summarize_changes(&outcome.undone));
+                        self.sync_corrected_to_last();
+                    } else if !outcome.pending.is_empty() {
+                        self.status = format!(
+                            "已记下候选 {}，再改一次才会生效",
+                            summarize_changes(&outcome.pending)
+                        );
                         self.sync_corrected_to_last();
                     } else if !outcome.known.is_empty() {
                         self.status = format!(
@@ -336,23 +740,179 @@ impl VoiceApp {
             ))
             .muted();
 
+            if let Some((wrong, right)) = self.post_final_hint.clone() {
+                ui.separator();
+                ui.text("定稿里的已知错法").muted();
+                ui.text(format!("{wrong} → {right}"));
+                ui.row().gap(8).children(|ui| {
+                    if ui.button("改这次").clicked() {
+                        if let Some(hwnd) = self.last_field {
+                            if let Some(text) = local_voice::field::native_text(hwnd) {
+                                if let Some(start) = text.rfind(&wrong) {
+                                    let start_u = text[..start].encode_utf16().count();
+                                    let end_u = start_u + wrong.encode_utf16().count();
+                                    let _ = local_voice::field::focus_window(hwnd);
+                                    match local_voice::field::replace_native_selection(
+                                        hwnd, start_u, end_u, &right,
+                                    ) {
+                                        Ok(()) => {
+                                            self.last_typed = self.last_typed.replacen(&wrong, &right, 1);
+                                            self.post_final_hint = None;
+                                            self.status = format!("已把 {wrong} 改成 {right}");
+                                        }
+                                        Err(error) => self.status = format!("{error:#}"),
+                                    }
+                                } else {
+                                    self.status = "原文已改动，这次先不替换".to_string();
+                                }
+                            }
+                        } else {
+                            self.status = "当前输入框不能安全写回，可先记住".to_string();
+                        }
+                    }
+                    if ui.button("记住").clicked() {
+                        if self.dictionary.add_variant(&right, &wrong) {
+                            self.save_dictionary();
+                        }
+                        self.post_final_hint = None;
+                    }
+                    if ui.button("忽略").clicked() {
+                        self.post_final_hint = None;
+                    }
+                });
+            }
+
+            if let Some(candidate) = self.field_candidate.clone() {
+                ui.separator();
+                ui.text("这次改字候选").muted();
+                ui.text(format!("{} → {}", candidate.spoken, candidate.edited));
+                ui.row().gap(8).children(|ui| {
+                    if ui.button("确认写入").clicked() {
+                        self.confirm_field_candidate();
+                    }
+                    if ui.button("丢掉这次").clicked() {
+                        self.field_candidate = None;
+                        self.status = "已丢掉这次改字候选".to_string();
+                    }
+                });
+            }
+
             if self.dictionary_rows.is_empty() {
                 ui.text("还没有词条").muted();
             } else {
                 let mut remove: Option<String> = None;
+                let mut edit: Option<(String, String)> = None;
                 for (term, variants) in &self.dictionary_rows {
                     ui.row().gap(8).w_fill().children(|ui| {
                         ui.text(term);
                         ui.text(variants).muted();
                         ui.spacer();
+                        if ui.button("编辑").small().clicked() {
+                            edit = Some((term.clone(), variants.clone()));
+                        }
                         if ui.button("删除").small().clicked() {
                             remove = Some(term.clone());
                         }
                     });
                 }
+                if let Some((term, variants)) = edit {
+                    self.new_term = term;
+                    self.new_variant = if variants == "—" {
+                        String::new()
+                    } else {
+                        variants
+                            .split('，')
+                            .filter(|part| !part.starts_with("候选:"))
+                            .collect::<Vec<_>>()
+                            .join("，")
+                    };
+                    self.status = "改好错法后点添加，会更新这个词条".to_string();
+                }
                 if let Some(term) = remove {
                     self.dictionary.remove(&term);
                     self.save_dictionary();
+                }
+            }
+
+            if !self.dictionary.pending.is_empty() {
+                ui.separator();
+                ui.text("待确认候选").muted();
+                let pending = self.dictionary.pending.clone();
+                let mut confirm: Option<(String, String)> = None;
+                let mut forget: Option<(String, String)> = None;
+                for item in pending {
+                    ui.row().gap(8).w_fill().children(|ui| {
+                        ui.text(format!("{} → {}（见过 {} 次）", item.from, item.to, item.seen));
+                        ui.spacer();
+                        if ui.button("确认").small().clicked() {
+                            confirm = Some((item.from.clone(), item.to.clone()));
+                        }
+                        if ui.button("丢掉").small().clicked() {
+                            forget = Some((item.from.clone(), item.to.clone()));
+                        }
+                    });
+                }
+                if let Some((from, to)) = confirm {
+                    if self.dictionary.confirm_pending(&from, &to) {
+                        self.save_dictionary();
+                        self.status = format!("已确认 {from} → {to}");
+                    }
+                } else if let Some((from, to)) = forget {
+                    if self.dictionary.drop_pending(&from, &to) {
+                        self.save_dictionary();
+                        self.status = format!("已丢掉 {from} → {to}");
+                    }
+                }
+            }
+        });
+    }
+
+    pub(super) fn section_snippets(&mut self, ui: &mut Ui<'_>) {
+        ui.card().p(16).gap(12).w_fill().children(|ui| {
+            ui.text("只有模板键说出口令才会展开。普通听写说同一句不会插入模板。")
+                .muted();
+            ui.row().gap(8).w_fill().children(|ui| {
+                ui.text_input(&mut self.new_trigger)
+                    .placeholder("口令，如 插入日报模板");
+                ui.text_input(&mut self.new_body)
+                    .placeholder("展开后的文字");
+                if ui.button("添加模板").clicked() {
+                    if self.snippets.add(&self.new_trigger, &self.new_body) {
+                        self.new_trigger.clear();
+                        self.new_body.clear();
+                        self.save_snippets();
+                        self.status = "已保存模板".to_string();
+                    } else {
+                        self.status = "口令和正文都要填写，正文只能含换行".to_string();
+                    }
+                }
+            });
+            if self.snippets.items.is_empty() {
+                ui.text("还没有模板").muted();
+            } else {
+                let mut remove: Option<String> = None;
+                let mut edit: Option<(String, String)> = None;
+                for item in &self.snippets.items {
+                    ui.row().gap(8).w_fill().children(|ui| {
+                        ui.text(&item.trigger);
+                        ui.text(&item.body).muted();
+                        ui.spacer();
+                        if ui.button("编辑").small().clicked() {
+                            edit = Some((item.trigger.clone(), item.body.clone()));
+                        }
+                        if ui.button("删除").small().clicked() {
+                            remove = Some(item.trigger.clone());
+                        }
+                    });
+                }
+                if let Some((trigger, body)) = edit {
+                    self.new_trigger = trigger;
+                    self.new_body = body;
+                    self.status = "改好后点添加模板即可覆盖".to_string();
+                }
+                if let Some(trigger) = remove {
+                    self.snippets.remove(&trigger);
+                    self.save_snippets();
                 }
             }
         });

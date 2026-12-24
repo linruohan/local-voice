@@ -27,6 +27,41 @@ pub struct Settings {
     pub live_preview: bool,
     /// Seconds of idle time before the engine is unloaded. 0 keeps it resident.
     pub idle_unload_seconds: u32,
+    /// `off`, `arabic` or `math`. Streaming drafts arrive as Chinese numerals.
+    pub number_style: String,
+    /// `off`, `known` or `always`. Joins `H T M L` into glossary spellings.
+    pub join_letters: String,
+    /// In toggle mode, stop after this many milliseconds of silence. 0 disables.
+    pub toggle_silence_ms: u32,
+    /// Selection-correction key. Empty disables it.
+    pub correct_key: String,
+    /// Dedicated key for spoken templates. Empty disables it.
+    pub snippet_key: String,
+    /// Add a Chinese full stop when a finished sentence ends on a Han character.
+    pub final_punctuation: bool,
+    /// Prefer dictionary terms that already appear near the caret.
+    pub context_hotwords: bool,
+    /// Also join leftover spaced capitals such as `X Y Z`.
+    pub join_spaced_uppercase: bool,
+    /// Extra abbreviations, comma separated, used by letter joining and hotwords.
+    pub letter_words: String,
+    /// Streaming hotword boost. 1.5 is the usual value.
+    pub hotword_score: f32,
+    /// Keep this many milliseconds of microphone audio before the key press.
+    /// 0 closes the microphone as soon as the utterance ends.
+    pub preroll_ms: u32,
+    /// Offer glossary abbreviations to the streaming decoder.
+    pub letter_hotwords: bool,
+    /// When a control does not expose its selection, copy it temporarily.
+    pub selection_clipboard: bool,
+    /// Holds shorter than this collect a longer tail after release.
+    pub short_hold_ms: u32,
+    /// Maximum tail capture after a short hold.
+    pub tail_grace_ms: u32,
+    /// Show the microphone badge beside the cursor while recording.
+    pub recording_indicator: bool,
+    /// Opacity of the recording badge, from 0.30 to 1.00.
+    pub recording_indicator_opacity: f32,
 }
 
 impl Default for Settings {
@@ -47,6 +82,23 @@ impl Default for Settings {
             models_dir: String::new(),
             live_preview: true,
             idle_unload_seconds: 180,
+            number_style: "math".to_string(),
+            join_letters: "known".to_string(),
+            toggle_silence_ms: 0,
+            correct_key: "F9".to_string(),
+            snippet_key: String::new(),
+            final_punctuation: true,
+            context_hotwords: true,
+            join_spaced_uppercase: false,
+            letter_words: String::new(),
+            hotword_score: 1.5,
+            preroll_ms: 400,
+            letter_hotwords: true,
+            selection_clipboard: true,
+            short_hold_ms: 1_500,
+            tail_grace_ms: 800,
+            recording_indicator: true,
+            recording_indicator_opacity: 0.70,
         }
     }
 }
@@ -108,6 +160,19 @@ impl Settings {
         Some(PathBuf::from(path))
     }
 
+    pub fn letter_word_list(&self) -> Vec<String> {
+        self.letter_words
+            .split([',', '，', '、', ';', '；'])
+            .map(|part| part.trim())
+            .filter(|part| part.chars().count() > 1)
+            .map(|part| part.to_string())
+            .collect()
+    }
+
+    pub fn hotword_score(&self) -> f32 {
+        self.hotword_score.clamp(0.1, 5.0)
+    }
+
     pub fn device_name(&self) -> Option<String> {
         let name = self.device.trim();
         if name.is_empty() {
@@ -136,6 +201,30 @@ impl Settings {
         if self.idle_unload_seconds > 0 {
             self.idle_unload_seconds = self.idle_unload_seconds.clamp(30, 3_600);
         }
+        if !matches!(self.number_style.as_str(), "off" | "arabic" | "math") {
+            self.number_style = "math".to_string();
+        }
+        if !matches!(self.join_letters.as_str(), "off" | "known" | "always") {
+            self.join_letters = "known".to_string();
+        }
+        if self.toggle_silence_ms > 0 {
+            self.toggle_silence_ms = self.toggle_silence_ms.clamp(800, 10_000);
+        }
+        self.hotword_score = self.hotword_score.clamp(0.1, 5.0);
+        if self.preroll_ms > 0 {
+            self.preroll_ms = self.preroll_ms.clamp(100, 1_000);
+        }
+        if self.short_hold_ms > 0 {
+            self.short_hold_ms = self.short_hold_ms.clamp(400, 5_000);
+        }
+        if self.tail_grace_ms > 0 {
+            self.tail_grace_ms = self.tail_grace_ms.clamp(200, 5_000);
+        }
+        self.recording_indicator_opacity = self.recording_indicator_opacity.clamp(0.30, 1.00);
+    }
+
+    pub fn recording_indicator_opacity(&self) -> f32 {
+        self.recording_indicator_opacity.clamp(0.30, 1.00)
     }
 }
 
@@ -166,6 +255,21 @@ mod tests {
         assert!(settings.threads >= 1);
         assert!(settings.live_preview);
         assert_eq!(settings.idle_unload_seconds, 180);
+        assert_eq!(settings.number_style, "math");
+        assert_eq!(settings.join_letters, "known");
+        assert_eq!(settings.toggle_silence_ms, 0);
+        assert_eq!(settings.correct_key, "F9");
+        assert!(settings.final_punctuation);
+        assert!(settings.context_hotwords);
+        assert!(!settings.join_spaced_uppercase);
+        assert!((settings.hotword_score() - 1.5).abs() < 0.01);
+        assert_eq!(settings.preroll_ms, 400);
+        assert!(settings.letter_hotwords);
+        assert!(settings.selection_clipboard);
+        assert_eq!(settings.short_hold_ms, 1_500);
+        assert_eq!(settings.tail_grace_ms, 800);
+        assert!(settings.recording_indicator);
+        assert!((settings.recording_indicator_opacity() - 0.70).abs() < 0.01);
     }
 
     #[test]

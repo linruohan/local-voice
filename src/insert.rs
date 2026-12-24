@@ -1,10 +1,94 @@
-use anyhow::Result;
+use anyhow::{bail, Result};
 
 pub fn type_text(text: &str) -> Result<usize> {
+    let text = sanitize_typed(text);
     if text.is_empty() {
         return Ok(0);
     }
-    platform::type_text(text)
+    refuse_if_modifiers_held()?;
+    platform::type_text(&text)
+}
+
+/// Shift, Ctrl, Alt or Win currently down. Injected typing would become a shortcut.
+pub fn modifiers_held() -> bool {
+    platform::modifiers_held()
+}
+
+fn refuse_if_modifiers_held() -> Result<()> {
+    if modifiers_held() {
+        bail!("检测到组合键，已停止上屏");
+    }
+    Ok(())
+}
+
+/// Drop control characters that would otherwise become stray keys.
+pub fn sanitize_typed(text: &str) -> String {
+    text.chars()
+        .map(|ch| {
+            if ch == '\n' || ch == '\t' {
+                ch
+            } else if ch.is_control() || ch == '\u{2028}' || ch == '\u{2029}' {
+                ' '
+            } else {
+                ch
+            }
+        })
+        .collect()
+}
+
+/// Replace previously typed text with `next`, keeping the shared prefix.
+pub fn replace_typed(previous: &str, next: &str) -> Result<()> {
+    let previous = sanitize_typed(previous);
+    let next = sanitize_typed(next);
+    if previous == next {
+        return Ok(());
+    }
+    let (backspaces, suffix) = edit_plan(&previous, &next);
+    if backspaces > 0 {
+        let removed: String = previous
+            .chars()
+            .skip(previous.chars().count().saturating_sub(backspaces))
+            .collect();
+        if removed.chars().any(unsafe_rewrite_char) {
+            bail!("无法安全修订这段字符，已保留现有文字");
+        }
+        refuse_if_modifiers_held()?;
+        platform::backspace(backspaces)?;
+    }
+    if !suffix.is_empty() {
+        refuse_if_modifiers_held()?;
+        platform::type_text(&suffix)?;
+    }
+    Ok(())
+}
+
+/// Editors disagree about how many Backspaces erase these characters.
+fn unsafe_rewrite_char(ch: char) -> bool {
+    let code = ch as u32;
+    code > 0xFFFF
+        || (0x0300..=0x036F).contains(&code)
+        || (0x1AB0..=0x1AFF).contains(&code)
+        || (0x1DC0..=0x1DFF).contains(&code)
+        || (0x20D0..=0x20FF).contains(&code)
+        || (0xFE20..=0xFE2F).contains(&code)
+        || (0xFE00..=0xFE0F).contains(&code)
+        || (0x1100..=0x11FF).contains(&code)
+}
+
+/// How many trailing characters to delete, and what to type afterwards.
+pub fn edit_plan(previous: &str, next: &str) -> (usize, String) {
+    let old: Vec<char> = previous.chars().collect();
+    let new: Vec<char> = next.chars().collect();
+    let mut keep = 0usize;
+    while keep < old.len() && keep < new.len() && old[keep] == new[keep] {
+        keep += 1;
+    }
+    (old.len() - keep, new[keep..].iter().collect())
+}
+
+/// Foreground window identity, used to stop live typing after a focus change.
+pub fn foreground_id() -> isize {
+    platform::foreground_id()
 }
 
 /// Whether this process runs with administrator rights.
@@ -35,8 +119,8 @@ mod platform {
         GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
     };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
-        VK_RETURN,
+        GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
+        KEYEVENTF_UNICODE, VK_BACK, VK_CONTROL, VK_LWIN, VK_MENU, VK_RETURN, VK_RWIN, VK_SHIFT,
     };
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -128,6 +212,14 @@ mod platform {
         input
     }
 
+    pub fn modifiers_held() -> bool {
+        unsafe {
+            [VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN]
+                .into_iter()
+                .any(|key| GetAsyncKeyState(key as i32) as u16 & 0x8000 != 0)
+        }
+    }
+
     pub fn type_text(text: &str) -> Result<usize> {
         let mut events: Vec<INPUT> = Vec::with_capacity(text.len() * 2 + 4);
 
@@ -158,7 +250,7 @@ mod platform {
                     std::mem::size_of::<INPUT>() as i32,
                 )
             };
-            if sent == 0 {
+            if sent != batch.len() as u32 {
                 bail!("SendInput was blocked (the focused window may need higher privileges)");
             }
             sent_total += sent as usize;
@@ -167,14 +259,55 @@ mod platform {
 
         Ok(sent_total / 2)
     }
+
+    pub fn backspace(count: usize) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        let mut events: Vec<INPUT> = Vec::with_capacity(count * 2);
+        for _ in 0..count {
+            events.push(key_event(VK_BACK, 0, 0));
+            events.push(key_event(VK_BACK, 0, KEYEVENTF_KEYUP));
+        }
+        for batch in events.chunks(64) {
+            let sent = unsafe {
+                SendInput(
+                    batch.len() as u32,
+                    batch.as_ptr(),
+                    std::mem::size_of::<INPUT>() as i32,
+                )
+            };
+            if sent != batch.len() as u32 {
+                bail!("SendInput was blocked (the focused window may need higher privileges)");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        Ok(())
+    }
+
+    pub fn foreground_id() -> isize {
+        unsafe { GetForegroundWindow() as isize }
+    }
 }
 
 #[cfg(not(windows))]
 mod platform {
     use anyhow::{bail, Result};
 
+    pub fn modifiers_held() -> bool {
+        false
+    }
+
     pub fn type_text(_text: &str) -> Result<usize> {
         bail!("typing at the cursor needs Windows in this build")
+    }
+
+    pub fn backspace(_count: usize) -> Result<()> {
+        bail!("typing at the cursor needs Windows in this build")
+    }
+
+    pub fn foreground_id() -> isize {
+        0
     }
 
     pub fn is_elevated() -> bool {
@@ -197,5 +330,30 @@ mod tests {
     #[test]
     fn empty_text_is_a_no_op() {
         assert_eq!(type_text("").unwrap_or(0), 0);
+    }
+
+    #[test]
+    fn edit_plan_keeps_the_shared_prefix() {
+        assert_eq!(edit_plan("今天", "今天天气"), (0, "天气".to_string()));
+        assert_eq!(
+            edit_plan("今天天气", "今天天气不错。"),
+            (0, "不错。".to_string())
+        );
+        assert_eq!(edit_plan("三点", "3点"), (2, "3点".to_string()));
+        assert_eq!(edit_plan("HTML", "HTML"), (0, String::new()));
+    }
+
+    #[test]
+    fn complex_unicode_rewrites_are_refused() {
+        let error = replace_typed("你好😀", "你好😃").unwrap_err();
+        assert!(error.to_string().contains("无法安全修订"));
+        assert!(!unsafe_rewrite_char('今'));
+        assert!(unsafe_rewrite_char('😀'));
+    }
+
+    #[test]
+    fn sanitize_turns_controls_into_spaces() {
+        assert_eq!(sanitize_typed("你好\u{0007}世界"), "你好 世界");
+        assert_eq!(sanitize_typed("一行\n二行"), "一行\n二行");
     }
 }

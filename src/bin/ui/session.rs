@@ -12,7 +12,7 @@ impl VoiceApp {
         let thresholds = self.settings.gate_thresholds();
         let thresholds = format!("{}/{}", thresholds.threshold, thresholds.continue_threshold);
         format!(
-            "{}|{}|{}|{}|{}|{}|{}|{}",
+            "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
             self.settings.device_name().unwrap_or_default(),
             self.settings.language_hint().unwrap_or_default(),
             self.settings.threads,
@@ -24,6 +24,18 @@ impl VoiceApp {
             thresholds,
             self.settings.use_vad,
             self.settings.live_preview,
+            self.settings.number_style,
+            self.settings.join_letters,
+            self.settings.toggle_silence_ms,
+            self.settings.trigger_mode,
+            self.settings.final_punctuation,
+            self.settings.join_spaced_uppercase,
+            self.settings.letter_words,
+            self.settings.hotword_score(),
+            self.settings.preroll_ms,
+            self.settings.letter_hotwords,
+            self.settings.short_hold_ms,
+            self.settings.tail_grace_ms,
         )
     }
 
@@ -54,6 +66,17 @@ impl VoiceApp {
             dictionary: Arc::new(RwLock::new(self.dictionary.clone())),
             use_vad: self.settings.use_vad,
             live_preview: self.settings.live_preview,
+            polish: local_voice::rewrite::PolishOptions::from_settings(&self.settings),
+            auto_stop_silence_ms: if self.settings.trigger_mode == "toggle" {
+                self.settings.toggle_silence_ms
+            } else {
+                0
+            },
+            context_terms: Arc::new(RwLock::new(Vec::new())),
+            hotword_score: self.settings.hotword_score(),
+            preroll_ms: self.settings.preroll_ms,
+            short_hold_ms: self.settings.short_hold_ms,
+            tail_grace_ms: self.settings.tail_grace_ms,
         }
     }
 
@@ -149,14 +172,77 @@ impl VoiceApp {
         let Some(session) = &self.session else {
             return;
         };
+        let mut terms = self.dictionary.hotword_terms();
+        terms.extend(self.settings.letter_word_list());
+        let mut context = if self.settings.context_hotwords {
+            local_voice::field::nearby_context()
+                .map(|nearby| local_voice::field::context_terms(&nearby, &terms, 8))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if local_voice::field::code_editor_focused() {
+            for term in local_voice::field::ascii_terms(&terms, 8) {
+                if context.len() >= 8 {
+                    break;
+                }
+                if !context.iter().any(|known| known == &term) {
+                    context.push(term);
+                }
+            }
+        }
+        session.set_context_terms(context);
+        self.field_watch = None;
+        self.watch_arm = None;
         session.press();
+        self.type_focus = local_voice::insert::foreground_id();
+        self.live_draft.reset();
+        let _ = local_voice::hotkey::take_user_activity();
+        if self.redo_mode || self.snippet_mode {
+            self.live_type_ok = false;
+        } else {
+            self.live_type_ok = true;
+            self.enqueue_type(super::TypeCmd::Reset);
+        }
         self.recording = true;
-        self.show_indicator = true;
-        self.status = if self.ready {
+        self.show_indicator = self.settings.recording_indicator;
+        self.status = if self.redo_mode {
+            "正在重说上一段…".to_string()
+        } else if self.snippet_mode {
+            "请说模板口令…".to_string()
+        } else if self.ready {
             "正在听…".to_string()
         } else {
             "正在听，同时加载模型…".to_string()
         };
+    }
+
+    pub(super) fn press_redo(&mut self) {
+        if self.last_typed.is_empty() {
+            self.status = "还没有可重说的上一段".to_string();
+            return;
+        }
+        if self.type_focus != 0 && local_voice::insert::foreground_id() != self.type_focus {
+            self.status = "焦点已离开，保留上一段".to_string();
+            return;
+        }
+        let Some(hwnd) = self.last_field else {
+            self.status = "当前输入框不能核对原文，保留上一段".to_string();
+            return;
+        };
+        if !local_voice::field::text_still_contains(hwnd, &self.last_typed) {
+            self.status = "原文已改动，保留上一段".to_string();
+            return;
+        }
+        self.redo_mode = true;
+        self.snippet_mode = false;
+        self.press();
+    }
+
+    pub(super) fn press_snippet(&mut self) {
+        self.snippet_mode = true;
+        self.redo_mode = false;
+        self.press();
     }
 
     pub(super) fn release(&mut self) {

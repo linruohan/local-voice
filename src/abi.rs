@@ -37,6 +37,21 @@ const SPEAKER_NUM_THREADS_OFFSET: usize = 8;
 const SPEAKER_DEBUG_OFFSET: usize = 12;
 const SPEAKER_PROVIDER_OFFSET: usize = 16;
 
+const ONLINE_CONFIG_SIZE: usize = 272;
+const ONLINE_ENCODER_OFFSET: usize = 8;
+const ONLINE_DECODER_OFFSET: usize = 16;
+const ONLINE_JOINER_OFFSET: usize = 24;
+const ONLINE_TOKENS_OFFSET: usize = 56;
+const ONLINE_NUM_THREADS_OFFSET: usize = 64;
+const ONLINE_PROVIDER_OFFSET: usize = 72;
+const ONLINE_DEBUG_OFFSET: usize = 80;
+const ONLINE_DECODING_OFFSET: usize = 144;
+const ONLINE_MODELING_UNIT_OFFSET: usize = 96;
+const ONLINE_BPE_VOCAB_OFFSET: usize = 104;
+const ONLINE_MAX_ACTIVE_PATHS_OFFSET: usize = 152;
+const ONLINE_HOTWORDS_SCORE_OFFSET: usize = 184;
+const ONLINE_RESULT_TEXT_OFFSET: usize = 0;
+
 const RESULT_TEXT_OFFSET: usize = 0;
 const RESULT_LANG_OFFSET: usize = 48;
 const RESULT_SIZE: usize = 128;
@@ -105,6 +120,41 @@ impl VadConfig {
     }
 }
 
+#[repr(C, align(8))]
+struct OnlineRecognizerConfig([u8; ONLINE_CONFIG_SIZE]);
+
+impl OnlineRecognizerConfig {
+    fn zeroed() -> Self {
+        Self([0u8; ONLINE_CONFIG_SIZE])
+    }
+
+    fn feat(&mut self, sample_rate: i32, feature_dim: i32) {
+        self.set_i32(0, sample_rate);
+        self.set_i32(4, feature_dim);
+    }
+
+    fn set_i32(&mut self, offset: usize, value: i32) {
+        unsafe {
+            let slot = self.0.as_mut_ptr().add(offset) as *mut i32;
+            ptr::write_unaligned(slot, value);
+        }
+    }
+
+    fn set_ptr(&mut self, offset: usize, value: *const c_char) {
+        unsafe {
+            let slot = self.0.as_mut_ptr().add(offset) as *mut *const c_char;
+            ptr::write_unaligned(slot, value);
+        }
+    }
+
+    fn set_f32(&mut self, offset: usize, value: f32) {
+        unsafe {
+            let slot = self.0.as_mut_ptr().add(offset) as *mut f32;
+            ptr::write_unaligned(slot, value);
+        }
+    }
+}
+
 impl SpeakerConfig {
     fn zeroed() -> Self {
         Self([0u8; SPEAKER_CONFIG_SIZE])
@@ -168,6 +218,18 @@ type FnOnlineAccept =
     unsafe extern "C" fn(stream: *const c_void, sample_rate: i32, samples: *const f32, n: i32);
 type FnOnlineFinished = unsafe extern "C" fn(stream: *const c_void);
 type FnDestroyOnlineStream = unsafe extern "C" fn(stream: *const c_void);
+type FnCreateOnlineRecognizer =
+    unsafe extern "C" fn(config: *const OnlineRecognizerConfig) -> *const c_void;
+type FnDestroyOnlineRecognizer = unsafe extern "C" fn(recognizer: *const c_void);
+type FnCreateOnlineStream = unsafe extern "C" fn(recognizer: *const c_void) -> *const c_void;
+type FnCreateOnlineStreamWithHotwords =
+    unsafe extern "C" fn(recognizer: *const c_void, hotwords: *const c_char) -> *const c_void;
+type FnOnlineReady = unsafe extern "C" fn(recognizer: *const c_void, stream: *const c_void) -> i32;
+type FnDecodeOnline = unsafe extern "C" fn(recognizer: *const c_void, stream: *const c_void);
+type FnGetOnlineResult =
+    unsafe extern "C" fn(recognizer: *const c_void, stream: *const c_void) -> *const c_void;
+type FnDestroyOnlineResult = unsafe extern "C" fn(result: *const c_void);
+type FnOnlineReset = unsafe extern "C" fn(recognizer: *const c_void, stream: *const c_void);
 type FnVersion = unsafe extern "C" fn() -> *const c_char;
 
 pub struct Sherpa {
@@ -201,6 +263,15 @@ pub struct Sherpa {
     online_accept: FnOnlineAccept,
     online_finished: FnOnlineFinished,
     destroy_online_stream: FnDestroyOnlineStream,
+    create_online_recognizer: FnCreateOnlineRecognizer,
+    destroy_online_recognizer: FnDestroyOnlineRecognizer,
+    create_online_stream: FnCreateOnlineStream,
+    create_online_stream_with_hotwords: Option<FnCreateOnlineStreamWithHotwords>,
+    online_ready: FnOnlineReady,
+    decode_online: FnDecodeOnline,
+    get_online_result: FnGetOnlineResult,
+    destroy_online_result: FnDestroyOnlineResult,
+    online_reset: FnOnlineReset,
     version: FnVersion,
 }
 
@@ -370,6 +441,36 @@ impl Sherpa {
             let destroy_online_stream = *lib
                 .get::<FnDestroyOnlineStream>(b"SherpaOnnxDestroyOnlineStream\0")
                 .context("symbol SherpaOnnxDestroyOnlineStream missing")?;
+            let create_online_recognizer = *lib
+                .get::<FnCreateOnlineRecognizer>(b"SherpaOnnxCreateOnlineRecognizer\0")
+                .context("symbol SherpaOnnxCreateOnlineRecognizer missing")?;
+            let destroy_online_recognizer = *lib
+                .get::<FnDestroyOnlineRecognizer>(b"SherpaOnnxDestroyOnlineRecognizer\0")
+                .context("symbol SherpaOnnxDestroyOnlineRecognizer missing")?;
+            let create_online_stream = *lib
+                .get::<FnCreateOnlineStream>(b"SherpaOnnxCreateOnlineStream\0")
+                .context("symbol SherpaOnnxCreateOnlineStream missing")?;
+            let create_online_stream_with_hotwords = lib
+                .get::<FnCreateOnlineStreamWithHotwords>(
+                    b"SherpaOnnxCreateOnlineStreamWithHotwords\0",
+                )
+                .ok()
+                .map(|symbol| *symbol);
+            let online_ready = *lib
+                .get::<FnOnlineReady>(b"SherpaOnnxIsOnlineStreamReady\0")
+                .context("symbol SherpaOnnxIsOnlineStreamReady missing")?;
+            let decode_online = *lib
+                .get::<FnDecodeOnline>(b"SherpaOnnxDecodeOnlineStream\0")
+                .context("symbol SherpaOnnxDecodeOnlineStream missing")?;
+            let get_online_result = *lib
+                .get::<FnGetOnlineResult>(b"SherpaOnnxGetOnlineStreamResult\0")
+                .context("symbol SherpaOnnxGetOnlineStreamResult missing")?;
+            let destroy_online_result = *lib
+                .get::<FnDestroyOnlineResult>(b"SherpaOnnxDestroyOnlineRecognizerResult\0")
+                .context("symbol SherpaOnnxDestroyOnlineRecognizerResult missing")?;
+            let online_reset = *lib
+                .get::<FnOnlineReset>(b"SherpaOnnxOnlineStreamReset\0")
+                .context("symbol SherpaOnnxOnlineStreamReset missing")?;
             let version = *lib
                 .get::<FnVersion>(b"SherpaOnnxGetVersionStr\0")
                 .context("symbol SherpaOnnxGetVersionStr missing")?;
@@ -405,6 +506,15 @@ impl Sherpa {
                 online_accept,
                 online_finished,
                 destroy_online_stream,
+                create_online_recognizer,
+                destroy_online_recognizer,
+                create_online_stream,
+                create_online_stream_with_hotwords,
+                online_ready,
+                decode_online,
+                get_online_result,
+                destroy_online_result,
+                online_reset,
                 version,
             })
         }
@@ -537,6 +647,213 @@ impl Drop for Recognizer {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
             unsafe { (self.sherpa.destroy_recognizer)(self.ptr) };
+            self.ptr = ptr::null();
+        }
+    }
+}
+
+/// Streaming Zipformer transducer (X-ASR). One recognizer can create many
+/// streams; dictation keeps a single stream and resets it between utterances.
+pub struct OnlineRecognizer {
+    sherpa: Arc<Sherpa>,
+    ptr: *const c_void,
+    hotwords_enabled: bool,
+}
+
+unsafe impl Send for OnlineRecognizer {}
+
+impl OnlineRecognizer {
+    pub fn new(
+        sherpa: &Arc<Sherpa>,
+        encoder: &Path,
+        decoder: &Path,
+        joiner: &Path,
+        tokens: &Path,
+        num_threads: i32,
+    ) -> Result<Self> {
+        Self::with_hotwords(
+            sherpa,
+            encoder,
+            decoder,
+            joiner,
+            tokens,
+            num_threads,
+            None,
+            1.5,
+        )
+    }
+
+    pub fn with_hotwords(
+        sherpa: &Arc<Sherpa>,
+        encoder: &Path,
+        decoder: &Path,
+        joiner: &Path,
+        tokens: &Path,
+        num_threads: i32,
+        bpe_vocab: Option<&Path>,
+        hotword_score: f32,
+    ) -> Result<Self> {
+        let encoder_c = cstring_path(encoder)?;
+        let decoder_c = cstring_path(decoder)?;
+        let joiner_c = cstring_path(joiner)?;
+        let tokens_c = cstring_path(tokens)?;
+        let provider_c = CString::new("cpu")?;
+        let greedy_c = CString::new("greedy_search")?;
+        let beam_c = CString::new("modified_beam_search")?;
+        let modeling_c = CString::new("bpe")?;
+        let vocab_c = match bpe_vocab {
+            Some(path) => Some(cstring_path(path)?),
+            None => None,
+        };
+        let hotwords_enabled = vocab_c.is_some();
+
+        let mut config = OnlineRecognizerConfig::zeroed();
+        config.feat(SAMPLE_RATE, FEATURE_DIM);
+        config.set_ptr(ONLINE_ENCODER_OFFSET, encoder_c.as_ptr());
+        config.set_ptr(ONLINE_DECODER_OFFSET, decoder_c.as_ptr());
+        config.set_ptr(ONLINE_JOINER_OFFSET, joiner_c.as_ptr());
+        config.set_ptr(ONLINE_TOKENS_OFFSET, tokens_c.as_ptr());
+        config.set_i32(ONLINE_NUM_THREADS_OFFSET, num_threads.max(1));
+        config.set_i32(ONLINE_DEBUG_OFFSET, 0);
+        config.set_ptr(ONLINE_PROVIDER_OFFSET, provider_c.as_ptr());
+        if let Some(vocab) = &vocab_c {
+            config.set_ptr(ONLINE_MODELING_UNIT_OFFSET, modeling_c.as_ptr());
+            config.set_ptr(ONLINE_BPE_VOCAB_OFFSET, vocab.as_ptr());
+            config.set_ptr(ONLINE_DECODING_OFFSET, beam_c.as_ptr());
+            config.set_i32(ONLINE_MAX_ACTIVE_PATHS_OFFSET, 4);
+            config.set_f32(ONLINE_HOTWORDS_SCORE_OFFSET, hotword_score.clamp(0.1, 5.0));
+        } else {
+            config.set_ptr(ONLINE_DECODING_OFFSET, greedy_c.as_ptr());
+        }
+
+        let ptr = unsafe { (sherpa.create_online_recognizer)(&config) };
+        if ptr.is_null() {
+            bail!(
+                "failed to create online recognizer (encoder {}, decoder {}, joiner {}, tokens {})",
+                encoder.display(),
+                decoder.display(),
+                joiner.display(),
+                tokens.display()
+            );
+        }
+
+        Ok(Self {
+            sherpa: Arc::clone(sherpa),
+            ptr,
+            hotwords_enabled,
+        })
+    }
+
+    pub fn create_stream(&self) -> Result<OnlineStream> {
+        self.create_stream_with_hotwords(&[])
+    }
+
+    pub fn create_stream_with_hotwords(&self, hotwords: &[String]) -> Result<OnlineStream> {
+        let joined = hotwords
+            .iter()
+            .map(|word| word.trim())
+            .filter(|word| word.chars().count() > 1)
+            .collect::<Vec<_>>()
+            .join("/");
+        let stream = if self.hotwords_enabled && !joined.is_empty() {
+            if let Some(create) = self.sherpa.create_online_stream_with_hotwords {
+                let hotwords_c = CString::new(joined)?;
+                unsafe { create(self.ptr, hotwords_c.as_ptr()) }
+            } else {
+                unsafe { (self.sherpa.create_online_stream)(self.ptr) }
+            }
+        } else {
+            unsafe { (self.sherpa.create_online_stream)(self.ptr) }
+        };
+        if stream.is_null() {
+            bail!("failed to create online stream");
+        }
+        Ok(OnlineStream {
+            sherpa: Arc::clone(&self.sherpa),
+            recognizer: self.ptr,
+            ptr: stream,
+        })
+    }
+}
+
+impl Drop for OnlineRecognizer {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe { (self.sherpa.destroy_online_recognizer)(self.ptr) };
+            self.ptr = ptr::null();
+        }
+    }
+}
+
+pub struct OnlineStream {
+    sherpa: Arc<Sherpa>,
+    recognizer: *const c_void,
+    ptr: *const c_void,
+}
+
+unsafe impl Send for OnlineStream {}
+
+impl OnlineStream {
+    pub fn accept(&self, samples: &[f32], sample_rate: i32) {
+        if samples.is_empty() || self.ptr.is_null() {
+            return;
+        }
+        unsafe {
+            (self.sherpa.online_accept)(
+                self.ptr,
+                sample_rate,
+                samples.as_ptr(),
+                samples.len() as i32,
+            );
+        }
+    }
+
+    pub fn decode_ready(&self) {
+        if self.ptr.is_null() {
+            return;
+        }
+        unsafe {
+            while (self.sherpa.online_ready)(self.recognizer, self.ptr) != 0 {
+                (self.sherpa.decode_online)(self.recognizer, self.ptr);
+            }
+        }
+    }
+
+    pub fn text(&self) -> String {
+        if self.ptr.is_null() {
+            return String::new();
+        }
+        unsafe {
+            let raw = (self.sherpa.get_online_result)(self.recognizer, self.ptr);
+            if raw.is_null() {
+                return String::new();
+            }
+            let text = read_c_string_at(raw, ONLINE_RESULT_TEXT_OFFSET);
+            (self.sherpa.destroy_online_result)(raw);
+            text
+        }
+    }
+
+    pub fn finish(&self) {
+        if self.ptr.is_null() {
+            return;
+        }
+        unsafe { (self.sherpa.online_finished)(self.ptr) };
+        self.decode_ready();
+    }
+
+    pub fn reset(&self) {
+        if self.ptr.is_null() {
+            return;
+        }
+        unsafe { (self.sherpa.online_reset)(self.recognizer, self.ptr) };
+    }
+}
+
+impl Drop for OnlineStream {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe { (self.sherpa.destroy_online_stream)(self.ptr) };
             self.ptr = ptr::null();
         }
     }
@@ -881,6 +1198,11 @@ pub fn abi_layout_report() -> Vec<(String, usize, usize)> {
             std::mem::size_of::<SpeechSegment>(),
             24,
         ),
+        (
+            "SherpaOnnxOnlineRecognizerConfig".to_string(),
+            std::mem::size_of::<OnlineRecognizerConfig>(),
+            ONLINE_CONFIG_SIZE,
+        ),
     ]
 }
 
@@ -888,11 +1210,12 @@ pub fn abi_offsets_ok() -> bool {
     let rec = std::mem::size_of::<RecognizerConfig>() == RECOGNIZER_CONFIG_SIZE;
     let vad = std::mem::size_of::<VadConfig>() == VAD_CONFIG_SIZE;
     let speaker = std::mem::size_of::<SpeakerConfig>() == SPEAKER_CONFIG_SIZE;
+    let online = std::mem::size_of::<OnlineRecognizerConfig>() == ONLINE_CONFIG_SIZE;
     let segment = std::mem::size_of::<SpeechSegment>() == SEGMENT_SIZE
         && std::mem::offset_of!(SpeechSegment, samples) == SEGMENT_SAMPLES_OFFSET
         && std::mem::offset_of!(SpeechSegment, n) == SEGMENT_N_OFFSET;
     let result = RESULT_TEXT_OFFSET == 0 && RESULT_LANG_OFFSET < RESULT_SIZE;
-    rec && vad && speaker && segment && result
+    rec && vad && speaker && online && segment && result
 }
 
 #[cfg(test)]
@@ -904,6 +1227,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<RecognizerConfig>(), 608);
         assert_eq!(std::mem::size_of::<VadConfig>(), 88);
         assert_eq!(std::mem::size_of::<SpeakerConfig>(), 24);
+        assert_eq!(std::mem::size_of::<OnlineRecognizerConfig>(), 272);
         assert_eq!(std::mem::size_of::<SpeechSegment>(), 24);
     }
 
@@ -967,6 +1291,19 @@ mod tests {
             ("result_size", RESULT_SIZE),
             ("result_text", RESULT_TEXT_OFFSET),
             ("result_lang", RESULT_LANG_OFFSET),
+            ("online_config_size", ONLINE_CONFIG_SIZE),
+            ("online_encoder", ONLINE_ENCODER_OFFSET),
+            ("online_decoder", ONLINE_DECODER_OFFSET),
+            ("online_joiner", ONLINE_JOINER_OFFSET),
+            ("online_tokens", ONLINE_TOKENS_OFFSET),
+            ("online_threads", ONLINE_NUM_THREADS_OFFSET),
+            ("online_provider", ONLINE_PROVIDER_OFFSET),
+            ("online_debug", ONLINE_DEBUG_OFFSET),
+            ("online_decoding", ONLINE_DECODING_OFFSET),
+            ("online_modeling_unit", ONLINE_MODELING_UNIT_OFFSET),
+            ("online_bpe_vocab", ONLINE_BPE_VOCAB_OFFSET),
+            ("online_max_active_paths", ONLINE_MAX_ACTIVE_PATHS_OFFSET),
+            ("online_hotwords_score", ONLINE_HOTWORDS_SCORE_OFFSET),
         ];
         for (name, value) in expected {
             let got = measured
@@ -1096,6 +1433,106 @@ mod tests {
         assert!(
             version.starts_with("1.13."),
             "unexpected sherpa version {version}"
+        );
+    }
+
+    #[test]
+    fn xasr_streams_sample_when_models_are_installed() {
+        let Ok(dir) = resolve_lib_dir(None) else {
+            return;
+        };
+        let Ok(store) = crate::models::Store::resolve(None) else {
+            return;
+        };
+        if !store.ready_for_streaming() {
+            return;
+        }
+        let sample = store.home().join("sample.wav");
+        if !sample.is_file() {
+            return;
+        }
+        let sherpa = Sherpa::shared(&dir).expect("sherpa runtime");
+        let recognizer = OnlineRecognizer::new(
+            &sherpa,
+            &store.require(crate::models::Role::StreamEncoder).unwrap(),
+            &store.require(crate::models::Role::StreamDecoder).unwrap(),
+            &store.require(crate::models::Role::StreamJoiner).unwrap(),
+            &store.require(crate::models::Role::StreamTokens).unwrap(),
+            2,
+        )
+        .expect("x-asr recognizer");
+        let stream = recognizer.create_stream().expect("x-asr stream");
+        let clip = crate::audio::read_wav(&sample).expect("sample wav");
+        let samples = crate::audio::to_target_rate(clip);
+        let mut partials = 0usize;
+        let mut last = String::new();
+        for chunk in samples.chunks(3_200) {
+            stream.accept(chunk, SAMPLE_RATE);
+            stream.decode_ready();
+            let text = stream.text();
+            if !text.is_empty() && text != last {
+                partials += 1;
+                last = text;
+            }
+        }
+        let tail = vec![0.0f32; 8_000];
+        stream.accept(&tail, SAMPLE_RATE);
+        stream.finish();
+        let final_text = stream.text();
+        assert!(partials >= 2, "expected incremental drafts, got {partials}");
+        assert!(
+            final_text.contains("今天天气不错"),
+            "unexpected X-ASR text: {final_text}"
+        );
+    }
+
+    #[test]
+    fn xasr_hotword_stream_decodes_sample_when_bpe_is_installed() {
+        let Ok(dir) = resolve_lib_dir(None) else {
+            return;
+        };
+        let Ok(store) = crate::models::Store::resolve(None) else {
+            return;
+        };
+        if !store.ready_for_hotwords() {
+            return;
+        }
+        let sample = store.home().join("sample.wav");
+        if !sample.is_file() {
+            return;
+        }
+        let vocab = store
+            .ensure_bpe_vocab()
+            .expect("bpe vocab")
+            .expect("bpe vocab path");
+        let sherpa = Sherpa::shared(&dir).expect("sherpa runtime");
+        let recognizer = OnlineRecognizer::with_hotwords(
+            &sherpa,
+            &store.require(crate::models::Role::StreamEncoder).unwrap(),
+            &store.require(crate::models::Role::StreamDecoder).unwrap(),
+            &store.require(crate::models::Role::StreamJoiner).unwrap(),
+            &store.require(crate::models::Role::StreamTokens).unwrap(),
+            2,
+            Some(&vocab),
+            1.5,
+        )
+        .expect("x-asr hotword recognizer");
+        let stream = recognizer
+            .create_stream_with_hotwords(&crate::letters::hotwords(&[]))
+            .expect("x-asr hotword stream");
+        let clip = crate::audio::read_wav(&sample).expect("sample wav");
+        let samples = crate::audio::to_target_rate(clip);
+        for chunk in samples.chunks(3_200) {
+            stream.accept(chunk, SAMPLE_RATE);
+            stream.decode_ready();
+        }
+        let tail = vec![0.0f32; 8_000];
+        stream.accept(&tail, SAMPLE_RATE);
+        stream.finish();
+        let final_text = stream.text();
+        assert!(
+            final_text.contains("今天天气不错"),
+            "unexpected hotword X-ASR text: {final_text}"
         );
     }
 }

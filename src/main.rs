@@ -142,6 +142,19 @@ enum DictCommand {
         text: String,
     },
     Clear,
+    Export {
+        path: String,
+    },
+    Import {
+        path: String,
+    },
+    Alias {
+        term: String,
+        alias: String,
+    },
+    Forget {
+        wrong: String,
+    },
 }
 
 fn main() -> ExitCode {
@@ -357,6 +370,11 @@ fn doctor(store: &Store, lib_dir: Option<&Path>, json: bool) -> Result<()> {
         println!("hint: `local-voice models download --source hf`, `models import <dir>` or `models pull <repo> <file>`");
     } else if !store.is_installed(asset(Role::Speaker)) {
         println!("note: speaker model is missing; dictation works with the voiceprint gate off, enrollment still needs `models import` or `models pull`");
+    }
+    if store.ready_for_dictation(false) && !store.ready_for_streaming() {
+        println!("note: X-ASR streaming models are missing; live drafts fall back to SenseVoice snapshots until `models download`");
+    } else if store.ready_for_streaming() && !store.ready_for_hotwords() {
+        println!("note: X-ASR bpe.model is missing; streaming still works, hotwords stay off until `models download`");
     }
 
     Ok(())
@@ -589,14 +607,30 @@ fn dict(home: &Path, command: DictCommand) -> Result<()> {
             Ok(())
         }
         DictCommand::Learn { heard, corrected } => {
-            let changes = dictionary.learn(&heard, &corrected);
-            if changes.is_empty() {
+            let outcome = dictionary.learn_outcome(&heard, &corrected);
+            if outcome.applied.is_empty()
+                && outcome.pending.is_empty()
+                && outcome.known.is_empty()
+                && outcome.undone.is_empty()
+            {
                 println!("nothing to learn from these two strings");
                 return Ok(());
             }
             dictionary.save(&path)?;
-            for change in changes {
+            for change in &outcome.pending {
+                println!(
+                    "candidate {} -> {} (repeat once to confirm)",
+                    change.from, change.to
+                );
+            }
+            for change in &outcome.applied {
                 println!("learned {} -> {}", change.from, change.to);
+            }
+            for change in &outcome.known {
+                println!("already knew {} -> {}", change.from, change.to);
+            }
+            for change in &outcome.undone {
+                println!("undid {} -> {}", change.from, change.to);
             }
             Ok(())
         }
@@ -610,6 +644,36 @@ fn dict(home: &Path, command: DictCommand) -> Result<()> {
             dictionary.clear();
             dictionary.save(&path)?;
             println!("dictionary cleared");
+            Ok(())
+        }
+        DictCommand::Export { path: dest } => {
+            dictionary.save(Path::new(&dest))?;
+            println!("exported {}", dest);
+            Ok(())
+        }
+        DictCommand::Import { path: src } => {
+            let incoming = Dictionary::load(Path::new(&src));
+            let added = dictionary.merge_from(&incoming);
+            dictionary.save(&path)?;
+            println!("imported {added} item(s) from {src}");
+            Ok(())
+        }
+        DictCommand::Alias { term, alias } => {
+            if dictionary.add_alias(&term, &alias) {
+                dictionary.save(&path)?;
+                println!("alias {alias} -> {term}");
+            } else {
+                println!("alias not added");
+            }
+            Ok(())
+        }
+        DictCommand::Forget { wrong } => {
+            if dictionary.forget_variant(&wrong) {
+                dictionary.save(&path)?;
+                println!("forgot {wrong}");
+            } else {
+                println!("no rule for {wrong}");
+            }
             Ok(())
         }
     }
@@ -653,12 +717,12 @@ fn transcribe(
     })?;
 
     let mut report = engine.transcribe(&samples, TARGET_RATE, use_vad, print.as_ref(), limits)?;
-    if dictionary.enabled {
-        for segment in report.segments.iter_mut() {
-            segment.text = dictionary.correct(&segment.text);
-        }
-        report.text = dictionary.correct(&report.text);
+    let settings = load_settings(store.home());
+    let polish = local_voice::rewrite::PolishOptions::from_settings(&settings);
+    for segment in report.segments.iter_mut() {
+        segment.text = local_voice::rewrite::polish(&segment.text, &dictionary, &polish);
     }
+    report.text = local_voice::rewrite::polish(&report.text, &dictionary, &polish);
 
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
@@ -750,6 +814,13 @@ fn mic_mode(
     config.use_vad = use_vad;
     config.live_preview = live_preview;
     config.models_dir = store.models_dir().to_path_buf();
+    let settings = load_settings(store.home());
+    config.apply_settings(&settings);
+    if trigger.trim().eq_ignore_ascii_case("toggle") {
+        config.auto_stop_silence_ms = settings.toggle_silence_ms;
+    } else {
+        config.auto_stop_silence_ms = 0;
+    }
 
     let spec = match &hold_key {
         Some(value) => Some(KeySpec::parse(value)?),
@@ -812,6 +883,11 @@ fn mic_mode(
                         pressed.release();
                     }
                 }
+                HoldEvent::RedoDown
+                | HoldEvent::RedoUp
+                | HoldEvent::Correct
+                | HoldEvent::SnippetDown
+                | HoldEvent::SnippetUp => {}
             })?);
             if toggling {
                 println!("press {label} to start, press again to stop, Ctrl+C to quit");

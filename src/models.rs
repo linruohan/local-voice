@@ -14,6 +14,11 @@ pub enum Role {
     AsrTokens,
     Vad,
     Speaker,
+    StreamEncoder,
+    StreamDecoder,
+    StreamJoiner,
+    StreamTokens,
+    StreamBpe,
 }
 
 impl Role {
@@ -23,7 +28,23 @@ impl Role {
             Role::AsrTokens => "tokens",
             Role::Vad => "vad",
             Role::Speaker => "speaker",
+            Role::StreamEncoder => "stream-enc",
+            Role::StreamDecoder => "stream-dec",
+            Role::StreamJoiner => "stream-join",
+            Role::StreamTokens => "stream-tok",
+            Role::StreamBpe => "stream-bpe",
         }
+    }
+
+    pub fn is_streaming(self) -> bool {
+        matches!(
+            self,
+            Role::StreamEncoder
+                | Role::StreamDecoder
+                | Role::StreamJoiner
+                | Role::StreamTokens
+                | Role::StreamBpe
+        )
     }
 }
 
@@ -39,7 +60,15 @@ pub struct Asset {
     pub hf_file: Option<&'static str>,
 }
 
-pub const ASSETS: [Asset; 4] = [
+pub const XASR_ARCHIVE_FILE: &str =
+    "sherpa-onnx-x-asr-480ms-streaming-zipformer-transducer-zh-en-punct-int8-2026-06-05.tar.bz2";
+pub const XASR_ARCHIVE_SHA256: &str =
+    "fa5f63d618e5a01526e275a358bb7772e403f84808a4769fba52cffd8160bf74";
+pub const XASR_ARCHIVE_BYTES: u64 = 133_895_136;
+pub const XASR_DIR_NAME: &str =
+    "sherpa-onnx-x-asr-480ms-streaming-zipformer-transducer-zh-en-punct-int8-2026-06-05";
+
+pub const ASSETS: [Asset; 9] = [
     Asset {
         role: Role::AsrModel,
         file: "sensevoice-small-int8.onnx",
@@ -77,6 +106,56 @@ pub const ASSETS: [Asset; 4] = [
         bytes: 28_281_164,
         ext: "onnx",
         subdir: "",
+        hf_repo: None,
+        hf_file: None,
+    },
+    Asset {
+        role: Role::StreamEncoder,
+        file: "x-asr-encoder.int8.onnx",
+        sha256: "908596dcc137a73b95be908ca55e88caa1b3dbbe8027c171615f4b0609c5eb1e",
+        bytes: 155_278_641,
+        ext: "onnx",
+        subdir: "asr",
+        hf_repo: None,
+        hf_file: None,
+    },
+    Asset {
+        role: Role::StreamDecoder,
+        file: "x-asr-decoder.onnx",
+        sha256: "a1cbc9eac2d5e3fb6617a218c67ad6daaa7f4e0fd225f08b2c22ab0413c8c257",
+        bytes: 11_309_084,
+        ext: "onnx",
+        subdir: "asr",
+        hf_repo: None,
+        hf_file: None,
+    },
+    Asset {
+        role: Role::StreamJoiner,
+        file: "x-asr-joiner.int8.onnx",
+        sha256: "aedb7fa697b2ab43f20499826fff7c997eea7d67db77be97769aeeeb726e63b3",
+        bytes: 2_581_422,
+        ext: "onnx",
+        subdir: "asr",
+        hf_repo: None,
+        hf_file: None,
+    },
+    Asset {
+        role: Role::StreamTokens,
+        file: "x-asr-tokens.txt",
+        sha256: "b818a60878b9aae978cbb8ad594acbd403d76d1af2e31ef4197c84e2dbdba27c",
+        bytes: 58_806,
+        ext: "txt",
+        subdir: "asr",
+        hf_repo: None,
+        hf_file: None,
+    },
+    Asset {
+        role: Role::StreamBpe,
+        file: "x-asr-bpe.model",
+        sha256: "f87a38025a5fdd1e4e9591f6a44bb81295097ce0b80df6f4ab9f44e52c64ca5f",
+        bytes: 119_265,
+        ext: "model",
+        subdir: "asr",
         hf_repo: None,
         hf_file: None,
     },
@@ -234,6 +313,28 @@ impl Store {
             && (!need_speaker || self.is_installed(asset(Role::Speaker)))
     }
 
+    /// X-ASR streaming files used for live drafts. Dictation still works
+    /// without them; the preview then falls back to SenseVoice snapshots.
+    pub fn ready_for_streaming(&self) -> bool {
+        [
+            Role::StreamEncoder,
+            Role::StreamDecoder,
+            Role::StreamJoiner,
+            Role::StreamTokens,
+        ]
+        .into_iter()
+        .all(|role| self.is_installed(asset(role)))
+    }
+
+    /// Hotwords need the SentencePiece model that ships with X-ASR.
+    pub fn ready_for_hotwords(&self) -> bool {
+        self.ready_for_streaming() && self.is_installed(asset(Role::StreamBpe))
+    }
+
+    pub fn bpe_vocab_path(&self) -> PathBuf {
+        self.models_dir().join("asr").join("x-asr-bpe.vocab")
+    }
+
     pub fn missing_for_dictation(&self, need_speaker: bool) -> usize {
         let mut missing = 0usize;
         for role in [Role::AsrModel, Role::AsrTokens, Role::Vad] {
@@ -299,6 +400,7 @@ impl Store {
             imported.push(format!("{} <- {}", asset.file, path.display()));
         }
 
+        let _ = self.ensure_bpe_vocab();
         Ok(imported)
     }
 
@@ -314,6 +416,9 @@ impl Store {
         let mut downloaded = Vec::new();
 
         for asset in ASSETS.iter() {
+            if asset.role.is_streaming() {
+                continue;
+            }
             if self.adopt_if_valid(asset)? {
                 continue;
             }
@@ -346,6 +451,7 @@ impl Store {
             downloaded.push(asset.file.to_string());
         }
 
+        downloaded.extend(self.ensure_streaming_models(&mut progress)?);
         Ok(downloaded)
     }
 
@@ -357,6 +463,9 @@ impl Store {
         let mut missing = Vec::new();
 
         for asset in ASSETS.iter() {
+            if asset.role.is_streaming() {
+                continue;
+            }
             if self.adopt_if_valid(asset)? {
                 continue;
             }
@@ -401,7 +510,127 @@ impl Store {
             );
         }
 
+        downloaded.extend(self.ensure_streaming_models(&mut progress)?);
         Ok(downloaded)
+    }
+
+    fn ensure_streaming_models<F>(&self, progress: &mut F) -> Result<Vec<String>>
+    where
+        F: FnMut(&str, u64, u64),
+    {
+        let mut pending = Vec::new();
+        for asset in ASSETS.iter().filter(|asset| asset.role.is_streaming()) {
+            if !self.adopt_if_valid(asset)? {
+                pending.push(asset);
+            }
+        }
+        if pending.is_empty() {
+            let _ = self.ensure_bpe_vocab();
+            return Ok(Vec::new());
+        }
+
+        let cache = self.models_dir().join("x-asr");
+        fs::create_dir_all(&cache)?;
+        let archive = cache.join(XASR_ARCHIVE_FILE);
+        if !(archive.is_file()
+            && fs::metadata(&archive)?.len() == XASR_ARCHIVE_BYTES
+            && sha256_file(&archive)? == XASR_ARCHIVE_SHA256)
+        {
+            let part = cache.join(format!("{XASR_ARCHIVE_FILE}.part"));
+            let mut last_error = None;
+            let mut digest = None;
+            for url in xasr_archive_urls() {
+                match fetch_to_file(&url, &part, XASR_ARCHIVE_BYTES, |done, total| {
+                    progress(XASR_ARCHIVE_FILE, done, total)
+                }) {
+                    Ok(value) => {
+                        digest = Some(value);
+                        break;
+                    }
+                    Err(error) => last_error = Some(error),
+                }
+            }
+            let digest = digest.ok_or_else(|| {
+                last_error.unwrap_or_else(|| anyhow::anyhow!("cannot download X-ASR archive"))
+            })?;
+            if digest != XASR_ARCHIVE_SHA256 {
+                remove_download_part(&part);
+                bail!(
+                    "checksum mismatch for X-ASR archive: expected {}, got {}",
+                    XASR_ARCHIVE_SHA256,
+                    digest
+                );
+            }
+            fs::rename(&part, &archive)
+                .with_context(|| format!("cannot move {} into place", archive.display()))?;
+            remove_hasher_sidecar(&part);
+        }
+
+        let extracted = cache.join(XASR_DIR_NAME);
+        if !extracted.join("encoder.int8.onnx").is_file() {
+            extract_tar_bz2(&archive, &cache)?;
+        }
+
+        let mut downloaded = Vec::new();
+        for asset in pending {
+            let source_name = match asset.role {
+                Role::StreamEncoder => "encoder.int8.onnx",
+                Role::StreamDecoder => "decoder.onnx",
+                Role::StreamJoiner => "joiner.int8.onnx",
+                Role::StreamTokens => "tokens.txt",
+                Role::StreamBpe => "bpe.model",
+                _ => continue,
+            };
+            let source = extracted.join(source_name);
+            if !source.is_file() {
+                bail!("X-ASR archive is missing {source_name}");
+            }
+            let digest = sha256_file(&source)?;
+            if digest != asset.sha256 {
+                bail!(
+                    "checksum mismatch for {}: expected {}, got {}",
+                    asset.file,
+                    asset.sha256,
+                    digest
+                );
+            }
+            let target = self.path(asset);
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            if !same_file(&source, &target) {
+                fs::copy(&source, &target).with_context(|| {
+                    format!("cannot copy {} to {}", source.display(), target.display())
+                })?;
+            }
+            fs::write(self.marker(asset), b"ok")?;
+            downloaded.push(asset.file.to_string());
+        }
+        let _ = self.ensure_bpe_vocab();
+        Ok(downloaded)
+    }
+
+    pub fn ensure_bpe_vocab(&self) -> Result<Option<PathBuf>> {
+        if !self.is_installed(asset(Role::StreamBpe))
+            && !self.adopt_if_valid(asset(Role::StreamBpe))?
+        {
+            return Ok(None);
+        }
+        let model = self.path(asset(Role::StreamBpe));
+        let vocab = self.bpe_vocab_path();
+        let stale = match (fs::metadata(&vocab), fs::metadata(&model)) {
+            (Ok(vocab_meta), Ok(model_meta)) => vocab_meta
+                .modified()
+                .ok()
+                .zip(model_meta.modified().ok())
+                .map(|(vocab_time, model_time)| vocab_time < model_time)
+                .unwrap_or(true),
+            _ => true,
+        };
+        if stale {
+            crate::bpe::write_vocab(&model, &vocab)?;
+        }
+        Ok(Some(vocab))
     }
 
     pub fn pull<F>(
@@ -477,14 +706,39 @@ impl Store {
     }
 
     pub fn required_for_dictation(need_speaker: bool) -> impl Iterator<Item = &'static Asset> {
-        ASSETS
-            .iter()
-            .filter(move |asset| need_speaker || asset.role != Role::Speaker)
+        ASSETS.iter().filter(move |asset| {
+            !asset.role.is_streaming() && (need_speaker || asset.role != Role::Speaker)
+        })
     }
 }
 
 pub fn local_name(asset: &Asset) -> String {
     format!("{}-{}", &asset.sha256[..16], asset.file)
+}
+
+fn xasr_archive_urls() -> Vec<String> {
+    vec![
+        crate::hf::resolve_url("lujihong/sherpa-onnx-asr", XASR_ARCHIVE_FILE),
+        crate::hf::resolve_url("onemira/zipformer-zh-en-480ms-onnx", XASR_ARCHIVE_FILE),
+        format!(
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/{XASR_ARCHIVE_FILE}"
+        ),
+    ]
+}
+
+fn extract_tar_bz2(archive: &Path, dest: &Path) -> Result<()> {
+    fs::create_dir_all(dest)?;
+    let status = std::process::Command::new("tar")
+        .arg("-xjf")
+        .arg(archive)
+        .arg("-C")
+        .arg(dest)
+        .status()
+        .context("cannot run tar to extract the X-ASR archive")?;
+    if !status.success() {
+        bail!("tar failed to extract {}", archive.display());
+    }
+    Ok(())
 }
 
 fn same_file(left: &Path, right: &Path) -> bool {
@@ -981,8 +1235,13 @@ mod tests {
 
     #[test]
     fn asset_sizes_match_manifest() {
-        assert_eq!(ASSETS.len(), 4);
+        assert_eq!(ASSETS.len(), 9);
         assert_eq!(asset(Role::AsrModel).bytes, 239_233_841);
+        assert_eq!(asset(Role::StreamEncoder).bytes, 155_278_641);
+        assert_eq!(asset(Role::StreamBpe).bytes, 119_265);
+        assert!(Role::StreamEncoder.is_streaming());
+        assert!(Role::StreamBpe.is_streaming());
+        assert!(!Role::AsrModel.is_streaming());
     }
 
     #[test]

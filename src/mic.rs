@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 
-use crate::abi::Vad;
+use crate::abi::{OnlineRecognizer, OnlineStream, Vad};
 use crate::audio::{StreamResampler, TARGET_RATE};
 use crate::capture::MicInput;
 use crate::dictionary::Dictionary;
@@ -17,6 +17,7 @@ use crate::pipeline::{
     default_threads, Engine, EngineOptions, RecognitionParts, SHORT_UTTERANCE_SECONDS,
     VAD_BUFFER_SECONDS,
 };
+use crate::rewrite::{self, PolishOptions};
 
 const PARTIAL_INTERVAL: Duration = Duration::from_millis(1_200);
 const PARTIAL_MIN_SECONDS: f32 = 0.8;
@@ -31,8 +32,13 @@ const PREVIEW_DECODE_SECONDS: f32 = 6.0;
 /// the audio goes quiet (with a hard cap), so releasing after speech does
 /// not add a fixed delay before the final text appears.
 const TAIL_STEP: Duration = Duration::from_millis(60);
-const TAIL_QUIET_MS: u32 = 240;
-const TAIL_HARD_LIMIT: Duration = Duration::from_millis(1_200);
+const TAIL_QUIET_MS: u32 = 300;
+const SHORT_HOLD: Duration = Duration::from_millis(1_500);
+const SHORT_TAIL_LIMIT: Duration = Duration::from_millis(800);
+const LONG_TAIL_LIMIT: Duration = Duration::from_millis(160);
+/// Zipformer needs right-context after the last syllable. Feed decoder silence
+/// instead of waiting on the wall clock.
+const DECODER_SILENCE_SECONDS: f32 = 1.2;
 /// VAD segments closer than this still belong to the same speech run, so the
 /// relaxed `continue_threshold` applies to their voiceprint gate.
 const CONTINUE_GAP_SAMPLES: usize = TARGET_RATE as usize / 2;
@@ -77,6 +83,17 @@ pub struct SessionConfig {
     pub models_dir: PathBuf,
     pub use_vad: bool,
     pub live_preview: bool,
+    pub polish: PolishOptions,
+    /// Toggle-mode auto stop after this much trailing silence. 0 disables.
+    pub auto_stop_silence_ms: u32,
+    /// Terms picked from the focused field for this utterance.
+    pub context_terms: Arc<RwLock<Vec<String>>>,
+    /// Streaming hotword boost.
+    pub hotword_score: f32,
+    /// Milliseconds of warm-microphone audio kept before the key press.
+    pub preroll_ms: u32,
+    pub short_hold_ms: u32,
+    pub tail_grace_ms: u32,
 }
 
 impl SessionConfig {
@@ -97,7 +114,27 @@ impl SessionConfig {
             models_dir,
             use_vad: true,
             live_preview: true,
+            polish: PolishOptions::default(),
+            auto_stop_silence_ms: 0,
+            context_terms: Arc::new(RwLock::new(Vec::new())),
+            hotword_score: 1.5,
+            preroll_ms: 400,
+            short_hold_ms: 1_500,
+            tail_grace_ms: 800,
         }
+    }
+
+    pub fn apply_settings(&mut self, settings: &crate::config::Settings) {
+        self.polish = PolishOptions::from_settings(settings);
+        self.hotword_score = settings.hotword_score();
+        self.preroll_ms = settings.preroll_ms;
+        self.short_hold_ms = settings.short_hold_ms;
+        self.tail_grace_ms = settings.tail_grace_ms;
+        self.auto_stop_silence_ms = if settings.trigger_mode == "toggle" {
+            settings.toggle_silence_ms
+        } else {
+            0
+        };
     }
 }
 
@@ -117,11 +154,152 @@ fn read_dictionary(dictionary: &SharedDictionary) -> std::sync::RwLockReadGuard<
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+fn polish_text(
+    dictionary: &SharedDictionary,
+    options: &PolishOptions,
+    raw: &str,
+    final_text: bool,
+) -> String {
+    let dictionary = read_dictionary(dictionary);
+    if final_text {
+        rewrite::polish(raw, &dictionary, options)
+    } else {
+        rewrite::polish_preview(raw, &dictionary, options)
+    }
+}
+
+fn session_hotwords(
+    dictionary: &SharedDictionary,
+    context: &SharedContext,
+    extra: &[String],
+    letter_hotwords: bool,
+) -> Vec<String> {
+    let mut words = context
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    words.truncate(8);
+    let mut offered = extra.to_vec();
+    offered.extend(read_dictionary(dictionary).hotword_terms());
+    let offered = if letter_hotwords {
+        crate::letters::hotwords(&offered)
+    } else {
+        offered
+            .into_iter()
+            .filter(|word| word.chars().count() > 1)
+            .collect()
+    };
+    for word in offered {
+        if words.len() >= 24 {
+            break;
+        }
+        if !words.iter().any(|existing| existing == &word) {
+            words.push(word);
+        }
+    }
+    words
+}
+
+type SharedContext = Arc<RwLock<Vec<String>>>;
+
+fn open_stream(
+    recognizer: &OnlineRecognizer,
+    dictionary: &SharedDictionary,
+    context: &SharedContext,
+    extra: &[String],
+    letter_hotwords: bool,
+) -> Result<OnlineStream> {
+    recognizer.create_stream_with_hotwords(&session_hotwords(
+        dictionary,
+        context,
+        extra,
+        letter_hotwords,
+    ))
+}
+
+/// Preview drafts wait until speech energy shows up in 2 of the last 3
+/// 40 ms windows. Audio still feeds the stream so the final is complete.
+#[derive(Debug, Default)]
+struct RmsGate {
+    recent: [bool; 3],
+    filled: usize,
+}
+
+impl RmsGate {
+    const CHUNK: usize = (TARGET_RATE as usize * 40) / 1000;
+    const THRESHOLD: f32 = 0.02;
+
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn observe(&mut self, samples: &[f32]) {
+        if samples.is_empty() {
+            return;
+        }
+        for chunk in samples.chunks(Self::CHUNK.max(1)) {
+            let energy = chunk.iter().map(|value| value * value).sum::<f32>() / chunk.len() as f32;
+            let loud = energy.sqrt() >= Self::THRESHOLD;
+            if self.filled < 3 {
+                self.recent[self.filled] = loud;
+                self.filled += 1;
+            } else {
+                self.recent[0] = self.recent[1];
+                self.recent[1] = self.recent[2];
+                self.recent[2] = loud;
+            }
+        }
+    }
+
+    fn allows_preview(&self) -> bool {
+        self.recent.iter().filter(|loud| **loud).count() >= 2
+    }
+}
+
+fn drain_stream_audio(partial_rx: &Receiver<PreviewMsg>, stream: &OnlineStream) {
+    loop {
+        match partial_rx.try_recv() {
+            Ok(PreviewMsg::Audio(chunk)) => {
+                if !chunk.is_empty() {
+                    stream.accept(&chunk, TARGET_RATE as i32);
+                }
+            }
+            // Leave the actual reset to the segment/finish handler so a queued
+            // Reset cannot wipe the stream before the final text is read.
+            Ok(PreviewMsg::Reset) => {}
+            Ok(PreviewMsg::Snapshot(_)) => {}
+            Err(_) => break,
+        }
+    }
+    stream.decode_ready();
+}
+
+fn finalize_stream_text(
+    stream: &OnlineStream,
+    partial_rx: &Receiver<PreviewMsg>,
+    dictionary: &SharedDictionary,
+    polish: &PolishOptions,
+) -> String {
+    drain_stream_audio(partial_rx, stream);
+    let silence = vec![0.0f32; (DECODER_SILENCE_SECONDS * TARGET_RATE as f32) as usize];
+    stream.accept(&silence, TARGET_RATE as i32);
+    stream.decode_ready();
+    finish_text(dictionary, polish, stream.text().trim())
+}
+
+fn finish_text(dictionary: &SharedDictionary, options: &PolishOptions, raw: &str) -> String {
+    rewrite::finish_sentence(
+        &polish_text(dictionary, options, raw, true),
+        options.final_punctuation,
+    )
+}
+
 pub struct Session {
     commands: Sender<Command>,
     recording: Arc<AtomicBool>,
     press_id: Arc<AtomicU64>,
     dictionary: SharedDictionary,
+    context_terms: SharedContext,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -136,6 +314,7 @@ impl Session {
         let press_id = Arc::new(AtomicU64::new(0));
         let press_flag = Arc::clone(&press_id);
         let dictionary = Arc::clone(&config.dictionary);
+        let context_terms = Arc::clone(&config.context_terms);
         let shared: SharedEmit = Arc::new(Mutex::new(Box::new(emit)));
         let shared_thread = Arc::clone(&shared);
         let handle = std::thread::spawn(move || {
@@ -146,6 +325,7 @@ impl Session {
             recording,
             press_id,
             dictionary,
+            context_terms,
             handle: Some(handle),
         };
         if auto_start {
@@ -162,6 +342,14 @@ impl Session {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         *guard = dictionary;
+    }
+
+    pub fn set_context_terms(&self, terms: Vec<String>) {
+        let mut guard = self
+            .context_terms
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = terms;
     }
 
     pub fn press(&self) {
@@ -254,12 +442,19 @@ enum RecogMsg {
     },
 }
 
+enum PreviewMsg {
+    Snapshot(Vec<f32>),
+    Audio(Vec<f32>),
+    Reset,
+}
+
 struct LoadedEngine {
     vad: Vad,
     seg_tx: Sender<RecogMsg>,
-    partial_tx: Sender<Vec<f32>>,
+    partial_tx: Sender<PreviewMsg>,
     recog: Option<JoinHandle<()>>,
     has_speaker: bool,
+    streaming: bool,
 }
 
 impl LoadedEngine {
@@ -279,16 +474,25 @@ fn spawn_engine(
 ) -> Result<LoadedEngine> {
     emit_event(emit, Event::Status("正在加载模型…".to_string()));
     let (parts, vad, voiceprint, version) = load_engine(config, need_speaker)?;
+    let streaming = load_streaming(config, emit);
+    let streaming_on = streaming.is_some();
     let (seg_tx, seg_rx) = mpsc::channel::<RecogMsg>();
-    let (partial_tx, partial_rx) = mpsc::channel::<Vec<f32>>();
+    let (partial_tx, partial_rx) = mpsc::channel::<PreviewMsg>();
     let dictionary = Arc::clone(&config.dictionary);
+    let context_terms = Arc::clone(&config.context_terms);
+    let polish = config.polish.clone();
+    let live_preview = config.live_preview;
     let emit_thread = Arc::clone(emit);
     let recog = std::thread::Builder::new()
         .name("local-voice-recognize".to_string())
         .spawn(move || {
             recognition_worker(
                 parts,
+                streaming,
                 dictionary,
+                context_terms,
+                polish,
+                live_preview,
                 voiceprint,
                 emit_thread,
                 seg_rx,
@@ -306,7 +510,57 @@ fn spawn_engine(
         partial_tx,
         recog: Some(recog),
         has_speaker: need_speaker,
+        streaming: streaming_on,
     })
+}
+
+fn load_streaming(config: &SessionConfig, emit: &SharedEmit) -> Option<OnlineRecognizer> {
+    let store = Store::with_models_dir(config.home.clone(), config.models_dir.clone());
+    if !store.ready_for_streaming() {
+        return None;
+    }
+    let loaded = (|| -> Result<OnlineRecognizer> {
+        let lib_dir = crate::abi::resolve_lib_dir(config.lib_dir.as_deref())?;
+        let sherpa = crate::abi::Sherpa::shared(&lib_dir)?;
+        let vocab = store.ensure_bpe_vocab().ok().flatten();
+        let encoder = store.require(crate::models::Role::StreamEncoder)?;
+        let decoder = store.require(crate::models::Role::StreamDecoder)?;
+        let joiner = store.require(crate::models::Role::StreamJoiner)?;
+        let tokens = store.require(crate::models::Role::StreamTokens)?;
+        let threads = config.threads.max(1);
+        match OnlineRecognizer::with_hotwords(
+            &sherpa,
+            &encoder,
+            &decoder,
+            &joiner,
+            &tokens,
+            threads,
+            vocab.as_deref(),
+            config.hotword_score,
+        ) {
+            Ok(recognizer) => Ok(recognizer),
+            Err(error) if vocab.is_some() => {
+                emit_event(
+                    emit,
+                    Event::Status(format!("热词解码不可用，改用普通流式识别：{error:#}")),
+                );
+                OnlineRecognizer::new(&sherpa, &encoder, &decoder, &joiner, &tokens, threads)
+            }
+            Err(error) => Err(error),
+        }
+    })();
+    match loaded {
+        Ok(recognizer) => Some(recognizer),
+        Err(error) => {
+            emit_event(
+                emit,
+                Event::Status(format!(
+                    "X-ASR 流式模型加载失败，草稿改用 SenseVoice：{error:#}"
+                )),
+            );
+            None
+        }
+    }
 }
 
 fn worker(
@@ -317,18 +571,51 @@ fn worker(
     emit: SharedEmit,
 ) {
     let mut loaded: Option<LoadedEngine> = None;
+    let mut mic: Option<MicInput> = None;
+    let mut preroll: Vec<f32> = Vec::new();
 
     loop {
-        let command = match commands.recv() {
-            Ok(command) => command,
-            Err(_) => break,
+        let warm = config.preroll_ms > 0 && loaded.is_some();
+        if warm {
+            if mic.as_ref().is_some_and(MicInput::has_error) {
+                mic = None;
+                preroll.clear();
+            }
+            if mic.is_none() {
+                if let Ok(opened) = MicInput::open(config.device.as_deref()) {
+                    mic = Some(opened);
+                }
+            }
+            if let Some(input) = mic.as_ref() {
+                refresh_preroll(input, &mut preroll, config.preroll_ms);
+            }
+        } else {
+            mic = None;
+            preroll.clear();
+        }
+
+        let command = if warm && mic.is_some() {
+            match commands.recv_timeout(Duration::from_millis(20)) {
+                Ok(command) => command,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            match commands.recv() {
+                Ok(command) => command,
+                Err(_) => break,
+            }
         };
         match command {
             Command::Start => {
                 let mut exit_worker = false;
                 // Keep the stream open across a quick repress so the next
                 // utterance does not lose its first syllable to WASAPI reopen.
-                let mut mic: Option<MicInput> = None;
+                if let Some(input) = mic.as_ref() {
+                    if !preroll.is_empty() {
+                        input.unread(&mut preroll);
+                    }
+                }
                 while recording.load(Ordering::Relaxed) {
                     let started_id = press_id.load(Ordering::Relaxed);
                     if mic.as_ref().is_some_and(MicInput::has_error) {
@@ -387,6 +674,10 @@ fn worker(
                         strictness: config.strictness,
                         use_vad: config.use_vad,
                         live_preview: config.live_preview,
+                        streaming: engine.streaming,
+                        auto_stop_silence_ms: config.auto_stop_silence_ms,
+                        short_hold_ms: config.short_hold_ms,
+                        tail_grace_ms: config.tail_grace_ms,
                     });
                     if press_id.load(Ordering::Relaxed) == started_id {
                         recording.store(false, Ordering::Relaxed);
@@ -424,7 +715,10 @@ fn worker(
                         }
                     }
                 }
-                drop(mic);
+                if config.preroll_ms == 0 || loaded.is_none() || exit_worker {
+                    mic = None;
+                    preroll.clear();
+                }
                 if exit_worker {
                     break;
                 }
@@ -436,6 +730,8 @@ fn worker(
             }
             Command::Unload => {
                 recording.store(false, Ordering::Relaxed);
+                mic = None;
+                preroll.clear();
                 if let Some(engine) = loaded.take() {
                     engine.shutdown();
                     emit_event(&emit, Event::Status("模型已卸载".to_string()));
@@ -446,6 +742,8 @@ fn worker(
                     let _ = reply.send(Err("请先结束当前听写再生成声纹".to_string()));
                     continue;
                 }
+                mic = None;
+                preroll.clear();
                 let needs_reload = loaded
                     .as_ref()
                     .map(|engine| !engine.has_speaker)
@@ -458,6 +756,7 @@ fn worker(
                     // because the previous voiceprint file is missing.
                     let mut enroll_config = config.clone();
                     enroll_config.voiceprint = None;
+                    enroll_config.live_preview = false;
                     match spawn_engine(&enroll_config, &emit, true) {
                         Ok(engine) => loaded = Some(engine),
                         Err(error) => {
@@ -501,10 +800,29 @@ fn worker(
         }
     }
 
+    drop(mic);
     if let Some(engine) = loaded.take() {
         engine.shutdown();
     }
     recording.store(false, Ordering::Relaxed);
+}
+
+fn refresh_preroll(mic: &MicInput, preroll: &mut Vec<f32>, preroll_ms: u32) {
+    if mic.take_dropped() > 0 {
+        preroll.clear();
+        return;
+    }
+    let mut chunk = Vec::new();
+    mic.drain_into(&mut chunk);
+    preroll.extend(chunk);
+    trim_preroll(preroll, mic.sample_rate, preroll_ms);
+}
+
+fn trim_preroll(preroll: &mut Vec<f32>, sample_rate: u32, preroll_ms: u32) {
+    let keep = (sample_rate as u64 * preroll_ms as u64 / 1_000) as usize;
+    if preroll.len() > keep {
+        preroll.drain(..preroll.len() - keep);
+    }
 }
 
 fn load_engine(
@@ -534,7 +852,7 @@ struct CaptureArgs<'a> {
     mic: &'a MicInput,
     vad: &'a Vad,
     seg_tx: &'a Sender<RecogMsg>,
-    partial_tx: &'a Sender<Vec<f32>>,
+    partial_tx: &'a Sender<PreviewMsg>,
     recording: &'a AtomicBool,
     press_id: &'a AtomicU64,
     started_id: u64,
@@ -543,6 +861,10 @@ struct CaptureArgs<'a> {
     strictness: GateThresholds,
     use_vad: bool,
     live_preview: bool,
+    streaming: bool,
+    auto_stop_silence_ms: u32,
+    short_hold_ms: u32,
+    tail_grace_ms: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -598,10 +920,17 @@ fn capture(args: CaptureArgs<'_>) -> Result<CaptureFollowup> {
         strictness,
         use_vad,
         live_preview,
+        streaming,
+        auto_stop_silence_ms,
+        short_hold_ms,
+        tail_grace_ms,
     } = args;
 
     let mut resampler = StreamResampler::new(mic.sample_rate, TARGET_RATE);
     vad.reset();
+    if streaming {
+        let _ = partial_tx.send(PreviewMsg::Reset);
+    }
 
     let mut partial_buffer = TrimBuffer::new(PARTIAL_WINDOW_SECONDS);
     let mut session_audio = TrimBuffer::new(VAD_BUFFER_SECONDS);
@@ -618,6 +947,12 @@ fn capture(args: CaptureArgs<'_>) -> Result<CaptureFollowup> {
     // duplicated text).
     let mut forwarded_any = false;
     let mut followup = CaptureFollowup::Continue;
+    let hold_started = Instant::now();
+    let mut heard_speech = false;
+    let mut quiet_ms: u32 = 0;
+    let mut silence_peak = 0.0f32;
+    let mut speech_gate = RmsGate::default();
+    let mut auto_stopped = false;
 
     while recording.load(Ordering::Relaxed) && press_id.load(Ordering::Relaxed) == started_id {
         match poll_capture_commands(commands, recording, started_id) {
@@ -660,6 +995,33 @@ fn capture(args: CaptureArgs<'_>) -> Result<CaptureFollowup> {
 
             session_audio.push(&chunk);
 
+            if auto_stop_silence_ms > 0 {
+                speech_gate.observe(&chunk);
+                let rms = chunk_rms(&chunk);
+                silence_peak = silence_peak.max(rms);
+                if speech_gate.allows_preview() {
+                    heard_speech = true;
+                }
+                if heard_speech {
+                    if rms <= 0.008_f32.max(silence_peak * 0.08) {
+                        quiet_ms += (chunk.len() as u32 * 1000) / TARGET_RATE;
+                        if quiet_ms >= auto_stop_silence_ms {
+                            auto_stopped = true;
+                            emit_event(emit, Event::Status("静音后自动停止".to_string()));
+                            break;
+                        }
+                    } else {
+                        quiet_ms = 0;
+                    }
+                }
+            } else if speaking {
+                heard_speech = true;
+            }
+
+            if streaming && !chunk.is_empty() {
+                let _ = partial_tx.send(PreviewMsg::Audio(chunk.clone()));
+            }
+
             if speaking {
                 if !was_speaking {
                     partial_buffer.clear();
@@ -670,17 +1032,22 @@ fn capture(args: CaptureArgs<'_>) -> Result<CaptureFollowup> {
             }
 
             if use_vad && !short_utterance(&session_audio) {
-                forwarded_any |= forward_segments(
+                let forwarded = forward_segments(
                     vad,
                     seg_tx,
                     &mut last_segment_end,
                     strictness.continue_threshold,
                     strictness.threshold,
                 )?;
+                if forwarded && streaming {
+                    let _ = partial_tx.send(PreviewMsg::Reset);
+                }
+                forwarded_any |= forwarded;
             }
         }
 
         if live_preview
+            && !streaming
             && speaking
             && last_partial.elapsed() >= PARTIAL_INTERVAL
             && partial_buffer.len() >= (PARTIAL_MIN_SECONDS * TARGET_RATE as f32) as usize
@@ -695,7 +1062,7 @@ fn capture(args: CaptureArgs<'_>) -> Result<CaptureFollowup> {
             let snapshot = slice[start..].to_vec();
             // The recognizer drains this channel and keeps only the newest
             // snapshot, so previews never pile up or block audio consumption.
-            let _ = partial_tx.send(snapshot);
+            let _ = partial_tx.send(PreviewMsg::Snapshot(snapshot));
         }
     }
 
@@ -711,6 +1078,12 @@ fn capture(args: CaptureArgs<'_>) -> Result<CaptureFollowup> {
         emit,
         press_id,
         started_id,
+        streaming && live_preview,
+        partial_tx,
+        hold_started.elapsed(),
+        short_hold_ms,
+        tail_grace_ms,
+        auto_stopped,
     );
 
     // Short utterances (a single word) transcribe far better as one whole
@@ -718,13 +1091,17 @@ fn capture(args: CaptureArgs<'_>) -> Result<CaptureFollowup> {
     // whole-session fallback at Finish below handles those directly.
     if use_vad && !short_utterance(&session_audio) {
         vad.flush();
-        forwarded_any |= forward_segments(
+        let forwarded = forward_segments(
             vad,
             seg_tx,
             &mut last_segment_end,
             strictness.continue_threshold,
             strictness.threshold,
         )?;
+        if forwarded && streaming {
+            let _ = partial_tx.send(PreviewMsg::Reset);
+        }
+        forwarded_any |= forwarded;
     }
 
     // When no segment was forwarded, fall back to recognizing the whole
@@ -777,9 +1154,35 @@ fn collect_tail(
     emit: &SharedEmit,
     press_id: &AtomicU64,
     started_id: u64,
+    streaming: bool,
+    partial_tx: &Sender<PreviewMsg>,
+    held_for: Duration,
+    short_hold_ms: u32,
+    tail_grace_ms: u32,
+    force_drain: bool,
 ) {
-    let hard_deadline = Instant::now() + TAIL_HARD_LIMIT;
+    let short_hold = if short_hold_ms == 0 {
+        SHORT_HOLD
+    } else {
+        Duration::from_millis(short_hold_ms as u64)
+    };
+    let short_tail = if tail_grace_ms == 0 {
+        SHORT_TAIL_LIMIT
+    } else {
+        Duration::from_millis(tail_grace_ms as u64)
+    };
+    let short = !force_drain && short_hold_ms > 0 && held_for < short_hold;
+    let tail_limit = if short {
+        short_tail.max(LONG_TAIL_LIMIT)
+    } else {
+        LONG_TAIL_LIMIT
+    };
+    if short {
+        emit_event(emit, Event::Status("松手太快，正在补录尾音".to_string()));
+    }
+    let hard_deadline = Instant::now() + tail_limit;
     let mut quiet_ms: u32 = 0;
+    let mut peak = 0.0f32;
     while Instant::now() < hard_deadline && press_id.load(Ordering::Relaxed) == started_id {
         if mic.take_error().is_some() {
             break;
@@ -806,14 +1209,19 @@ fn collect_tail(
         if chunk.is_empty() {
             continue;
         }
+        let rms = chunk_rms(&chunk);
+        peak = peak.max(rms);
         let active = if use_vad {
             vad.accept(&chunk);
-            vad.detected()
+            vad.detected() && rms > 0.008_f32.max(peak * 0.08)
         } else {
-            chunk_is_loud(&chunk)
+            rms > 0.008_f32.max(peak * 0.08)
         };
         partial_buffer.push(&chunk);
         session_audio.push(&chunk);
+        if streaming && !chunk.is_empty() {
+            let _ = partial_tx.send(PreviewMsg::Audio(chunk.clone()));
+        }
         if active {
             quiet_ms = 0;
         } else {
@@ -833,16 +1241,19 @@ fn collect_tail(
         }
         partial_buffer.push(chunk);
         session_audio.push(chunk);
+        if streaming {
+            let _ = partial_tx.send(PreviewMsg::Audio(chunk.clone()));
+        }
     }
 }
 
 /// Whether a chunk carries speech-level energy (used when VAD is off).
-fn chunk_is_loud(chunk: &[f32]) -> bool {
+fn chunk_rms(chunk: &[f32]) -> f32 {
     if chunk.is_empty() {
-        return false;
+        return 0.0;
     }
     let energy: f32 = chunk.iter().map(|value| value * value).sum::<f32>() / chunk.len() as f32;
-    energy > 0.0004 // RMS above ~0.02
+    energy.sqrt()
 }
 
 /// Audio window that trims its front lazily: samples that fall out of the
@@ -944,13 +1355,35 @@ fn forward_segments(
 
 fn recognition_worker(
     parts: RecognitionParts,
+    streaming: Option<OnlineRecognizer>,
     dictionary: SharedDictionary,
+    context_terms: SharedContext,
+    polish: PolishOptions,
+    live_preview: bool,
     voiceprint: Option<Voiceprint>,
     emit: SharedEmit,
     seg_rx: Receiver<RecogMsg>,
-    partial_rx: Receiver<Vec<f32>>,
+    partial_rx: Receiver<PreviewMsg>,
 ) {
     let mut partial_shown = false;
+    let mut stream = match streaming.as_ref().map(|recognizer| {
+        open_stream(
+            recognizer,
+            &dictionary,
+            &context_terms,
+            &polish.letter_words,
+            polish.letter_hotwords,
+        )
+    }) {
+        Some(Ok(stream)) => Some(stream),
+        Some(Err(error)) => {
+            emit_event(&emit, Event::Error(format!("无法创建 X-ASR 流：{error:#}")));
+            None
+        }
+        None => None,
+    };
+    let mut last_stream_text = String::new();
+    let mut rms = RmsGate::default();
 
     loop {
         // A pending segment or finish always jumps ahead of preview
@@ -962,10 +1395,16 @@ fn recognition_worker(
                     message,
                     &parts,
                     &dictionary,
+                    &context_terms,
+                    &polish,
                     voiceprint.as_ref(),
                     &emit,
                     &mut partial_shown,
                     &partial_rx,
+                    &mut stream,
+                    streaming.as_ref(),
+                    &mut last_stream_text,
+                    &mut rms,
                 ) {
                     break;
                 }
@@ -975,55 +1414,91 @@ fn recognition_worker(
             Err(TryRecvError::Empty) => {}
         }
 
-        // Previews are best-effort: process only the newest snapshot.
-        let mut latest_partial = None;
-        while let Ok(buffer) = partial_rx.try_recv() {
-            latest_partial = Some(buffer);
-        }
-        if let Some(buffer) = latest_partial {
-            if buffer.len() < (PARTIAL_MIN_SECONDS * TARGET_RATE as f32) as usize {
-                continue;
+        if stream.is_some() {
+            if !drain_streaming_preview(
+                &partial_rx,
+                &mut stream,
+                streaming.as_ref(),
+                &dictionary,
+                &context_terms,
+                &polish,
+                live_preview,
+                &emit,
+                &mut partial_shown,
+                &mut last_stream_text,
+                &mut rms,
+            ) {
+                // Channel closed.
             }
-            let preview = parts.transcribe_buffer(&buffer, TARGET_RATE);
-            // A final segment or finish may have arrived while the preview
-            // was decoding. Prefer that result and drop the stale draft.
-            match seg_rx.try_recv() {
-                Ok(message) => {
-                    if !handle_message(
-                        message,
-                        &parts,
-                        &dictionary,
-                        voiceprint.as_ref(),
-                        &emit,
-                        &mut partial_shown,
-                        &partial_rx,
-                    ) {
-                        break;
-                    }
+        } else if live_preview {
+            // Previews are best-effort: process only the newest snapshot.
+            let mut latest_partial = None;
+            while let Ok(message) = partial_rx.try_recv() {
+                if let PreviewMsg::Snapshot(buffer) = message {
+                    latest_partial = Some(buffer);
+                }
+            }
+            if let Some(buffer) = latest_partial {
+                if buffer.len() < (PARTIAL_MIN_SECONDS * TARGET_RATE as f32) as usize {
                     continue;
                 }
-                Err(TryRecvError::Disconnected) => break,
-                Err(TryRecvError::Empty) => {}
-            }
-            if let Ok(raw) = preview {
-                let text = read_dictionary(&dictionary).correct(&raw);
-                if !text.is_empty() {
-                    partial_shown = true;
-                    emit_event(&emit, Event::Partial(text));
+                let preview = parts.transcribe_buffer(&buffer, TARGET_RATE);
+                // A final segment or finish may have arrived while the preview
+                // was decoding. Prefer that result and drop the stale draft.
+                match seg_rx.try_recv() {
+                    Ok(message) => {
+                        if !handle_message(
+                            message,
+                            &parts,
+                            &dictionary,
+                            &context_terms,
+                            &polish,
+                            voiceprint.as_ref(),
+                            &emit,
+                            &mut partial_shown,
+                            &partial_rx,
+                            &mut stream,
+                            streaming.as_ref(),
+                            &mut last_stream_text,
+                            &mut rms,
+                        ) {
+                            break;
+                        }
+                        continue;
+                    }
+                    Err(TryRecvError::Disconnected) => break,
+                    Err(TryRecvError::Empty) => {}
+                }
+                if let Ok(raw) = preview {
+                    let text = polish_text(&dictionary, &polish, &raw, false);
+                    if !text.is_empty() {
+                        partial_shown = true;
+                        emit_event(&emit, Event::Partial(text));
+                    }
                 }
             }
         }
 
-        match seg_rx.recv_timeout(Duration::from_millis(100)) {
+        match seg_rx.recv_timeout(Duration::from_millis(if stream.is_some() {
+            20
+        } else {
+            100
+        })) {
             Ok(message) => {
                 if !handle_message(
                     message,
                     &parts,
                     &dictionary,
+                    &context_terms,
+                    &polish,
                     voiceprint.as_ref(),
                     &emit,
                     &mut partial_shown,
                     &partial_rx,
+                    &mut stream,
+                    streaming.as_ref(),
+                    &mut last_stream_text,
+                    &mut rms,
                 ) {
                     break;
                 }
@@ -1034,16 +1509,118 @@ fn recognition_worker(
     }
 }
 
+fn drain_streaming_preview(
+    partial_rx: &Receiver<PreviewMsg>,
+    stream: &mut Option<OnlineStream>,
+    recognizer: Option<&OnlineRecognizer>,
+    dictionary: &SharedDictionary,
+    context_terms: &SharedContext,
+    polish: &PolishOptions,
+    live_preview: bool,
+    emit: &SharedEmit,
+    partial_shown: &mut bool,
+    last_stream_text: &mut String,
+    rms: &mut RmsGate,
+) -> bool {
+    let mut fed = false;
+    loop {
+        match partial_rx.try_recv() {
+            Ok(PreviewMsg::Reset) => {
+                reopen_stream(
+                    stream,
+                    recognizer,
+                    dictionary,
+                    context_terms,
+                    &polish.letter_words,
+                    polish.letter_hotwords,
+                );
+                last_stream_text.clear();
+                rms.reset();
+                clear_partial(emit, partial_shown);
+                fed = false;
+            }
+            Ok(PreviewMsg::Audio(chunk)) => {
+                if !chunk.is_empty() {
+                    rms.observe(&chunk);
+                    if let Some(stream) = stream.as_ref() {
+                        stream.accept(&chunk, TARGET_RATE as i32);
+                        fed = true;
+                    }
+                }
+            }
+            Ok(PreviewMsg::Snapshot(_)) => {}
+            Err(TryRecvError::Empty) => break,
+            Err(TryRecvError::Disconnected) => return false,
+        }
+    }
+    if fed {
+        let Some(stream) = stream.as_ref() else {
+            return true;
+        };
+        stream.decode_ready();
+        let raw = stream.text();
+        let text = polish_text(dictionary, polish, raw.trim(), false);
+        if text != *last_stream_text {
+            *last_stream_text = text.clone();
+            if !live_preview {
+                // Keep decoding so the final still has a complete stream.
+            } else if !rms.allows_preview() {
+                // Quiet audio still feeds the decoder; the draft waits for speech.
+            } else if text.is_empty() {
+                clear_partial(emit, partial_shown);
+            } else {
+                *partial_shown = true;
+                emit_event(emit, Event::Partial(text));
+            }
+        }
+    }
+    true
+}
+
+fn reopen_stream(
+    stream: &mut Option<OnlineStream>,
+    recognizer: Option<&OnlineRecognizer>,
+    dictionary: &SharedDictionary,
+    context_terms: &SharedContext,
+    extra: &[String],
+    letter_hotwords: bool,
+) {
+    let Some(recognizer) = recognizer else {
+        *stream = None;
+        return;
+    };
+    match open_stream(
+        recognizer,
+        dictionary,
+        context_terms,
+        extra,
+        letter_hotwords,
+    ) {
+        Ok(next) => *stream = Some(next),
+        Err(_) => {
+            if let Some(current) = stream.as_ref() {
+                current.reset();
+            }
+        }
+    }
+}
+
 /// Handle one queued recognition request. Returns false when the worker should
 /// stop (the recognizer failed).
 fn handle_message(
     message: RecogMsg,
     parts: &RecognitionParts,
     dictionary: &SharedDictionary,
+    context_terms: &SharedContext,
+    polish: &PolishOptions,
     voiceprint: Option<&Voiceprint>,
     emit: &SharedEmit,
     partial_shown: &mut bool,
-    partial_rx: &Receiver<Vec<f32>>,
+    partial_rx: &Receiver<PreviewMsg>,
+    stream: &mut Option<OnlineStream>,
+    recognizer: Option<&OnlineRecognizer>,
+    last_stream_text: &mut String,
+    rms: &mut RmsGate,
 ) -> bool {
     match message {
         RecogMsg::Segment { samples, threshold } => {
@@ -1052,16 +1629,50 @@ fn handle_message(
             }
             if !gate_allows(parts, voiceprint, threshold, &samples) {
                 emit_event(emit, Event::Status("声纹不匹配，已忽略这段".to_string()));
+                reopen_stream(
+                    stream,
+                    recognizer,
+                    dictionary,
+                    context_terms,
+                    &polish.letter_words,
+                    polish.letter_hotwords,
+                );
+                last_stream_text.clear();
+                rms.reset();
                 return true;
             }
-            let text = match parts.transcribe_buffer(&samples, TARGET_RATE) {
-                Ok(raw) => read_dictionary(dictionary).correct(&raw),
-                Err(error) => {
-                    emit_event(emit, Event::Error(format!("{error:#}")));
-                    return false;
+            let text = if voiceprint.is_none() {
+                if let Some(current) = stream.as_ref() {
+                    finalize_stream_text(current, partial_rx, dictionary, polish)
+                } else {
+                    match parts.transcribe_buffer(&samples, TARGET_RATE) {
+                        Ok(raw) => finish_text(dictionary, polish, &raw),
+                        Err(error) => {
+                            emit_event(emit, Event::Error(format!("{error:#}")));
+                            return false;
+                        }
+                    }
+                }
+            } else {
+                match parts.transcribe_buffer(&samples, TARGET_RATE) {
+                    Ok(raw) => finish_text(dictionary, polish, &raw),
+                    Err(error) => {
+                        emit_event(emit, Event::Error(format!("{error:#}")));
+                        return false;
+                    }
                 }
             };
             clear_partial(emit, partial_shown);
+            reopen_stream(
+                stream,
+                recognizer,
+                dictionary,
+                context_terms,
+                &polish.letter_words,
+                polish.letter_hotwords,
+            );
+            last_stream_text.clear();
+            rms.reset();
             if !text.is_empty() {
                 emit_event(emit, Event::Final(text));
             }
@@ -1075,10 +1686,31 @@ fn handle_message(
             if let Some(audio) = fallback {
                 if !gate_allows(parts, voiceprint, gate_threshold, &audio) {
                     emit_event(emit, Event::Status("声纹不匹配，已忽略这段".to_string()));
+                } else if voiceprint.is_none() {
+                    if let Some(current) = stream.as_ref() {
+                        let text = finalize_stream_text(current, partial_rx, dictionary, polish);
+                        clear_partial(emit, partial_shown);
+                        if !text.is_empty() {
+                            emit_event(emit, Event::Final(text));
+                        }
+                    } else {
+                        match parts.transcribe_buffer(&audio, TARGET_RATE) {
+                            Ok(raw) => {
+                                let text = finish_text(dictionary, polish, &raw);
+                                clear_partial(emit, partial_shown);
+                                if !text.is_empty() {
+                                    emit_event(emit, Event::Final(text));
+                                }
+                            }
+                            Err(error) => {
+                                emit_event(emit, Event::Error(format!("{error:#}")));
+                            }
+                        }
+                    }
                 } else {
                     match parts.transcribe_buffer(&audio, TARGET_RATE) {
                         Ok(raw) => {
-                            let text = read_dictionary(dictionary).correct(&raw);
+                            let text = finish_text(dictionary, polish, &raw);
                             clear_partial(emit, partial_shown);
                             if !text.is_empty() {
                                 emit_event(emit, Event::Final(text));
@@ -1089,10 +1721,29 @@ fn handle_message(
                         }
                     }
                 }
+            } else if voiceprint.is_none() {
+                if let Some(current) = stream.as_ref() {
+                    let text = finalize_stream_text(current, partial_rx, dictionary, polish);
+                    if !text.is_empty() {
+                        clear_partial(emit, partial_shown);
+                        emit_event(emit, Event::Final(text));
+                    }
+                }
             }
             // Any preview snapshot still queued predates the finish; drop it
             // so a stale preview cannot resurrect after the final text.
             while partial_rx.try_recv().is_ok() {}
+            reopen_stream(
+                stream,
+                recognizer,
+                dictionary,
+                context_terms,
+                &polish.letter_words,
+                polish.letter_hotwords,
+            );
+            last_stream_text.clear();
+            rms.reset();
+            clear_partial(emit, partial_shown);
             let _ = done.send(());
             true
         }
@@ -1142,5 +1793,36 @@ fn gate_allows(
     match extractor.embed(samples) {
         Some(embedding) => print.score(&embedding) >= threshold,
         None => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rms_gate_needs_two_of_the_last_three_windows() {
+        let mut gate = RmsGate::default();
+        let quiet = vec![0.0f32; RmsGate::CHUNK];
+        let loud = vec![0.2f32; RmsGate::CHUNK];
+        gate.observe(&quiet);
+        assert!(!gate.allows_preview());
+        gate.observe(&loud);
+        assert!(!gate.allows_preview());
+        gate.observe(&loud);
+        assert!(gate.allows_preview());
+        gate.observe(&quiet);
+        gate.observe(&quiet);
+        assert!(!gate.allows_preview());
+    }
+
+    #[test]
+    fn preroll_keeps_only_the_latest_window() {
+        let mut preroll: Vec<f32> = (0..20).map(|value| value as f32).collect();
+        trim_preroll(&mut preroll, 1_000, 10);
+        assert_eq!(
+            preroll,
+            (10..20).map(|value| value as f32).collect::<Vec<_>>()
+        );
     }
 }

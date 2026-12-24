@@ -1,0 +1,200 @@
+//! Deterministic post-process after recognition: letters, numbers, dictionary, punctuation.
+
+use crate::dictionary::Dictionary;
+use crate::letters;
+use crate::numbers;
+
+#[derive(Debug, Clone)]
+pub struct PolishOptions {
+    pub number_style: String,
+    pub join_letters: String,
+    pub final_punctuation: bool,
+    pub join_spaced_uppercase: bool,
+    pub letter_words: Vec<String>,
+    pub letter_hotwords: bool,
+}
+
+impl Default for PolishOptions {
+    fn default() -> Self {
+        Self {
+            number_style: "math".to_string(),
+            join_letters: "known".to_string(),
+            final_punctuation: true,
+            join_spaced_uppercase: false,
+            letter_words: Vec::new(),
+            letter_hotwords: true,
+        }
+    }
+}
+
+impl PolishOptions {
+    pub fn from_settings(settings: &crate::config::Settings) -> Self {
+        Self {
+            number_style: settings.number_style.clone(),
+            join_letters: settings.join_letters.clone(),
+            final_punctuation: settings.final_punctuation,
+            join_spaced_uppercase: settings.join_spaced_uppercase,
+            letter_words: settings.letter_word_list(),
+            letter_hotwords: settings.letter_hotwords,
+        }
+    }
+}
+
+pub fn polish(text: &str, dictionary: &Dictionary, options: &PolishOptions) -> String {
+    polish_stage(text, dictionary, options, true)
+}
+
+/// Same pipeline as [`polish`], but a trailing spelled-letter run stays open
+/// so a live draft can still grow (`M A` → `M A S`).
+pub fn polish_preview(text: &str, dictionary: &Dictionary, options: &PolishOptions) -> String {
+    polish_stage(text, dictionary, options, false)
+}
+
+fn polish_stage(
+    text: &str,
+    dictionary: &Dictionary,
+    options: &PolishOptions,
+    final_text: bool,
+) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    let mut extra: Vec<String> = options.letter_words.clone();
+    extra.extend(dictionary.entries.iter().map(|entry| entry.term.clone()));
+    let mut text = if final_text {
+        letters::join(text, &options.join_letters, &extra)
+    } else {
+        letters::join_preview(text, &options.join_letters, &extra)
+    };
+    if options.join_spaced_uppercase {
+        text = if final_text {
+            letters::join_spaced_uppercase(&text)
+        } else {
+            letters::join_spaced_uppercase_preview(&text)
+        };
+    }
+    match options.number_style.as_str() {
+        "off" => {}
+        "arabic" => text = numbers::to_arabic(&text, false),
+        _ => text = numbers::to_arabic(&text, true),
+    }
+    text = dictionary.correct(&text);
+    tidy(&text)
+}
+
+/// Add a Chinese full stop when a finished sentence ends on a Han character.
+pub fn finish_sentence(text: &str, enabled: bool) -> String {
+    let text = text.trim();
+    if !enabled || text.is_empty() {
+        return text.to_string();
+    }
+    let last = text.chars().last().unwrap_or(' ');
+    if ('\u{3400}'..='\u{9fff}').contains(&last) {
+        format!("{text}。")
+    } else {
+        text.to_string()
+    }
+}
+
+/// Collapse the extra spaces streaming models leave around Chinese punctuation.
+pub fn tidy(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut index = 0usize;
+    while index < chars.len() {
+        let ch = chars[index];
+        if is_cjk_punct(ch) {
+            out.push(ch);
+            index += 1;
+            while index < chars.len() && chars[index] == ' ' {
+                index += 1;
+            }
+            continue;
+        }
+        if ch == ' ' {
+            let prev = out.chars().last();
+            let next = chars.get(index + 1).copied();
+            if prev.map(is_cjk_or_punct).unwrap_or(false)
+                && next.map(is_cjk_or_punct).unwrap_or(false)
+            {
+                index += 1;
+                continue;
+            }
+        }
+        out.push(ch);
+        index += 1;
+    }
+    out.trim().to_string()
+}
+
+fn is_cjk_punct(ch: char) -> bool {
+    matches!(
+        ch,
+        '，' | '。' | '！' | '？' | '、' | '；' | '：' | '》' | '」' | '』'
+    )
+}
+
+fn is_cjk_or_punct(ch: char) -> bool {
+    is_cjk_punct(ch) || ('\u{3400}'..='\u{9fff}').contains(&ch)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn polishes_stream_draft() {
+        let dictionary = Dictionary::default();
+        let options = PolishOptions::default();
+        assert_eq!(
+            polish(
+                "今天天气不错， 我们下午三点开会， 记得带上 H T M L",
+                &dictionary,
+                &options
+            ),
+            "今天天气不错，我们下午3点开会，记得带上 HTML"
+        );
+    }
+
+    #[test]
+    fn tidy_keeps_english_spaces() {
+        assert_eq!(
+            tidy("Please open the HTML file"),
+            "Please open the HTML file"
+        );
+        assert_eq!(tidy("你好， 世界"), "你好，世界");
+    }
+
+    #[test]
+    fn extra_letter_words_and_spaced_uppercase_join() {
+        let dictionary = Dictionary::default();
+        let mut options = PolishOptions::default();
+        options.letter_words = vec!["XYZ".to_string()];
+        assert_eq!(polish("看 X Y Z", &dictionary, &options), "看 XYZ");
+        options.letter_words.clear();
+        options.join_spaced_uppercase = true;
+        assert_eq!(polish("看 X Y Z", &dictionary, &options), "看 XYZ");
+    }
+
+    #[test]
+    fn finish_adds_a_chinese_period() {
+        assert_eq!(finish_sentence("今天天气不错", true), "今天天气不错。");
+        assert_eq!(finish_sentence("今天天气不错。", true), "今天天气不错。");
+        assert_eq!(finish_sentence("open the file", true), "open the file");
+        assert_eq!(finish_sentence("今天天气不错", false), "今天天气不错");
+    }
+
+    #[test]
+    fn preview_leaves_a_trailing_abbreviation_open() {
+        let dictionary = Dictionary::default();
+        let options = PolishOptions::default();
+        assert_eq!(
+            polish_preview("记得带上 H T M L", &dictionary, &options),
+            "记得带上 H T M L"
+        );
+        assert_eq!(
+            polish("记得带上 H T M L", &dictionary, &options),
+            "记得带上 HTML"
+        );
+    }
+}
