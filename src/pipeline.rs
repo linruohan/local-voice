@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::Serialize;
 
 use crate::abi::{Recognizer, Sherpa, SpeakerExtractor, Vad, VadParams};
@@ -72,7 +72,7 @@ pub struct Report {
 
 pub struct Engine {
     sherpa: Arc<Sherpa>,
-    recognizer: Recognizer,
+    recognizer: Option<Recognizer>,
     vad: Option<Vad>,
     extractor: Option<SpeakerExtractor>,
 }
@@ -81,7 +81,7 @@ pub struct Engine {
 /// They can be moved to a dedicated transcription thread while the VAD stays
 /// with the audio thread, so inference never blocks audio consumption.
 pub struct RecognitionParts {
-    pub recognizer: Recognizer,
+    pub recognizer: Option<Recognizer>,
     pub extractor: Option<SpeakerExtractor>,
 }
 
@@ -90,11 +90,15 @@ impl RecognitionParts {
         if samples.is_empty() {
             return Ok(String::new());
         }
+        let recognizer = self
+            .recognizer
+            .as_ref()
+            .context("SenseVoice is not loaded")?;
         let input = padded_for_asr(samples, sample_rate);
         let mut pieces = Vec::new();
         for span in chunker::split(&input, sample_rate as usize) {
             let window = &input[span.start..span.end];
-            let result = self.recognizer.transcribe(window, sample_rate as i32)?;
+            let result = recognizer.transcribe(window, sample_rate as i32)?;
             let cleaned = chunker::clean_text(&result.text);
             if !cleaned.is_empty() {
                 pieces.push(cleaned);
@@ -111,6 +115,9 @@ pub struct EngineOptions<'a> {
     pub threads: i32,
     pub need_vad: bool,
     pub need_speaker: bool,
+    /// File transcription needs SenseVoice. Live dictation can skip it when
+    /// the streaming model is already doing the recognition.
+    pub need_asr: bool,
 }
 
 impl Engine {
@@ -118,10 +125,19 @@ impl Engine {
         let lib_dir = crate::abi::resolve_lib_dir(options.lib_dir)?;
         let sherpa = Sherpa::shared(&lib_dir)?;
 
-        let model = options.store.require(Role::AsrModel)?;
-        let tokens = options.store.require(Role::AsrTokens)?;
-        let recognizer =
-            Recognizer::new(&sherpa, &model, &tokens, options.language, options.threads)?;
+        let recognizer = if options.need_asr {
+            let model = options.store.require(Role::AsrModel)?;
+            let tokens = options.store.require(Role::AsrTokens)?;
+            Some(Recognizer::new(
+                &sherpa,
+                &model,
+                &tokens,
+                options.language,
+                options.threads,
+            )?)
+        } else {
+            None
+        };
 
         let vad = if options.need_vad || options.need_speaker {
             let path = options.store.require(Role::Vad)?;
@@ -254,7 +270,11 @@ impl Engine {
         let input = padded_for_asr(samples, sample_rate);
         for span in chunker::split(&input, sample_rate as usize) {
             let window = &input[span.start..span.end];
-            let result = self.recognizer.transcribe(window, sample_rate as i32)?;
+            let recognizer = self
+                .recognizer
+                .as_ref()
+                .context("SenseVoice is not loaded")?;
+            let result = recognizer.transcribe(window, sample_rate as i32)?;
             let cleaned = chunker::clean_text(&result.text);
             if lang.is_none() {
                 lang = result.lang.clone();
@@ -281,7 +301,11 @@ impl Engine {
 
     pub fn transcribe_span(&self, samples: &[f32], sample_rate: u32, span: Span) -> Result<String> {
         let window = &samples[span.start.min(samples.len())..span.end.min(samples.len())];
-        let result = self.recognizer.transcribe(window, sample_rate as i32)?;
+        let recognizer = self
+            .recognizer
+            .as_ref()
+            .context("SenseVoice is not loaded")?;
+        let result = recognizer.transcribe(window, sample_rate as i32)?;
         Ok(chunker::clean_text(&result.text))
     }
 

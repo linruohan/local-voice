@@ -67,6 +67,9 @@ pub const XASR_ARCHIVE_SHA256: &str =
 pub const XASR_ARCHIVE_BYTES: u64 = 133_895_136;
 pub const XASR_DIR_NAME: &str =
     "sherpa-onnx-x-asr-480ms-streaming-zipformer-transducer-zh-en-punct-int8-2026-06-05";
+/// Earlier streaming zipformer pull. Dictation now uses the X-ASR files.
+const UNUSED_HF_REPOS: &[&str] =
+    &["csukuangfj__sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20"];
 
 pub const ASSETS: [Asset; 9] = [
     Asset {
@@ -306,15 +309,18 @@ impl Store {
 
     /// Models required for live dictation. The speaker model is only needed
     /// when the voiceprint gate is on; enrollment still asks for it separately.
-    pub fn ready_for_dictation(&self, need_speaker: bool) -> bool {
-        self.is_installed(asset(Role::AsrModel))
-            && self.is_installed(asset(Role::AsrTokens))
+    pub fn ready_for_dictation(&self, need_speaker: bool, streaming: bool) -> bool {
+        let asr_ready = if streaming {
+            self.ready_for_streaming()
+        } else {
+            self.is_installed(asset(Role::AsrModel)) && self.is_installed(asset(Role::AsrTokens))
+        };
+        asr_ready
             && self.is_installed(asset(Role::Vad))
             && (!need_speaker || self.is_installed(asset(Role::Speaker)))
     }
 
-    /// X-ASR streaming files used for live drafts. Dictation still works
-    /// without them; the preview then falls back to SenseVoice snapshots.
+    /// X-ASR encoder, decoder, joiner, and tokens used by streaming dictation.
     pub fn ready_for_streaming(&self) -> bool {
         [
             Role::StreamEncoder,
@@ -335,17 +341,29 @@ impl Store {
         self.models_dir().join("asr").join("x-asr-bpe.vocab")
     }
 
-    pub fn missing_for_dictation(&self, need_speaker: bool) -> usize {
-        let mut missing = 0usize;
-        for role in [Role::AsrModel, Role::AsrTokens, Role::Vad] {
-            if !self.is_installed(asset(role)) {
-                missing += 1;
-            }
+    pub fn missing_for_dictation(&self, need_speaker: bool, streaming: bool) -> usize {
+        self.required_roles(need_speaker, streaming)
+            .into_iter()
+            .filter(|role| !self.is_installed(asset(*role)))
+            .count()
+    }
+
+    fn required_roles(&self, need_speaker: bool, streaming: bool) -> Vec<Role> {
+        let mut roles = if streaming {
+            vec![
+                Role::StreamEncoder,
+                Role::StreamDecoder,
+                Role::StreamJoiner,
+                Role::StreamTokens,
+                Role::Vad,
+            ]
+        } else {
+            vec![Role::AsrModel, Role::AsrTokens, Role::Vad]
+        };
+        if need_speaker {
+            roles.push(Role::Speaker);
         }
-        if need_speaker && !self.is_installed(asset(Role::Speaker)) {
-            missing += 1;
-        }
-        missing
+        roles
     }
 
     pub fn import_dir(&self, source: &Path) -> Result<Vec<String>> {
@@ -526,6 +544,7 @@ impl Store {
         }
         if pending.is_empty() {
             let _ = self.ensure_bpe_vocab();
+            self.prune_install_cache();
             return Ok(Vec::new());
         }
 
@@ -607,7 +626,49 @@ impl Store {
             downloaded.push(asset.file.to_string());
         }
         let _ = self.ensure_bpe_vocab();
+        self.prune_install_cache();
         Ok(downloaded)
+    }
+
+    /// Drop install leftovers after the hashed files are in place: the X-ASR
+    /// archive, its extracted copy, and unused HuggingFace pulls from earlier
+    /// streaming models. Live models stay in `asr/`.
+    pub fn prune_install_cache(&self) {
+        self.prune_streaming_cache();
+        self.prune_unused_hf_cache();
+    }
+
+    /// Drop the download archive and extracted copy after the hashed files
+    /// are installed. The live models stay in `asr/`.
+    pub fn prune_streaming_cache(&self) {
+        if !self.ready_for_streaming() {
+            return;
+        }
+        let cache = self.models_dir().join("x-asr");
+        let archive = cache.join(XASR_ARCHIVE_FILE);
+        let extracted = cache.join(XASR_DIR_NAME);
+        let _ = fs::remove_file(&archive);
+        let _ = fs::remove_file(cache.join(format!("{XASR_ARCHIVE_FILE}.part")));
+        if extracted.is_dir() {
+            let _ = fs::remove_dir_all(&extracted);
+        }
+    }
+
+    fn prune_unused_hf_cache(&self) {
+        let hf = self.models_dir().join("hf");
+        for repo in UNUSED_HF_REPOS {
+            let dir = hf.join(repo);
+            if dir.is_dir() {
+                let _ = fs::remove_dir_all(&dir);
+            }
+        }
+        if hf.is_dir()
+            && fs::read_dir(&hf)
+                .map(|mut entries| entries.next().is_none())
+                .unwrap_or(false)
+        {
+            let _ = fs::remove_dir(&hf);
+        }
     }
 
     pub fn ensure_bpe_vocab(&self) -> Result<Option<PathBuf>> {
@@ -705,9 +766,23 @@ impl Store {
         Ok(false)
     }
 
-    pub fn required_for_dictation(need_speaker: bool) -> impl Iterator<Item = &'static Asset> {
+    pub fn required_for_dictation(
+        need_speaker: bool,
+        streaming: bool,
+    ) -> impl Iterator<Item = &'static Asset> {
         ASSETS.iter().filter(move |asset| {
-            !asset.role.is_streaming() && (need_speaker || asset.role != Role::Speaker)
+            let asr = if streaming {
+                matches!(
+                    asset.role,
+                    Role::StreamEncoder
+                        | Role::StreamDecoder
+                        | Role::StreamJoiner
+                        | Role::StreamTokens
+                )
+            } else {
+                matches!(asset.role, Role::AsrModel | Role::AsrTokens)
+            };
+            asr || asset.role == Role::Vad || (need_speaker && asset.role == Role::Speaker)
         })
     }
 }
@@ -1303,15 +1378,41 @@ mod tests {
     }
 
     #[test]
+    fn prune_install_cache_drops_unused_hf_zipformer() {
+        let dir = std::env::temp_dir().join(format!(
+            "local-voice-prune-hf-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let store = Store::new(&dir);
+        let leftover = store
+            .models_dir()
+            .join("hf")
+            .join(UNUSED_HF_REPOS[0]);
+        fs::create_dir_all(&leftover).unwrap();
+        fs::write(leftover.join("encoder-epoch-99-avg-1.int8.onnx"), b"old").unwrap();
+        let keep = store.models_dir().join("hf").join("someone__custom-model");
+        fs::create_dir_all(&keep).unwrap();
+        fs::write(keep.join("model.onnx"), b"keep").unwrap();
+        store.prune_install_cache();
+        assert!(!leftover.exists());
+        assert!(keep.join("model.onnx").is_file());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn dictation_does_not_require_speaker_when_gate_is_off() {
         let dir = std::env::temp_dir().join(format!("local-voice-ready-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let store = Store::new(&dir);
-        assert!(!store.ready_for_dictation(false));
-        assert_eq!(store.missing_for_dictation(false), 3);
-        assert_eq!(store.missing_for_dictation(true), 4);
-        assert_eq!(Store::required_for_dictation(false).count(), 3);
-        assert_eq!(Store::required_for_dictation(true).count(), 4);
+        assert!(!store.ready_for_dictation(false, false));
+        assert!(!store.ready_for_dictation(false, true));
+        assert_eq!(store.missing_for_dictation(false, false), 3);
+        assert_eq!(store.missing_for_dictation(true, false), 4);
+        assert_eq!(store.missing_for_dictation(false, true), 5);
+        assert_eq!(Store::required_for_dictation(false, false).count(), 3);
+        assert_eq!(Store::required_for_dictation(true, false).count(), 4);
+        assert_eq!(Store::required_for_dictation(false, true).count(), 5);
     }
 
     #[test]

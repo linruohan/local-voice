@@ -62,6 +62,14 @@ pub struct Settings {
     pub recording_indicator: bool,
     /// Opacity of the recording badge, from 0.30 to 1.00.
     pub recording_indicator_opacity: f32,
+    /// Drop isolated spoken fillers on the finished sentence.
+    pub remove_fillers: bool,
+    /// Drop a short value the speaker explicitly takes back.
+    pub speech_repair: bool,
+    /// Ctrl+Alt+F5/F6/F7 act on the selected short word.
+    pub word_shortcuts: bool,
+    /// `streaming` uses X-ASR only. `offline` uses SenseVoice only.
+    pub asr_mode: String,
 }
 
 impl Default for Settings {
@@ -99,6 +107,10 @@ impl Default for Settings {
             tail_grace_ms: 800,
             recording_indicator: true,
             recording_indicator_opacity: 0.70,
+            remove_fillers: false,
+            speech_repair: false,
+            word_shortcuts: false,
+            asr_mode: "streaming".to_string(),
         }
     }
 }
@@ -221,6 +233,13 @@ impl Settings {
             self.tail_grace_ms = self.tail_grace_ms.clamp(200, 5_000);
         }
         self.recording_indicator_opacity = self.recording_indicator_opacity.clamp(0.30, 1.00);
+        if !matches!(self.asr_mode.as_str(), "streaming" | "offline") {
+            self.asr_mode = "streaming".to_string();
+        }
+    }
+
+    pub fn streaming(&self) -> bool {
+        self.asr_mode != "offline"
     }
 
     pub fn recording_indicator_opacity(&self) -> f32 {
@@ -270,6 +289,11 @@ mod tests {
         assert_eq!(settings.tail_grace_ms, 800);
         assert!(settings.recording_indicator);
         assert!((settings.recording_indicator_opacity() - 0.70).abs() < 0.01);
+        assert!(!settings.remove_fillers);
+        assert!(!settings.speech_repair);
+        assert!(!settings.word_shortcuts);
+        assert_eq!(settings.asr_mode, "streaming");
+        assert!(settings.streaming());
     }
 
     #[test]

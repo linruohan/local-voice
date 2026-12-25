@@ -62,6 +62,7 @@ pub enum Event {
 pub enum Command {
     Start,
     Stop(u64),
+    Cancel(u64),
     Unload,
     Enroll {
         clips: Vec<Vec<f32>>,
@@ -94,6 +95,8 @@ pub struct SessionConfig {
     pub preroll_ms: u32,
     pub short_hold_ms: u32,
     pub tail_grace_ms: u32,
+    /// When true, dictation loads X-ASR only. When false, it loads SenseVoice only.
+    pub streaming: bool,
 }
 
 impl SessionConfig {
@@ -121,6 +124,7 @@ impl SessionConfig {
             preroll_ms: 400,
             short_hold_ms: 1_500,
             tail_grace_ms: 800,
+            streaming: true,
         }
     }
 
@@ -130,6 +134,7 @@ impl SessionConfig {
         self.preroll_ms = settings.preroll_ms;
         self.short_hold_ms = settings.short_hold_ms;
         self.tail_grace_ms = settings.tail_grace_ms;
+        self.streaming = settings.streaming();
         self.auto_stop_silence_ms = if settings.trigger_mode == "toggle" {
             settings.toggle_silence_ms
         } else {
@@ -297,6 +302,7 @@ fn finish_text(dictionary: &SharedDictionary, options: &PolishOptions, raw: &str
 pub struct Session {
     commands: Sender<Command>,
     recording: Arc<AtomicBool>,
+    cancelled: Arc<AtomicBool>,
     press_id: Arc<AtomicU64>,
     dictionary: SharedDictionary,
     context_terms: SharedContext,
@@ -311,6 +317,8 @@ impl Session {
         let (commands, receiver) = mpsc::channel::<Command>();
         let recording = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&recording);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancel_flag = Arc::clone(&cancelled);
         let press_id = Arc::new(AtomicU64::new(0));
         let press_flag = Arc::clone(&press_id);
         let dictionary = Arc::clone(&config.dictionary);
@@ -318,11 +326,19 @@ impl Session {
         let shared: SharedEmit = Arc::new(Mutex::new(Box::new(emit)));
         let shared_thread = Arc::clone(&shared);
         let handle = std::thread::spawn(move || {
-            worker(config, receiver, flag, press_flag, shared_thread);
+            worker(
+                config,
+                receiver,
+                flag,
+                cancel_flag,
+                press_flag,
+                shared_thread,
+            );
         });
         let session = Self {
             commands,
             recording,
+            cancelled,
             press_id,
             dictionary,
             context_terms,
@@ -356,6 +372,7 @@ impl Session {
         // Arm immediately so a late Stopped from the previous turn cannot look
         // like this new capture has already finished.
         self.press_id.fetch_add(1, Ordering::Relaxed);
+        self.cancelled.store(false, Ordering::Relaxed);
         self.recording.store(true, Ordering::Relaxed);
         let _ = self.commands.send(Command::Start);
     }
@@ -364,6 +381,14 @@ impl Session {
         let stopped_id = self.press_id.load(Ordering::Relaxed);
         self.recording.store(false, Ordering::Relaxed);
         let _ = self.commands.send(Command::Stop(stopped_id));
+    }
+
+    /// Stop the current utterance without emitting a final transcript.
+    pub fn cancel(&self) {
+        let stopped_id = self.press_id.load(Ordering::Relaxed);
+        self.cancelled.store(true, Ordering::Relaxed);
+        self.recording.store(false, Ordering::Relaxed);
+        let _ = self.commands.send(Command::Cancel(stopped_id));
     }
 
     /// Drop the resident models while keeping the session thread alive, so the
@@ -436,6 +461,8 @@ enum RecogMsg {
         gate_threshold: f32,
         done: Sender<()>,
     },
+    /// Drop the current utterance and reopen the stream without a final.
+    Discard { done: Sender<()> },
     Enroll {
         clips: Vec<Vec<f32>>,
         reply: Sender<std::result::Result<Voiceprint, String>>,
@@ -473,9 +500,16 @@ fn spawn_engine(
     need_speaker: bool,
 ) -> Result<LoadedEngine> {
     emit_event(emit, Event::Status("正在加载模型…".to_string()));
-    let (parts, vad, voiceprint, version) = load_engine(config, need_speaker)?;
-    let streaming = load_streaming(config, emit);
+    let streaming = if config.streaming {
+        match load_streaming(config, emit) {
+            Some(recognizer) => Some(recognizer),
+            None => bail!("流式模式需要 X-ASR 模型，请先下载或改用非流式"),
+        }
+    } else {
+        None
+    };
     let streaming_on = streaming.is_some();
+    let (parts, vad, voiceprint, version) = load_engine(config, need_speaker, !config.streaming)?;
     let (seg_tx, seg_rx) = mpsc::channel::<RecogMsg>();
     let (partial_tx, partial_rx) = mpsc::channel::<PreviewMsg>();
     let dictionary = Arc::clone(&config.dictionary);
@@ -554,9 +588,7 @@ fn load_streaming(config: &SessionConfig, emit: &SharedEmit) -> Option<OnlineRec
         Err(error) => {
             emit_event(
                 emit,
-                Event::Status(format!(
-                    "X-ASR 流式模型加载失败，草稿改用 SenseVoice：{error:#}"
-                )),
+                Event::Status(format!("X-ASR 流式模型加载失败：{error:#}")),
             );
             None
         }
@@ -567,6 +599,7 @@ fn worker(
     config: SessionConfig,
     commands: Receiver<Command>,
     recording: Arc<AtomicBool>,
+    cancelled: Arc<AtomicBool>,
     press_id: Arc<AtomicU64>,
     emit: SharedEmit,
 ) {
@@ -667,6 +700,7 @@ fn worker(
                         seg_tx: &engine.seg_tx,
                         partial_tx: &engine.partial_tx,
                         recording: &recording,
+                        cancelled: &cancelled,
                         press_id: &press_id,
                         started_id,
                         commands: &commands,
@@ -725,6 +759,12 @@ fn worker(
             }
             Command::Stop(stopped_id) => {
                 if press_id.load(Ordering::Relaxed) == stopped_id {
+                    recording.store(false, Ordering::Relaxed);
+                }
+            }
+            Command::Cancel(stopped_id) => {
+                if press_id.load(Ordering::Relaxed) == stopped_id {
+                    cancelled.store(true, Ordering::Relaxed);
                     recording.store(false, Ordering::Relaxed);
                 }
             }
@@ -828,6 +868,7 @@ fn trim_preroll(preroll: &mut Vec<f32>, sample_rate: u32, preroll_ms: u32) {
 fn load_engine(
     config: &SessionConfig,
     need_speaker: bool,
+    need_asr: bool,
 ) -> Result<(RecognitionParts, Vad, Option<Voiceprint>, Option<String>)> {
     let store = Store::with_models_dir(config.home.clone(), config.models_dir.clone());
     let voiceprint = match &config.voiceprint {
@@ -841,6 +882,7 @@ fn load_engine(
         threads: config.threads.max(1),
         need_vad: true,
         need_speaker: need_speaker || voiceprint.is_some(),
+        need_asr,
     })?;
     let version = engine.sherpa_version();
     let (parts, vad) = engine.into_parts();
@@ -854,6 +896,7 @@ struct CaptureArgs<'a> {
     seg_tx: &'a Sender<RecogMsg>,
     partial_tx: &'a Sender<PreviewMsg>,
     recording: &'a AtomicBool,
+    cancelled: &'a AtomicBool,
     press_id: &'a AtomicU64,
     started_id: u64,
     commands: &'a Receiver<Command>,
@@ -877,6 +920,7 @@ enum CaptureFollowup {
 fn poll_capture_commands(
     commands: &Receiver<Command>,
     recording: &AtomicBool,
+    cancelled: &AtomicBool,
     started_id: u64,
 ) -> CaptureFollowup {
     let mut followup = CaptureFollowup::Continue;
@@ -887,6 +931,12 @@ fn poll_capture_commands(
             Ok(Command::Start) => {}
             Ok(Command::Stop(stopped_id)) => {
                 if stopped_id == started_id {
+                    recording.store(false, Ordering::Relaxed);
+                }
+            }
+            Ok(Command::Cancel(stopped_id)) => {
+                if stopped_id == started_id {
+                    cancelled.store(true, Ordering::Relaxed);
                     recording.store(false, Ordering::Relaxed);
                 }
             }
@@ -913,6 +963,7 @@ fn capture(args: CaptureArgs<'_>) -> Result<CaptureFollowup> {
         seg_tx,
         partial_tx,
         recording,
+        cancelled,
         press_id,
         started_id,
         commands,
@@ -955,7 +1006,7 @@ fn capture(args: CaptureArgs<'_>) -> Result<CaptureFollowup> {
     let mut auto_stopped = false;
 
     while recording.load(Ordering::Relaxed) && press_id.load(Ordering::Relaxed) == started_id {
-        match poll_capture_commands(commands, recording, started_id) {
+        match poll_capture_commands(commands, recording, cancelled, started_id) {
             CaptureFollowup::Continue => {}
             other => {
                 followup = other;
@@ -1066,6 +1117,16 @@ fn capture(args: CaptureArgs<'_>) -> Result<CaptureFollowup> {
         }
     }
 
+    if cancelled.load(Ordering::Relaxed) && press_id.load(Ordering::Relaxed) == started_id {
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        if seg_tx.send(RecogMsg::Discard { done: done_tx }).is_err() {
+            bail!("识别线程已退出");
+        }
+        let _ = done_rx.recv_timeout(Duration::from_secs(5));
+        vad.reset();
+        return Ok(followup);
+    }
+
     collect_tail(
         mic,
         &mut resampler,
@@ -1078,6 +1139,7 @@ fn capture(args: CaptureArgs<'_>) -> Result<CaptureFollowup> {
         emit,
         press_id,
         started_id,
+        cancelled,
         streaming && live_preview,
         partial_tx,
         hold_started.elapsed(),
@@ -1085,6 +1147,16 @@ fn capture(args: CaptureArgs<'_>) -> Result<CaptureFollowup> {
         tail_grace_ms,
         auto_stopped,
     );
+
+    if cancelled.load(Ordering::Relaxed) && press_id.load(Ordering::Relaxed) == started_id {
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        if seg_tx.send(RecogMsg::Discard { done: done_tx }).is_err() {
+            bail!("识别线程已退出");
+        }
+        let _ = done_rx.recv_timeout(Duration::from_secs(5));
+        vad.reset();
+        return Ok(followup);
+    }
 
     // Short utterances (a single word) transcribe far better as one whole
     // clip, with their natural pauses, than as a VAD-trimmed fragment; the
@@ -1154,6 +1226,7 @@ fn collect_tail(
     emit: &SharedEmit,
     press_id: &AtomicU64,
     started_id: u64,
+    cancelled: &AtomicBool,
     streaming: bool,
     partial_tx: &Sender<PreviewMsg>,
     held_for: Duration,
@@ -1184,6 +1257,9 @@ fn collect_tail(
     let mut quiet_ms: u32 = 0;
     let mut peak = 0.0f32;
     while Instant::now() < hard_deadline && press_id.load(Ordering::Relaxed) == started_id {
+        if cancelled.load(Ordering::Relaxed) {
+            break;
+        }
         if mic.take_error().is_some() {
             break;
         }
@@ -1209,16 +1285,16 @@ fn collect_tail(
         if chunk.is_empty() {
             continue;
         }
-        let rms = chunk_rms(&chunk);
+        let rms = chunk_rms(chunk);
         peak = peak.max(rms);
         let active = if use_vad {
-            vad.accept(&chunk);
+            vad.accept(chunk);
             vad.detected() && rms > 0.008_f32.max(peak * 0.08)
         } else {
             rms > 0.008_f32.max(peak * 0.08)
         };
-        partial_buffer.push(&chunk);
-        session_audio.push(&chunk);
+        partial_buffer.push(chunk);
+        session_audio.push(chunk);
         if streaming && !chunk.is_empty() {
             let _ = partial_tx.send(PreviewMsg::Audio(chunk.clone()));
         }
@@ -1234,6 +1310,9 @@ fn collect_tail(
         }
     }
 
+    if cancelled.load(Ordering::Relaxed) {
+        return;
+    }
     resampler.flush_into(chunk);
     if !chunk.is_empty() {
         if use_vad {
@@ -1641,18 +1720,8 @@ fn handle_message(
                 rms.reset();
                 return true;
             }
-            let text = if voiceprint.is_none() {
-                if let Some(current) = stream.as_ref() {
-                    finalize_stream_text(current, partial_rx, dictionary, polish)
-                } else {
-                    match parts.transcribe_buffer(&samples, TARGET_RATE) {
-                        Ok(raw) => finish_text(dictionary, polish, &raw),
-                        Err(error) => {
-                            emit_event(emit, Event::Error(format!("{error:#}")));
-                            return false;
-                        }
-                    }
-                }
+            let text = if let Some(current) = stream.as_ref() {
+                finalize_stream_text(current, partial_rx, dictionary, polish)
             } else {
                 match parts.transcribe_buffer(&samples, TARGET_RATE) {
                     Ok(raw) => finish_text(dictionary, polish, &raw),
@@ -1686,26 +1755,11 @@ fn handle_message(
             if let Some(audio) = fallback {
                 if !gate_allows(parts, voiceprint, gate_threshold, &audio) {
                     emit_event(emit, Event::Status("声纹不匹配，已忽略这段".to_string()));
-                } else if voiceprint.is_none() {
-                    if let Some(current) = stream.as_ref() {
-                        let text = finalize_stream_text(current, partial_rx, dictionary, polish);
-                        clear_partial(emit, partial_shown);
-                        if !text.is_empty() {
-                            emit_event(emit, Event::Final(text));
-                        }
-                    } else {
-                        match parts.transcribe_buffer(&audio, TARGET_RATE) {
-                            Ok(raw) => {
-                                let text = finish_text(dictionary, polish, &raw);
-                                clear_partial(emit, partial_shown);
-                                if !text.is_empty() {
-                                    emit_event(emit, Event::Final(text));
-                                }
-                            }
-                            Err(error) => {
-                                emit_event(emit, Event::Error(format!("{error:#}")));
-                            }
-                        }
+                } else if let Some(current) = stream.as_ref() {
+                    let text = finalize_stream_text(current, partial_rx, dictionary, polish);
+                    clear_partial(emit, partial_shown);
+                    if !text.is_empty() {
+                        emit_event(emit, Event::Final(text));
                     }
                 } else {
                     match parts.transcribe_buffer(&audio, TARGET_RATE) {
@@ -1721,17 +1775,31 @@ fn handle_message(
                         }
                     }
                 }
-            } else if voiceprint.is_none() {
-                if let Some(current) = stream.as_ref() {
-                    let text = finalize_stream_text(current, partial_rx, dictionary, polish);
-                    if !text.is_empty() {
-                        clear_partial(emit, partial_shown);
-                        emit_event(emit, Event::Final(text));
-                    }
+            } else if let Some(current) = stream.as_ref() {
+                let text = finalize_stream_text(current, partial_rx, dictionary, polish);
+                if !text.is_empty() {
+                    clear_partial(emit, partial_shown);
+                    emit_event(emit, Event::Final(text));
                 }
             }
             // Any preview snapshot still queued predates the finish; drop it
             // so a stale preview cannot resurrect after the final text.
+            while partial_rx.try_recv().is_ok() {}
+            reopen_stream(
+                stream,
+                recognizer,
+                dictionary,
+                context_terms,
+                &polish.letter_words,
+                polish.letter_hotwords,
+            );
+            last_stream_text.clear();
+            rms.reset();
+            clear_partial(emit, partial_shown);
+            let _ = done.send(());
+            true
+        }
+        RecogMsg::Discard { done } => {
             while partial_rx.try_recv().is_ok() {}
             reopen_stream(
                 stream,

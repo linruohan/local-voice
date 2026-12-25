@@ -12,7 +12,7 @@ impl VoiceApp {
         let thresholds = self.settings.gate_thresholds();
         let thresholds = format!("{}/{}", thresholds.threshold, thresholds.continue_threshold);
         format!(
-            "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+            "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
             self.settings.device_name().unwrap_or_default(),
             self.settings.language_hint().unwrap_or_default(),
             self.settings.threads,
@@ -36,6 +36,7 @@ impl VoiceApp {
             self.settings.letter_hotwords,
             self.settings.short_hold_ms,
             self.settings.tail_grace_ms,
+            self.settings.asr_mode,
         )
     }
 
@@ -77,6 +78,7 @@ impl VoiceApp {
             preroll_ms: self.settings.preroll_ms,
             short_hold_ms: self.settings.short_hold_ms,
             tail_grace_ms: self.settings.tail_grace_ms,
+            streaming: self.settings.streaming(),
         }
     }
 
@@ -105,7 +107,10 @@ impl VoiceApp {
                     .to_string();
             return false;
         }
-        if !self.store.ready_for_dictation(self.settings.use_voiceprint) {
+        if !self
+            .store
+            .ready_for_dictation(self.settings.use_voiceprint, self.settings.streaming())
+        {
             self.status = self
                 .model_problem
                 .clone()
@@ -145,6 +150,7 @@ impl VoiceApp {
         self.ready = false;
         self.recording = false;
         self.show_indicator = false;
+        self.discard_result = false;
     }
 
     pub(super) fn press(&mut self) {
@@ -174,13 +180,25 @@ impl VoiceApp {
         };
         let mut terms = self.dictionary.hotword_terms();
         terms.extend(self.settings.letter_word_list());
-        let mut context = if self.settings.context_hotwords {
-            local_voice::field::nearby_context()
-                .map(|nearby| local_voice::field::context_terms(&nearby, &terms, 8))
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+        let app = local_voice::field::foreground_app();
+        let mut context = self.temp_words.active(&app, Instant::now());
+        for term in &context {
+            if !terms.iter().any(|known| known == term) {
+                terms.push(term.clone());
+            }
+        }
+        if self.settings.context_hotwords {
+            if let Some(nearby) = local_voice::field::nearby_context() {
+                for term in local_voice::field::context_terms(&nearby, &terms, 8) {
+                    if context.len() >= 8 {
+                        break;
+                    }
+                    if !context.iter().any(|known| known == &term) {
+                        context.push(term);
+                    }
+                }
+            }
+        }
         if local_voice::field::code_editor_focused() {
             for term in local_voice::field::ascii_terms(&terms, 8) {
                 if context.len() >= 8 {
@@ -194,6 +212,7 @@ impl VoiceApp {
         session.set_context_terms(context);
         self.field_watch = None;
         self.watch_arm = None;
+        self.discard_result = false;
         session.press();
         self.type_focus = local_voice::insert::foreground_id();
         self.live_draft.reset();

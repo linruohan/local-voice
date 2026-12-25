@@ -17,15 +17,13 @@ use local_voice::insert;
 use local_voice::mic::{Event, Session};
 use local_voice::models::{asset, Role, Store};
 
+mod indicator;
 mod session;
 mod tray;
 mod view;
 
 const APP_ID: &str = "dev.cindy.LocalVoice";
 const WINDOW: Window = Window::MAIN;
-fn indicator_window() -> Window {
-    Window::named("indicator")
-}
 
 fn file_stamp(path: &std::path::Path) -> Option<(u64, u64)> {
     let meta = std::fs::metadata(path).ok()?;
@@ -48,12 +46,22 @@ const MENU_QUIT: &str = "quit";
 const MENU_RESTART_ELEVATED: &str = "restart-elevated";
 const MENU_PAUSE: &str = "pause";
 const MENU_FIELD_CANDIDATE: &str = "field-candidate";
+const MENU_OPEN_HOME: &str = "open-home";
+const MENU_CANCEL: &str = "cancel";
+const MENU_MODE: &str = "mode";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CaptureTarget {
     Hold,
     Correct,
     Snippet,
+}
+
+#[derive(Clone, Copy)]
+enum WordAction {
+    Remember,
+    Temporary,
+    Forget,
 }
 /// Keep a post-dictation edit candidate in memory for one minute.
 const FIELD_CANDIDATE_TTL: Duration = Duration::from_secs(60);
@@ -188,7 +196,7 @@ struct VoiceApp {
     uipi_warned: bool,
     model_problem: Option<String>,
     show_indicator: bool,
-    indicator_open: bool,
+    indicator: Option<indicator::Overlay>,
     mic_source: bool,
     ready: bool,
     partial: String,
@@ -226,12 +234,16 @@ struct VoiceApp {
     settings_stamp: Option<(u64, u64)>,
     dictionary_stamp: Option<(u64, u64)>,
     snippets_stamp: Option<(u64, u64)>,
+    temp_words: local_voice::words::TempWords,
+    discard_result: bool,
+    tray_mode: Option<String>,
 }
 
 impl VoiceApp {
     fn new(home: PathBuf, instance: Option<SingleInstance>) -> Self {
         let (settings, settings_problem) = Settings::load_reporting(&settings_path(&home));
         let store = Store::with_models_dir(home.clone(), settings.models_path(&home));
+        store.prune_install_cache();
         let (dictionary, dictionary_problem) =
             Dictionary::load_reporting(&Dictionary::path_in(&home));
         let snippets = local_voice::snippets::SnippetBook::load(
@@ -302,7 +314,7 @@ impl VoiceApp {
             uipi_warned: false,
             model_problem: None,
             show_indicator: false,
-            indicator_open: false,
+            indicator: None,
             mic_source: false,
             ready: false,
             partial: String::new(),
@@ -343,6 +355,9 @@ impl VoiceApp {
             settings_stamp: None,
             dictionary_stamp: None,
             snippets_stamp: None,
+            temp_words: local_voice::words::TempWords::default(),
+            discard_result: false,
+            tray_mode: None,
         };
         app.rebuild_device_options();
         app.rebuild_dictionary_rows();
@@ -380,25 +395,29 @@ impl VoiceApp {
     }
 
     fn missing_models(&self) -> usize {
-        let need_speaker = self.settings.use_voiceprint;
-        let speaker = asset(Role::Speaker).file;
         self.models
             .iter()
             .filter(|(file, installed, present)| {
-                !*installed && !*present && (need_speaker || *file != speaker)
+                !*installed && !*present && self.model_required(file)
             })
             .count()
     }
 
     fn unverified_models(&self) -> usize {
-        let need_speaker = self.settings.use_voiceprint;
-        let speaker = asset(Role::Speaker).file;
         self.models
             .iter()
             .filter(|(file, installed, present)| {
-                !*installed && *present && (need_speaker || *file != speaker)
+                !*installed && *present && self.model_required(file)
             })
             .count()
+    }
+
+    fn model_required(&self, file: &str) -> bool {
+        local_voice::models::Store::required_for_dictation(
+            self.settings.use_voiceprint,
+            self.settings.streaming(),
+        )
+        .any(|asset| asset.file == file)
     }
 
     fn mark_settings_dirty(&mut self) {
@@ -536,6 +555,7 @@ impl VoiceApp {
         let waker = self.waker.clone();
         let correct = KeySpec::parse(&self.settings.correct_key).ok();
         let snippet = KeySpec::parse(&self.settings.snippet_key).ok();
+        local_voice::hotkey::set_word_shortcuts(self.settings.word_shortcuts);
         let result = HoldListener::start_watch(spec, correct, snippet, move |event| {
             let _ = sender.send(event);
             if let Some(waker) = &waker {
@@ -592,6 +612,9 @@ impl VoiceApp {
                     self.status = message;
                 }
                 Event::Partial(text) => {
+                    if self.discard_result {
+                        continue;
+                    }
                     if self.mic_source
                         && self.settings.type_at_cursor
                         && self.live_type_ok
@@ -607,6 +630,11 @@ impl VoiceApp {
                     self.partial = text;
                 }
                 Event::Final(text) => {
+                    if self.discard_result {
+                        self.live_draft.reset();
+                        self.partial.clear();
+                        continue;
+                    }
                     let committed = self.live_draft.commit(&text);
                     if self.snippet_mode {
                         self.snippet_mode = false;
@@ -701,7 +729,10 @@ impl VoiceApp {
                     }
                     self.recording = false;
                     self.show_indicator = false;
-                    if self.status.starts_with("正在听") {
+                    if self.discard_result {
+                        self.discard_result = false;
+                        self.status = "已取消这次听写".to_string();
+                    } else if self.status.starts_with("正在听") {
                         self.status = "已停止".to_string();
                     }
                 }
@@ -889,6 +920,7 @@ impl VoiceApp {
         self.status = "正在从 HuggingFace 下载…".to_string();
 
         let need_speaker = self.settings.use_voiceprint;
+        let streaming = self.settings.streaming();
         std::thread::spawn(move || {
             let result = store.download_hf(|file, done, total| {
                 let message = if total > 0 {
@@ -914,7 +946,7 @@ impl VoiceApp {
                         .into_iter()
                         .filter(|(asset, installed)| {
                             !installed
-                                && Store::required_for_dictation(need_speaker)
+                                && Store::required_for_dictation(need_speaker, streaming)
                                     .any(|required| required.file == asset.file)
                         })
                         .map(|(asset, _)| asset.file.to_string())
@@ -1063,10 +1095,6 @@ impl VoiceApp {
 
 impl App for VoiceApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
-        if ui.window() == indicator_window() {
-            self.indicator_ui(ui);
-            return;
-        }
         self.waker = Some(ui.waker());
         self.poll_events();
         self.poll_background();
@@ -1244,29 +1272,26 @@ impl App for VoiceApp {
                             self.release();
                         }
                     }
+                    HoldEvent::RememberWord => self.apply_word_shortcut(WordAction::Remember),
+                    HoldEvent::TempWord => self.apply_word_shortcut(WordAction::Temporary),
+                    HoldEvent::ForgetWord => self.apply_word_shortcut(WordAction::Forget),
                 }
             }
         }
 
-        if self.show_indicator && !self.indicator_open {
-            let (x, y) = cursor_position();
-            app.open_window(
-                indicator_window(),
-                Options::new("")
-                    .size(45, 45)
-                    .position(x as i32 + 16, y as i32 + 16)
-                    .decorations(false)
-                    .transparent(true)
-                    .always_on_top(true)
-                    .click_through(true)
-                    .skip_taskbar(true)
-                    .focused(false),
-            );
-            self.indicator_open = true;
-            self.schedule_indicator_pulse();
-        } else if !self.show_indicator && self.indicator_open {
-            app.close_window(indicator_window());
-            self.indicator_open = false;
+        if self.show_indicator {
+            let opacity = indicator::pulse_opacity(self.settings.recording_indicator_opacity());
+            if let Some(overlay) = &self.indicator {
+                overlay.refresh(opacity);
+            } else {
+                self.indicator = indicator::Overlay::show(opacity);
+                if self.indicator.is_none() {
+                    log_line(&self.home, "indicator unavailable");
+                }
+                self.schedule_indicator_pulse();
+            }
+        } else if self.indicator.is_some() {
+            self.indicator = None;
         }
 
         let events: Vec<TrayEvent> = self
@@ -1279,6 +1304,9 @@ impl App for VoiceApp {
             match event {
                 TrayEvent::Clicked => self.open_settings(app),
                 TrayEvent::Menu(id) if id == MENU_OPEN => self.open_settings(app),
+                TrayEvent::Menu(id) if id == MENU_OPEN_HOME => self.open_home_folder(),
+                TrayEvent::Menu(id) if id == MENU_CANCEL => self.cancel_dictation(),
+                TrayEvent::Menu(id) if id == MENU_MODE => self.switch_trigger_mode(),
                 TrayEvent::Menu(id) if id == MENU_PAUSE => self.set_paused(!self.paused),
                 TrayEvent::Menu(id) if id == MENU_FIELD_CANDIDATE => {
                     self.section = Section::Dictionary;
@@ -1414,6 +1442,96 @@ impl VoiceApp {
                 }
             }
         });
+    }
+
+    fn cancel_dictation(&mut self) {
+        let tailing = self.status.contains("补录尾音");
+        if !self.recording && !tailing && !self.discard_result {
+            self.status = "当前没有进行中的听写".to_string();
+            return;
+        }
+        log_line(&self.home, "cancel capture");
+        self.discard_result = true;
+        if let Some(session) = &self.session {
+            session.cancel();
+        }
+        self.recording = false;
+        self.show_indicator = false;
+        self.redo_mode = false;
+        self.snippet_mode = false;
+        self.live_draft.reset();
+        self.partial.clear();
+        if self.mic_source && self.settings.type_at_cursor && self.live_type_ok {
+            self.enqueue_type(TypeCmd::Live(String::new()));
+            self.enqueue_type(TypeCmd::Reset);
+        }
+        self.status = "已取消这次听写".to_string();
+    }
+
+    fn switch_trigger_mode(&mut self) {
+        if self.recording || self.status.contains("补录尾音") {
+            self.status = "听写进行中，先结束再切换录音方式".to_string();
+            return;
+        }
+        self.settings.trigger_mode = if self.settings.trigger_mode == "toggle" {
+            "hold".to_string()
+        } else {
+            "toggle".to_string()
+        };
+        self.mark_settings_dirty();
+        self.status = if self.settings.trigger_mode == "toggle" {
+            "已改为按一下开关".to_string()
+        } else {
+            "已改为按住说话".to_string()
+        };
+    }
+
+    fn apply_word_shortcut(&mut self, action: WordAction) {
+        if !self.settings.word_shortcuts {
+            return;
+        }
+        if self.recording || self.capturing {
+            self.status = "听写或改键进行中，先选词再按快捷键".to_string();
+            return;
+        }
+        let Some(selected) =
+            local_voice::field::selected_text_with_clipboard(self.settings.selection_clipboard)
+        else {
+            self.status = "请先选中一个 2–32 字的短词".to_string();
+            return;
+        };
+        let term = selected.trim();
+        if !local_voice::words::is_short_word(term) {
+            self.status = "请选中一个 2–32 字的短词，不要选整句或路径".to_string();
+            return;
+        }
+        let term = term.to_string();
+        let app = local_voice::field::foreground_app();
+        match action {
+            WordAction::Remember => {
+                if self.dictionary.add_term(&term) {
+                    self.save_dictionary();
+                    self.status = format!("已记住 {term}，下次听写可用");
+                } else {
+                    self.status = format!("{term} 已在个人词库中");
+                }
+            }
+            WordAction::Temporary => {
+                self.temp_words.remember(&app, &term, Instant::now());
+                self.status = format!("已临时记住 {term}，当前应用 30 分钟内有效");
+            }
+            WordAction::Forget => {
+                if self.temp_words.forget(&term) {
+                    self.status = format!("已去掉临时词 {term}");
+                } else if self.dictionary.shortcut_removable(&term) && self.dictionary.remove(&term)
+                {
+                    self.save_dictionary();
+                    self.status = format!("已从个人词库移除 {term}");
+                } else {
+                    self.status = format!("没有可撤销的 {term}");
+                }
+            }
+        }
     }
 
     fn set_paused(&mut self, paused: bool) {
@@ -1752,8 +1870,11 @@ impl VoiceApp {
                 let bad: Vec<String> = results
                     .iter()
                     .filter(|(file, ok)| {
-                        !ok && Store::required_for_dictation(need_speaker)
-                            .any(|asset| asset.file == file)
+                        !ok && Store::required_for_dictation(
+                            need_speaker,
+                            self.settings.streaming(),
+                        )
+                        .any(|asset| asset.file == file)
                     })
                     .map(|(file, _)| file.clone())
                     .collect();
@@ -1825,6 +1946,8 @@ impl VoiceApp {
             self.reset_session();
         }
         self.check_session_signature();
+        local_voice::hotkey::set_word_shortcuts(self.settings.word_shortcuts);
+        self.temp_words.expire(Instant::now());
     }
 }
 
@@ -1865,22 +1988,6 @@ fn summarize_changes(changes: &[Change]) -> String {
         parts.push(format!("{}→{}", change.from, change.to));
     }
     parts.join("，")
-}
-
-fn cursor_position() -> (f32, f32) {
-    #[cfg(windows)]
-    unsafe {
-        use windows_sys::Win32::Foundation::POINT;
-        use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
-        use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
-        let mut point = POINT { x: 0, y: 0 };
-        if GetCursorPos(&mut point) != 0 {
-            let scale = GetDpiForSystem() as f32 / 96.0;
-            let scale = if scale > 0.1 { scale } else { 1.0 };
-            return (point.x as f32 / scale, point.y as f32 / scale);
-        }
-    }
-    (200.0, 200.0)
 }
 
 fn log_line(home: &std::path::Path, message: &str) {
@@ -2243,8 +2350,14 @@ mod tests {
 
     #[test]
     fn recognition_page_shows_device_and_preview_controls() {
-        let harness = harness("recog-controls");
+        let mut harness = harness("recog-controls");
         assert!(harness.find(Role::Switch, "显示实时草稿").is_some());
+        assert_eq!(harness.app.settings.asr_mode, "streaming");
+        harness.app.settings.asr_mode = "offline".to_string();
+        harness.app.saved = false;
+        harness.frame();
+        let text = std::fs::read_to_string(settings_path(&harness.app.home)).unwrap_or_default();
+        assert!(text.contains("\"asr_mode\": \"offline\""));
         assert!(harness.find(Role::Button, "刷新设备").is_some());
         assert!(harness.find(Role::Button, "保存设置").is_none());
     }
@@ -2258,6 +2371,7 @@ mod tests {
         );
         harness.app.section = Section::Dictionary;
         harness.frame();
+        assert!(harness.find(Role::Switch, "启用选词快捷键").is_some());
         harness.app.new_term = "JSON".to_string();
         harness.app.new_variant = "杰森，jason".to_string();
         harness.click(Role::Button, "添加");

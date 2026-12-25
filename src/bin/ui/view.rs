@@ -1,6 +1,6 @@
 use std::time::Instant;
 
-use cpui::{Color, IconName, Ui};
+use cpui::{Color, Ui};
 use local_voice::audio::TARGET_RATE;
 use local_voice::dictionary::Dictionary;
 use local_voice::enroll::{self, Recorder};
@@ -46,27 +46,6 @@ impl VoiceApp {
         });
     }
 
-    pub(super) fn indicator_ui(&mut self, ui: &mut Ui<'_>) {
-        let (x, y) = super::cursor_position();
-        ui.set_window_position(x + 16.0, y + 16.0);
-        let millis = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|elapsed| elapsed.as_millis())
-            .unwrap_or(0);
-        let wave = ((millis / 80) % 10) as f32 / 10.0;
-        let pulse = 0.72 + 0.28 * (1.0 - (wave - 0.5).abs() * 2.0);
-        ui.column()
-            .fill()
-            .items_center()
-            .justify_center()
-            .opacity(self.settings.recording_indicator_opacity() * pulse)
-            .children(|ui| {
-                ui.icon(IconName::Mic)
-                    .size(45)
-                    .text_color(Color::hex(0xF59E0B));
-            });
-    }
-
     fn device_picker(&mut self, ui: &mut Ui<'_>) {
         ui.row().gap(8).w_fill().children(|ui| {
             if ui
@@ -97,8 +76,21 @@ impl VoiceApp {
                 ui.field("麦克风").children(|ui| {
                     self.device_picker(ui);
                 });
+                ui.field("识别方式")
+                    .description(
+                        "流式只加载 X-ASR，边说边出字；非流式只加载 SenseVoice，松开后再识别",
+                    )
+                    .children(|ui| {
+                        let changed = ui.segmented(&mut self.settings.asr_mode).children(|group| {
+                            group.item("streaming".to_string(), "流式");
+                            group.item("offline".to_string(), "非流式");
+                        });
+                        if changed {
+                            self.mark_settings_dirty();
+                        }
+                    });
                 ui.field("线程数")
-                    .description("SenseVoice 推理线程，最多 4 个")
+                    .description("识别线程，最多 4 个")
                     .children(|ui| {
                         let mut threads = self.settings.threads;
                         if ui.slider(&mut threads, 1..=4).changed() {
@@ -114,26 +106,36 @@ impl VoiceApp {
                         }
                     });
                 ui.field("数字写法")
-                    .description("把「三点」「百分之七十六」收成 3、76%；算式模式还会把加减乘除收成符号")
+                    .description(
+                        "把「三点」「百分之七十六」收成 3、76%；算式模式还会把加减乘除收成符号",
+                    )
                     .children(|ui| {
                         let options = vec![
                             ("math".to_string(), "数字和算式".to_string()),
                             ("arabic".to_string(), "只转数字".to_string()),
                             ("off".to_string(), "保持汉字".to_string()),
                         ];
-                        if ui.select(&mut self.settings.number_style, &options).changed() {
+                        if ui
+                            .select(&mut self.settings.number_style, &options)
+                            .changed()
+                        {
                             self.mark_settings_dirty();
                         }
                     });
                 ui.field("字母拼读")
-                    .description("把 H T M L 收成 HTML；known 只合并常见缩写，always 合并所有拆开的字母")
+                    .description(
+                        "把 H T M L 收成 HTML；known 只合并常见缩写，always 合并所有拆开的字母",
+                    )
                     .children(|ui| {
                         let options = vec![
                             ("known".to_string(), "常见缩写".to_string()),
                             ("always".to_string(), "全部合并".to_string()),
                             ("off".to_string(), "保持拆开".to_string()),
                         ];
-                        if ui.select(&mut self.settings.join_letters, &options).changed() {
+                        if ui
+                            .select(&mut self.settings.join_letters, &options)
+                            .changed()
+                        {
                             self.mark_settings_dirty();
                         }
                     });
@@ -168,7 +170,7 @@ impl VoiceApp {
                         }
                     });
                 ui.field("实时草稿")
-                    .description("按住说话时用 X-ASR 流式出字；模型缺失时退回 SenseVoice 草稿。关闭后仍可用 X-ASR 出最终文本")
+                    .description("流式模式下边说边出草稿；关闭后仍等松开再给出最终文本")
                     .children(|ui| {
                         if ui
                             .switch(&mut self.settings.live_preview, "显示实时草稿")
@@ -378,6 +380,28 @@ impl VoiceApp {
                             }
                         });
                     });
+                ui.field("填充词")
+                    .description("定稿时去掉单独成句的「呃，」「那个，」「就是说，」")
+                    .children(|ui| {
+                        if ui
+                            .switch(&mut self.settings.remove_fillers, "去掉填充词")
+                            .changed()
+                        {
+                            self.mark_settings_dirty();
+                        }
+                    });
+                ui.field("改口")
+                    .description(
+                        "「周三，不对，周四」只保留更正后的说法。否定、转述和金额范围保持原句",
+                    )
+                    .children(|ui| {
+                        if ui
+                            .switch(&mut self.settings.speech_repair, "整理明确改口")
+                            .changed()
+                        {
+                            self.mark_settings_dirty();
+                        }
+                    });
                 ui.field("定稿标点")
                     .description("中文句子结尾没有标点时补上句号")
                     .children(|ui| {
@@ -519,6 +543,17 @@ impl VoiceApp {
                     self.save_dictionary();
                 }
             });
+            ui.field("选词快捷键")
+                .description("选中短词后：Ctrl+Alt+F7 记住，Ctrl+Alt+F6 仅当前应用临时使用，Ctrl+Alt+F5 撤销")
+                .children(|ui| {
+                    if ui
+                        .switch(&mut self.settings.word_shortcuts, "启用选词快捷键")
+                        .changed()
+                    {
+                        self.mark_settings_dirty();
+                        local_voice::hotkey::set_word_shortcuts(self.settings.word_shortcuts);
+                    }
+                });
 
             ui.row().gap(8).w_fill().children(|ui| {
                 ui.text_input(&mut self.new_term)
@@ -563,8 +598,8 @@ impl VoiceApp {
                     }
                 }
             });
-            if !self.conflict_variant.is_empty() {
-                if ui.button("移到这个词条").clicked() {
+            if !self.conflict_variant.is_empty()
+                && ui.button("移到这个词条").clicked() {
                     let term = self.new_term.trim().to_string();
                     if self.dictionary.move_variant(&self.conflict_variant, &term) {
                         self.new_term.clear();
@@ -573,7 +608,6 @@ impl VoiceApp {
                         self.save_dictionary();
                     }
                 }
-            }
             ui.row().gap(8).w_fill().children(|ui| {
                 ui.text_input(&mut self.new_alias)
                     .placeholder("候选别名，只加权不替换");

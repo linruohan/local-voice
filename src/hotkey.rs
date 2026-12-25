@@ -9,6 +9,9 @@ pub enum HoldEvent {
     Correct,
     SnippetDown,
     SnippetUp,
+    RememberWord,
+    TempWord,
+    ForgetWord,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -163,6 +166,10 @@ static HOOK_THREAD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32:
 #[cfg(windows)]
 static USER_ACTIVITY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 #[cfg(windows)]
+static WORD_SHORTCUTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(windows)]
+static WORD_PRESSED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+#[cfg(windows)]
 const LLKHF_INJECTED: u32 = 0x10;
 #[cfg(windows)]
 const LLMHF_INJECTED: u32 = 0x01;
@@ -193,6 +200,27 @@ const WM_CORRECT: u32 = 0x8000 + 25;
 const WM_SNIPPET_DOWN: u32 = 0x8000 + 26;
 #[cfg(windows)]
 const WM_SNIPPET_UP: u32 = 0x8000 + 27;
+#[cfg(windows)]
+const WM_WORD_REMEMBER: u32 = 0x8000 + 28;
+#[cfg(windows)]
+const WM_WORD_TEMP: u32 = 0x8000 + 29;
+#[cfg(windows)]
+const WM_WORD_FORGET: u32 = 0x8000 + 30;
+
+/// Enable or disable Ctrl+Alt+F5/F6/F7 without restarting the hook.
+pub fn set_word_shortcuts(enabled: bool) {
+    #[cfg(windows)]
+    {
+        WORD_SHORTCUTS.store(enabled, std::sync::atomic::Ordering::Relaxed);
+        if !enabled {
+            WORD_PRESSED.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = enabled;
+    }
+}
 
 pub struct HoldListener {
     #[cfg(windows)]
@@ -266,6 +294,33 @@ impl HoldListener {
                     let message = wparam as u32;
                     let vk = info.vkCode;
                     let thread_id = HOOK_THREAD.load(Ordering::Relaxed);
+                    if WORD_SHORTCUTS.load(Ordering::Relaxed)
+                        && matches!(vk, 0x74..=0x76)
+                        && ctrl_alt_down()
+                    {
+                        if thread_id != 0 {
+                            if message == WM_KEYDOWN || message == WM_SYSKEYDOWN {
+                                if WORD_PRESSED.swap(vk, Ordering::Relaxed) != vk {
+                                    let word_message = match vk {
+                                        0x74 => WM_WORD_FORGET,
+                                        0x75 => WM_WORD_TEMP,
+                                        _ => WM_WORD_REMEMBER,
+                                    };
+                                    let _ = windows_sys::Win32::UI::WindowsAndMessaging::PostThreadMessageW(
+                                        thread_id,
+                                        word_message,
+                                        0,
+                                        0,
+                                    );
+                                }
+                            } else if (message == WM_KEYUP || message == WM_SYSKEYUP)
+                                && WORD_PRESSED.load(Ordering::Relaxed) == vk
+                            {
+                                WORD_PRESSED.store(0, Ordering::Relaxed);
+                            }
+                        }
+                        return 1;
+                    }
                     if vk == TARGET_KEY.load(Ordering::Relaxed) {
                         if thread_id != 0 {
                             if message == WM_KEYDOWN || message == WM_SYSKEYDOWN {
@@ -486,6 +541,7 @@ impl HoldListener {
         TARGET_KEY.store(0, Ordering::Relaxed);
         CORRECT_KEY.store(0, Ordering::Relaxed);
         SNIPPET_KEY.store(0, Ordering::Relaxed);
+        WORD_PRESSED.store(0, Ordering::Relaxed);
         HOOK_THREAD.store(0, Ordering::Relaxed);
     }
 
@@ -520,6 +576,16 @@ fn shift_down() -> bool {
 }
 
 #[cfg(windows)]
+fn ctrl_alt_down() -> bool {
+    unsafe {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            GetAsyncKeyState, VK_CONTROL, VK_MENU,
+        };
+        GetAsyncKeyState(VK_CONTROL as i32) < 0 && GetAsyncKeyState(VK_MENU as i32) < 0
+    }
+}
+
+#[cfg(windows)]
 fn hold_event(message: u32) -> Option<HoldEvent> {
     match message {
         WM_HOLD_DOWN => Some(HoldEvent::Down),
@@ -529,6 +595,9 @@ fn hold_event(message: u32) -> Option<HoldEvent> {
         WM_CORRECT => Some(HoldEvent::Correct),
         WM_SNIPPET_DOWN => Some(HoldEvent::SnippetDown),
         WM_SNIPPET_UP => Some(HoldEvent::SnippetUp),
+        WM_WORD_REMEMBER => Some(HoldEvent::RememberWord),
+        WM_WORD_TEMP => Some(HoldEvent::TempWord),
+        WM_WORD_FORGET => Some(HoldEvent::ForgetWord),
         _ => None,
     }
 }

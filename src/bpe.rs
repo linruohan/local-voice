@@ -144,12 +144,16 @@ mod tests {
 
     fn dirs_model() -> Option<std::path::PathBuf> {
         let home = std::env::var_os("APPDATA")?;
-        let path = std::path::PathBuf::from(home)
-            .join("local-voice")
-            .join("models")
-            .join("x-asr")
-            .join(crate::models::XASR_DIR_NAME)
-            .join("bpe.model");
-        path.is_file().then_some(path)
+        let store = crate::models::Store::with_models_dir(
+            std::path::PathBuf::from(&home).join("local-voice"),
+            std::path::PathBuf::from(home)
+                .join("local-voice")
+                .join("models"),
+        );
+        let installed = store.path(crate::models::asset(crate::models::Role::StreamBpe));
+        if installed.is_file() {
+            return Some(installed);
+        }
+        None
     }
 }

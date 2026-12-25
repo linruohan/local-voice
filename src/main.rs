@@ -292,7 +292,7 @@ fn doctor(store: &Store, lib_dir: Option<&Path>, json: bool) -> Result<()> {
             "threads": default_threads(),
             "dictionary_terms": dictionary.entries.len(),
             "dictionary_variants": dictionary.variant_count(),
-            "ready_for_dictation": store.ready_for_dictation(false),
+            "ready_for_dictation": store.ready_for_dictation(false, true),
             "speaker_installed": store.is_installed(asset(Role::Speaker)),
             "models": statuses.iter().map(|(file, installed, bytes)| {
                 let present = ASSETS.iter().find(|asset| asset.file == *file).map(|asset| store.is_present(asset)).unwrap_or(false);
@@ -328,6 +328,7 @@ fn doctor(store: &Store, lib_dir: Option<&Path>, json: bool) -> Result<()> {
             "MISMATCH"
         }
     );
+    store.prune_install_cache();
     println!("threads     {}", default_threads());
     println!(
         "dictionary  {} terms, {} variants",
@@ -366,13 +367,13 @@ fn doctor(store: &Store, lib_dir: Option<&Path>, json: bool) -> Result<()> {
             "hint: model files are present but not checksummed; run `local-voice models verify`"
         );
     }
-    if store.missing_for_dictation(false) > 0 {
+    if store.missing_for_dictation(false, true) > 0 {
         println!("hint: `local-voice models download --source hf`, `models import <dir>` or `models pull <repo> <file>`");
     } else if !store.is_installed(asset(Role::Speaker)) {
         println!("note: speaker model is missing; dictation works with the voiceprint gate off, enrollment still needs `models import` or `models pull`");
     }
-    if store.ready_for_dictation(false) && !store.ready_for_streaming() {
-        println!("note: X-ASR streaming models are missing; live drafts fall back to SenseVoice snapshots until `models download`");
+    if !store.ready_for_streaming() && store.ready_for_dictation(false, false) {
+        println!("note: X-ASR streaming models are missing; switch settings to offline or run `models download`");
     } else if store.ready_for_streaming() && !store.ready_for_hotwords() {
         println!("note: X-ASR bpe.model is missing; streaming still works, hotwords stay off until `models download`");
     }
@@ -714,6 +715,7 @@ fn transcribe(
         threads,
         need_vad: use_vad,
         need_speaker: print.is_some(),
+        need_asr: true,
     })?;
 
     let mut report = engine.transcribe(&samples, TARGET_RATE, use_vad, print.as_ref(), limits)?;
@@ -887,7 +889,10 @@ fn mic_mode(
                 | HoldEvent::RedoUp
                 | HoldEvent::Correct
                 | HoldEvent::SnippetDown
-                | HoldEvent::SnippetUp => {}
+                | HoldEvent::SnippetUp
+                | HoldEvent::RememberWord
+                | HoldEvent::TempWord
+                | HoldEvent::ForgetWord => {}
             })?);
             if toggling {
                 println!("press {label} to start, press again to stop, Ctrl+C to quit");

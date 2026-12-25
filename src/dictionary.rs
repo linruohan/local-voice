@@ -276,6 +276,12 @@ impl Dictionary {
         self.entries.iter().find(|entry| entry.term == term)
     }
 
+    /// A shortcut-added term can be removed again when it has no variants.
+    pub fn shortcut_removable(&self, term: &str) -> bool {
+        self.term(term)
+            .is_some_and(|entry| entry.variants.is_empty() && entry.aliases.is_empty())
+    }
+
     /// Canonical spellings offered to the streaming decoder as hotwords.
     pub fn terms(&self) -> Vec<String> {
         self.entries

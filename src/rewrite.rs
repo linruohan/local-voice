@@ -3,6 +3,7 @@
 use crate::dictionary::Dictionary;
 use crate::letters;
 use crate::numbers;
+use crate::repair;
 
 #[derive(Debug, Clone)]
 pub struct PolishOptions {
@@ -12,6 +13,10 @@ pub struct PolishOptions {
     pub join_spaced_uppercase: bool,
     pub letter_words: Vec<String>,
     pub letter_hotwords: bool,
+    /// Drop isolated fillers such as `呃，` on the final text only.
+    pub remove_fillers: bool,
+    /// Drop a value the speaker explicitly retracts, such as `周三，不对，周四`.
+    pub speech_repair: bool,
 }
 
 impl Default for PolishOptions {
@@ -23,6 +28,8 @@ impl Default for PolishOptions {
             join_spaced_uppercase: false,
             letter_words: Vec::new(),
             letter_hotwords: true,
+            remove_fillers: false,
+            speech_repair: false,
         }
     }
 }
@@ -36,6 +43,8 @@ impl PolishOptions {
             join_spaced_uppercase: settings.join_spaced_uppercase,
             letter_words: settings.letter_word_list(),
             letter_hotwords: settings.letter_hotwords,
+            remove_fillers: settings.remove_fillers,
+            speech_repair: settings.speech_repair,
         }
     }
 }
@@ -79,7 +88,39 @@ fn polish_stage(
         _ => text = numbers::to_arabic(&text, true),
     }
     text = dictionary.correct(&text);
-    tidy(&text)
+    let mut text = tidy(&text);
+    if final_text && options.remove_fillers {
+        text = remove_isolated_fillers(&text);
+    }
+    if final_text && options.speech_repair {
+        if let Some(repaired) = repair::retract(&text) {
+            text = repaired;
+        }
+    }
+    text
+}
+
+/// Drop a filler only when it is its own comma-separated clause.
+/// `那个文件` and `就是说服他` stay untouched.
+pub fn remove_isolated_fillers(text: &str) -> String {
+    let mut result = String::new();
+    for part in text.split_inclusive(['，', ',']) {
+        if part.ends_with(['，', ','])
+            && matches!(
+                part.trim_end_matches(['，', ',']).trim(),
+                "呃" | "嗯" | "那个" | "就是说"
+            )
+        {
+            continue;
+        }
+        result.push_str(part);
+    }
+    let trimmed = result.trim();
+    if trimmed.is_empty() {
+        text.to_string()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 /// Add a Chinese full stop when a finished sentence ends on a Han character.
@@ -182,6 +223,26 @@ mod tests {
         assert_eq!(finish_sentence("今天天气不错。", true), "今天天气不错。");
         assert_eq!(finish_sentence("open the file", true), "open the file");
         assert_eq!(finish_sentence("今天天气不错", false), "今天天气不错");
+    }
+
+    #[test]
+    fn fillers_drop_only_as_their_own_clause() {
+        assert_eq!(
+            remove_isolated_fillers("呃，那个，今天下午开会"),
+            "今天下午开会"
+        );
+        assert_eq!(remove_isolated_fillers("那个文件在桌上"), "那个文件在桌上");
+        assert_eq!(remove_isolated_fillers("就是说服他"), "就是说服他");
+    }
+
+    #[test]
+    fn speech_repair_runs_only_when_enabled() {
+        let dictionary = Dictionary::default();
+        let mut options = PolishOptions::default();
+        let heard = "订在周三，不对，周四开会";
+        assert_eq!(polish(heard, &dictionary, &options), heard);
+        options.speech_repair = true;
+        assert_eq!(polish(heard, &dictionary, &options), "订在周四开会");
     }
 
     #[test]

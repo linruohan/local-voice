@@ -204,7 +204,7 @@ pub fn merge_short_neighbors(clips: Vec<SpeechClip>, sample_rate: u32) -> Vec<Sp
             // timestamps both assume start + samples.len() is the clip end.
             active
                 .samples
-                .extend(std::iter::repeat(0.0).take(gap as usize));
+                .extend(std::iter::repeat_n(0.0, gap as usize));
             active.samples.extend(next.samples);
             current = Some(active);
         } else {

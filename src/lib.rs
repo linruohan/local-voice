@@ -17,6 +17,8 @@ pub mod mic;
 pub mod models;
 pub mod numbers;
 pub mod pipeline;
+pub mod repair;
 pub mod rewrite;
 pub mod snippets;
 pub mod stability;
+pub mod words;

@@ -82,6 +82,11 @@ pub fn code_editor_focused() -> bool {
         .unwrap_or(false)
 }
 
+/// Foreground process file name, such as `notepad.exe`. Empty when unknown.
+pub fn foreground_app() -> String {
+    platform::foreground_process_name().unwrap_or_default()
+}
+
 const CODE_PROCESSES: &[&str] = &[
     "code.exe",
     "cursor.exe",
