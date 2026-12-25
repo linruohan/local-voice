@@ -206,6 +206,14 @@ fn session_hotwords(
 }
 
 type SharedContext = Arc<RwLock<Vec<String>>>;
+type SharedPolish = Arc<RwLock<PolishOptions>>;
+
+fn read_polish(polish: &SharedPolish) -> PolishOptions {
+    polish
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
 
 fn open_stream(
     recognizer: &OnlineRecognizer,
@@ -306,6 +314,7 @@ pub struct Session {
     press_id: Arc<AtomicU64>,
     dictionary: SharedDictionary,
     context_terms: SharedContext,
+    polish: SharedPolish,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -323,6 +332,8 @@ impl Session {
         let press_flag = Arc::clone(&press_id);
         let dictionary = Arc::clone(&config.dictionary);
         let context_terms = Arc::clone(&config.context_terms);
+        let polish = Arc::new(RwLock::new(config.polish.clone()));
+        let polish_thread = Arc::clone(&polish);
         let shared: SharedEmit = Arc::new(Mutex::new(Box::new(emit)));
         let shared_thread = Arc::clone(&shared);
         let handle = std::thread::spawn(move || {
@@ -332,6 +343,7 @@ impl Session {
                 flag,
                 cancel_flag,
                 press_flag,
+                polish_thread,
                 shared_thread,
             );
         });
@@ -342,6 +354,7 @@ impl Session {
             press_id,
             dictionary,
             context_terms,
+            polish,
             handle: Some(handle),
         };
         if auto_start {
@@ -358,6 +371,15 @@ impl Session {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         *guard = dictionary;
+    }
+
+    /// Swap polish options without reloading the models.
+    pub fn set_polish(&self, polish: PolishOptions) {
+        let mut guard = self
+            .polish
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = polish;
     }
 
     pub fn set_context_terms(&self, terms: Vec<String>) {
@@ -496,6 +518,7 @@ impl LoadedEngine {
 
 fn spawn_engine(
     config: &SessionConfig,
+    polish: SharedPolish,
     emit: &SharedEmit,
     need_speaker: bool,
 ) -> Result<LoadedEngine> {
@@ -514,7 +537,6 @@ fn spawn_engine(
     let (partial_tx, partial_rx) = mpsc::channel::<PreviewMsg>();
     let dictionary = Arc::clone(&config.dictionary);
     let context_terms = Arc::clone(&config.context_terms);
-    let polish = config.polish.clone();
     let live_preview = config.live_preview;
     let emit_thread = Arc::clone(emit);
     let recog = std::thread::Builder::new()
@@ -601,6 +623,7 @@ fn worker(
     recording: Arc<AtomicBool>,
     cancelled: Arc<AtomicBool>,
     press_id: Arc<AtomicU64>,
+    polish: SharedPolish,
     emit: SharedEmit,
 ) {
     let mut loaded: Option<LoadedEngine> = None;
@@ -679,7 +702,12 @@ fn worker(
                         }
                     }
                     if loaded.is_none() {
-                        match spawn_engine(&config, &emit, config.voiceprint.is_some()) {
+                        match spawn_engine(
+                            &config,
+                            Arc::clone(&polish),
+                            &emit,
+                            config.voiceprint.is_some(),
+                        ) {
                             Ok(engine) => loaded = Some(engine),
                             Err(error) => {
                                 mic = None;
@@ -709,6 +737,7 @@ fn worker(
                         use_vad: config.use_vad,
                         live_preview: config.live_preview,
                         streaming: engine.streaming,
+                        speech_repair: read_polish(&polish).speech_repair,
                         auto_stop_silence_ms: config.auto_stop_silence_ms,
                         short_hold_ms: config.short_hold_ms,
                         tail_grace_ms: config.tail_grace_ms,
@@ -797,7 +826,7 @@ fn worker(
                     let mut enroll_config = config.clone();
                     enroll_config.voiceprint = None;
                     enroll_config.live_preview = false;
-                    match spawn_engine(&enroll_config, &emit, true) {
+                    match spawn_engine(&enroll_config, Arc::clone(&polish), &emit, true) {
                         Ok(engine) => loaded = Some(engine),
                         Err(error) => {
                             let _ = reply.send(Err(format!("{error:#}")));
@@ -905,6 +934,7 @@ struct CaptureArgs<'a> {
     use_vad: bool,
     live_preview: bool,
     streaming: bool,
+    speech_repair: bool,
     auto_stop_silence_ms: u32,
     short_hold_ms: u32,
     tail_grace_ms: u32,
@@ -972,6 +1002,7 @@ fn capture(args: CaptureArgs<'_>) -> Result<CaptureFollowup> {
         use_vad,
         live_preview,
         streaming,
+        speech_repair,
         auto_stop_silence_ms,
         short_hold_ms,
         tail_grace_ms,
@@ -1082,7 +1113,7 @@ fn capture(args: CaptureArgs<'_>) -> Result<CaptureFollowup> {
                 partial_buffer.push(&chunk);
             }
 
-            if use_vad && !short_utterance(&session_audio) {
+            if use_vad && !speech_repair && !short_utterance(&session_audio) {
                 let forwarded = forward_segments(
                     vad,
                     seg_tx,
@@ -1161,7 +1192,7 @@ fn capture(args: CaptureArgs<'_>) -> Result<CaptureFollowup> {
     // Short utterances (a single word) transcribe far better as one whole
     // clip, with their natural pauses, than as a VAD-trimmed fragment; the
     // whole-session fallback at Finish below handles those directly.
-    if use_vad && !short_utterance(&session_audio) {
+    if use_vad && !speech_repair && !short_utterance(&session_audio) {
         vad.flush();
         let forwarded = forward_segments(
             vad,
@@ -1437,7 +1468,7 @@ fn recognition_worker(
     streaming: Option<OnlineRecognizer>,
     dictionary: SharedDictionary,
     context_terms: SharedContext,
-    polish: PolishOptions,
+    polish: SharedPolish,
     live_preview: bool,
     voiceprint: Option<Voiceprint>,
     emit: SharedEmit,
@@ -1445,13 +1476,14 @@ fn recognition_worker(
     partial_rx: Receiver<PreviewMsg>,
 ) {
     let mut partial_shown = false;
+    let initial_polish = read_polish(&polish);
     let mut stream = match streaming.as_ref().map(|recognizer| {
         open_stream(
             recognizer,
             &dictionary,
             &context_terms,
-            &polish.letter_words,
-            polish.letter_hotwords,
+            &initial_polish.letter_words,
+            initial_polish.letter_hotwords,
         )
     }) {
         Some(Ok(stream)) => Some(stream),
@@ -1468,6 +1500,7 @@ fn recognition_worker(
         // A pending segment or finish always jumps ahead of preview
         // inference: once the capture ends, the finish must not wait behind
         // a preview whose result is about to be cleared anyway.
+        let polish_now = read_polish(&polish);
         match seg_rx.try_recv() {
             Ok(message) => {
                 if !handle_message(
@@ -1475,7 +1508,7 @@ fn recognition_worker(
                     &parts,
                     &dictionary,
                     &context_terms,
-                    &polish,
+                    &polish_now,
                     voiceprint.as_ref(),
                     &emit,
                     &mut partial_shown,
@@ -1500,7 +1533,7 @@ fn recognition_worker(
                 streaming.as_ref(),
                 &dictionary,
                 &context_terms,
-                &polish,
+                &polish_now,
                 live_preview,
                 &emit,
                 &mut partial_shown,
@@ -1531,7 +1564,7 @@ fn recognition_worker(
                             &parts,
                             &dictionary,
                             &context_terms,
-                            &polish,
+                            &polish_now,
                             voiceprint.as_ref(),
                             &emit,
                             &mut partial_shown,
@@ -1549,7 +1582,7 @@ fn recognition_worker(
                     Err(TryRecvError::Empty) => {}
                 }
                 if let Ok(raw) = preview {
-                    let text = polish_text(&dictionary, &polish, &raw, false);
+                    let text = polish_text(&dictionary, &polish_now, &raw, false);
                     if !text.is_empty() {
                         partial_shown = true;
                         emit_event(&emit, Event::Partial(text));
@@ -1569,7 +1602,7 @@ fn recognition_worker(
                     &parts,
                     &dictionary,
                     &context_terms,
-                    &polish,
+                    &polish_now,
                     voiceprint.as_ref(),
                     &emit,
                     &mut partial_shown,

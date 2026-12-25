@@ -1946,6 +1946,11 @@ impl VoiceApp {
             self.reset_session();
         }
         self.check_session_signature();
+        if let Some(session) = &self.session {
+            session.set_polish(local_voice::rewrite::PolishOptions::from_settings(
+                &self.settings,
+            ));
+        }
         local_voice::hotkey::set_word_shortcuts(self.settings.word_shortcuts);
         self.temp_words.expire(Instant::now());
     }

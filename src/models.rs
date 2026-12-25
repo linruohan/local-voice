@@ -1379,16 +1379,10 @@ mod tests {
 
     #[test]
     fn prune_install_cache_drops_unused_hf_zipformer() {
-        let dir = std::env::temp_dir().join(format!(
-            "local-voice-prune-hf-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("local-voice-prune-hf-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let store = Store::new(&dir);
-        let leftover = store
-            .models_dir()
-            .join("hf")
-            .join(UNUSED_HF_REPOS[0]);
+        let leftover = store.models_dir().join("hf").join(UNUSED_HF_REPOS[0]);
         fs::create_dir_all(&leftover).unwrap();
         fs::write(leftover.join("encoder-epoch-99-avg-1.int8.onnx"), b"old").unwrap();
         let keep = store.models_dir().join("hf").join("someone__custom-model");

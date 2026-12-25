@@ -15,7 +15,7 @@ pub struct PolishOptions {
     pub letter_hotwords: bool,
     /// Drop isolated fillers such as `呃，` on the final text only.
     pub remove_fillers: bool,
-    /// Drop a value the speaker explicitly retracts, such as `周三，不对，周四`.
+    /// After an explicit correction, keep the final conclusion compared with the earlier clause.
     pub speech_repair: bool,
 }
 
@@ -243,6 +243,21 @@ mod tests {
         assert_eq!(polish(heard, &dictionary, &options), heard);
         options.speech_repair = true;
         assert_eq!(polish(heard, &dictionary, &options), "订在周四开会");
+        for (input, expected) in [
+            ("预算三百元，哦不对，改为五百元。", "预算500元。"),
+            ("明天十一点，哦不对，改到十点半开会。", "明天10点半开会。"),
+            ("折扣百分之二十，不对，是百分之三十。", "折扣30%。"),
+            ("费用是280.50元，我说错了，是320.60元。", "费用是320.60元。"),
+            ("明天开会不对，后天开会。", "后天开会。"),
+            ("明天开会，不对，明天9点开会。", "明天9点开会。"),
+            ("明天开会，不对，明天九点开会。", "明天9点开会。"),
+            ("明天吃饭，不对，明天下雨。", "明天下雨。"),
+            ("明天去超市，不对，明天去商店。", "明天去商店。"),
+            ("明天吃饭，说错了，明天下雨。", "明天下雨。"),
+            ("明天去超市，我是说，明天去商店。", "明天去商店。"),
+        ] {
+            assert_eq!(polish(input, &dictionary, &options), expected, "{input}");
+        }
     }
 
     #[test]
