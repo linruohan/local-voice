@@ -155,6 +155,9 @@ pub fn replaced_span(before: &str, after: &str, spoken: &str) -> Option<String> 
     if spoken.is_empty() || before == after {
         return None;
     }
+    if before.matches(spoken).count() != 1 {
+        return None;
+    }
     let at = before.rfind(spoken)?;
     let prefix = &before[..at];
     let suffix = &before[at + spoken.len()..];
@@ -172,6 +175,34 @@ pub fn replaced_span(before: &str, after: &str, spoken: &str) -> Option<String> 
         return None;
     }
     Some(mid.to_string())
+}
+
+/// Wait until the same field edit is seen twice, at least 500 ms apart.
+#[derive(Debug, Default)]
+pub struct StableEdit {
+    candidate: String,
+    since: Option<std::time::Instant>,
+}
+
+impl StableEdit {
+    pub fn ready(&mut self, original: &str, observed: &str, now: std::time::Instant) -> bool {
+        if observed == original || observed.is_empty() {
+            self.candidate.clear();
+            self.since = None;
+            false
+        } else if self.candidate != observed {
+            self.candidate = observed.to_string();
+            self.since = Some(now);
+            false
+        } else if self.since.is_some_and(|start| {
+            now.saturating_duration_since(start) >= std::time::Duration::from_millis(500)
+        }) {
+            self.since = None;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 pub fn ascii_terms(terms: &[String], limit: usize) -> Vec<String> {
@@ -705,6 +736,24 @@ mod tests {
         assert!(nearby.contains("秦海洋"));
         let picked = context_terms(&nearby, &["秦海洋".to_string(), "Redis".to_string()], 8);
         assert_eq!(picked, vec!["秦海洋".to_string()]);
+        assert_eq!(
+            replaced_span("请打开剑客模式", "请打开健客模式", "剑客模式").as_deref(),
+            Some("健客模式")
+        );
+        assert!(replaced_span("剑客剑客", "健客剑客", "剑客").is_none());
+        let mut stable = StableEdit::default();
+        let start = std::time::Instant::now();
+        assert!(!stable.ready("原稿", "中间态", start));
+        assert!(!stable.ready(
+            "原稿",
+            "中间态",
+            start + std::time::Duration::from_millis(200)
+        ));
+        assert!(stable.ready(
+            "原稿",
+            "中间态",
+            start + std::time::Duration::from_millis(500)
+        ));
         let ranked = context_terms(
             "先说 Redis，再说一遍秦海洋",
             &["Redis".to_string(), "秦海洋".to_string()],

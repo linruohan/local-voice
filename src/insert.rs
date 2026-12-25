@@ -91,6 +91,30 @@ pub fn foreground_id() -> isize {
     platform::foreground_id()
 }
 
+/// Focused control inside the foreground window. `0` means the query failed.
+pub fn focused_control() -> isize {
+    platform::focused_control()
+}
+
+/// Top-level window and focused control captured together.
+pub fn capture_target() -> (isize, isize) {
+    (foreground_id(), focused_control())
+}
+
+/// True only when both handles were readable and still match the live focus.
+pub fn target_still_focused(window: isize, control: isize) -> bool {
+    target_matches(window, control, foreground_id(), focused_control())
+}
+
+fn target_matches(window: isize, control: isize, now_window: isize, now_control: isize) -> bool {
+    window != 0
+        && control != 0
+        && now_window != 0
+        && now_control != 0
+        && now_window == window
+        && now_control == control
+}
+
 /// Whether this process runs with administrator rights.
 pub fn is_elevated() -> bool {
     platform::is_elevated()
@@ -124,7 +148,8 @@ mod platform {
     };
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, GetWindowThreadProcessId, SW_SHOWNORMAL,
+        GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, GUITHREADINFO,
+        SW_SHOWNORMAL,
     };
 
     fn token_elevated(process: windows_sys::Win32::Foundation::HANDLE) -> bool {
@@ -288,6 +313,22 @@ mod platform {
     pub fn foreground_id() -> isize {
         unsafe { GetForegroundWindow() as isize }
     }
+
+    pub fn focused_control() -> isize {
+        unsafe {
+            let foreground = GetForegroundWindow();
+            if foreground.is_null() {
+                return 0;
+            }
+            let thread = GetWindowThreadProcessId(foreground, std::ptr::null_mut());
+            let mut info: GUITHREADINFO = std::mem::zeroed();
+            info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+            if GetGUIThreadInfo(thread, &mut info) == 0 || info.hwndFocus.is_null() {
+                return 0;
+            }
+            info.hwndFocus as isize
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -307,6 +348,10 @@ mod platform {
     }
 
     pub fn foreground_id() -> isize {
+        0
+    }
+
+    pub fn focused_control() -> isize {
         0
     }
 
@@ -355,5 +400,16 @@ mod tests {
     fn sanitize_turns_controls_into_spaces() {
         assert_eq!(sanitize_typed("你好\u{0007}世界"), "你好 世界");
         assert_eq!(sanitize_typed("一行\n二行"), "一行\n二行");
+    }
+
+    #[test]
+    fn unread_or_changed_focus_stops_typing() {
+        assert!(target_matches(10, 20, 10, 20));
+        assert!(!target_matches(0, 20, 10, 20));
+        assert!(!target_matches(10, 0, 10, 20));
+        assert!(!target_matches(10, 20, 0, 20));
+        assert!(!target_matches(10, 20, 10, 0));
+        assert!(!target_matches(10, 20, 11, 20));
+        assert!(!target_matches(10, 20, 10, 21));
     }
 }

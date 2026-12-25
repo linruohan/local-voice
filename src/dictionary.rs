@@ -424,7 +424,12 @@ impl Dictionary {
                 }
             }
         }
-        best.map(|(_, wrong, term)| (wrong, term))
+        if let Some((_, wrong, term)) = best {
+            return Some((wrong, term));
+        }
+        crate::phonetic::recall(text, &self.sound_pairs(), 1)
+            .into_iter()
+            .next()
     }
 
     /// Canonical terms plus candidate aliases, for hotwords.
@@ -444,7 +449,30 @@ impl Dictionary {
                 }
             }
         }
+        for word in crate::phonetic::builtin_hotwords() {
+            if word.chars().count() > 1 && !words.iter().any(|known| known == &word) {
+                words.push(word);
+            }
+        }
         words
+    }
+
+    fn sound_pairs(&self) -> Vec<(String, String)> {
+        let mut pairs = crate::phonetic::builtin_pairs();
+        for entry in &self.entries {
+            for alias in entry.variants.iter().chain(entry.aliases.iter()) {
+                let alias = alias.trim();
+                if alias.chars().count() > 1 {
+                    pairs.push((alias.to_string(), entry.term.clone()));
+                }
+            }
+        }
+        for pending in &self.pending {
+            if pending.from.chars().count() > 1 {
+                pairs.push((pending.from.clone(), pending.to.clone()));
+            }
+        }
+        pairs
     }
 
     /// Term that already owns this variant or spelling, if any.
@@ -517,6 +545,11 @@ impl Dictionary {
         for pending in &self.pending {
             if pending.from.eq_ignore_ascii_case(wrong) {
                 push(&mut picked, &pending.to);
+            }
+        }
+        for (alias, term) in self.sound_pairs() {
+            if crate::phonetic::near_sound(wrong, &alias) {
+                push(&mut picked, &term);
             }
         }
         let mut nearby_terms: Vec<&Entry> = self
@@ -1541,6 +1574,12 @@ mod tests {
             dictionary.suggest("秦海阳", "前文提到秦海洋", 5),
             vec!["秦海洋".to_string()]
         );
+        assert!(dictionary.add_alias("Redis", "瑞迪斯"));
+        assert_eq!(dictionary.correct("请打开瑞迪思"), "请打开瑞迪思");
+        assert!(dictionary
+            .suggest("瑞迪思", "", 5)
+            .iter()
+            .any(|term| term == "Redis"));
         assert!(dictionary
             .hotword_terms()
             .iter()

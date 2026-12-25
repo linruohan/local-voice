@@ -2,6 +2,7 @@
 
 use crate::dictionary::Dictionary;
 use crate::letters;
+use crate::literal;
 use crate::numbers;
 use crate::repair;
 
@@ -17,6 +18,8 @@ pub struct PolishOptions {
     pub remove_fillers: bool,
     /// After an explicit correction, keep the final conclusion compared with the earlier clause.
     pub speech_repair: bool,
+    /// Exact replacements applied after dictionary correction.
+    pub literals: Vec<(String, String)>,
 }
 
 impl Default for PolishOptions {
@@ -30,6 +33,7 @@ impl Default for PolishOptions {
             letter_hotwords: true,
             remove_fillers: false,
             speech_repair: false,
+            literals: Vec::new(),
         }
     }
 }
@@ -45,7 +49,15 @@ impl PolishOptions {
             letter_hotwords: settings.letter_hotwords,
             remove_fillers: settings.remove_fillers,
             speech_repair: settings.speech_repair,
+            literals: Vec::new(),
         }
+    }
+
+    pub fn load(home: &std::path::Path, settings: &crate::config::Settings) -> Self {
+        let mut options = Self::from_settings(settings);
+        options.literals =
+            crate::literal::LiteralBook::load(&crate::literal::LiteralBook::path_in(home)).pairs();
+        options
     }
 }
 
@@ -88,6 +100,7 @@ fn polish_stage(
         _ => text = numbers::to_arabic(&text, true),
     }
     text = dictionary.correct(&text);
+    text = literal::apply(&text, &options.literals);
     let mut text = tidy(&text);
     if final_text && options.remove_fillers {
         text = remove_isolated_fillers(&text);
@@ -194,6 +207,17 @@ mod tests {
                 &options
             ),
             "今天天气不错，我们下午3点开会，记得带上 HTML"
+        );
+    }
+
+    #[test]
+    fn literal_rules_run_after_dictionary_correction() {
+        let dictionary = Dictionary::default();
+        let mut options = PolishOptions::default();
+        options.literals = vec![("本地语音".to_string(), "local-voice".to_string())];
+        assert_eq!(
+            polish("打开本地语音", &dictionary, &options),
+            "打开local-voice"
         );
     }
 

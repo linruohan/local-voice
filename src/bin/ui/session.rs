@@ -12,7 +12,7 @@ impl VoiceApp {
         let thresholds = self.settings.gate_thresholds();
         let thresholds = format!("{}/{}", thresholds.threshold, thresholds.continue_threshold);
         format!(
-            "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+            "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
             self.settings.device_name().unwrap_or_default(),
             self.settings.language_hint().unwrap_or_default(),
             self.settings.threads,
@@ -37,6 +37,7 @@ impl VoiceApp {
             self.settings.short_hold_ms,
             self.settings.tail_grace_ms,
             self.settings.asr_mode,
+            self.settings.long_dictation,
         )
     }
 
@@ -67,8 +68,10 @@ impl VoiceApp {
             dictionary: Arc::new(RwLock::new(self.dictionary.clone())),
             use_vad: self.settings.use_vad,
             live_preview: self.settings.live_preview,
-            polish: local_voice::rewrite::PolishOptions::from_settings(&self.settings),
-            auto_stop_silence_ms: if self.settings.trigger_mode == "toggle" {
+            polish: self.polish_options(),
+            auto_stop_silence_ms: if self.settings.long_dictation {
+                0
+            } else if self.settings.trigger_mode == "toggle" {
                 self.settings.toggle_silence_ms
             } else {
                 0
@@ -79,6 +82,7 @@ impl VoiceApp {
             short_hold_ms: self.settings.short_hold_ms,
             tail_grace_ms: self.settings.tail_grace_ms,
             streaming: self.settings.streaming(),
+            long_dictation: self.settings.long_dictation,
         }
     }
 
@@ -214,10 +218,21 @@ impl VoiceApp {
         self.watch_arm = None;
         self.discard_result = false;
         session.press();
-        self.type_focus = local_voice::insert::foreground_id();
+        let (window, control) = local_voice::insert::capture_target();
+        self.type_focus = window;
+        self.type_control = control;
+        self.type_target
+            .0
+            .store(window, std::sync::atomic::Ordering::Relaxed);
+        self.type_target
+            .1
+            .store(control, std::sync::atomic::Ordering::Relaxed);
         self.live_draft.reset();
         let _ = local_voice::hotkey::take_user_activity();
-        if self.redo_mode || self.snippet_mode {
+        if window == 0 || control == 0 {
+            self.live_type_ok = false;
+            self.status = "焦点读不到，停止上屏".to_string();
+        } else if self.redo_mode || self.snippet_mode {
             self.live_type_ok = false;
         } else {
             self.live_type_ok = true;
@@ -225,15 +240,17 @@ impl VoiceApp {
         }
         self.recording = true;
         self.show_indicator = self.settings.recording_indicator;
-        self.status = if self.redo_mode {
-            "正在重说上一段…".to_string()
-        } else if self.snippet_mode {
-            "请说模板口令…".to_string()
-        } else if self.ready {
-            "正在听…".to_string()
-        } else {
-            "正在听，同时加载模型…".to_string()
-        };
+        if self.live_type_ok || self.redo_mode || self.snippet_mode {
+            self.status = if self.redo_mode {
+                "正在重说上一段…".to_string()
+            } else if self.snippet_mode {
+                "请说模板口令…".to_string()
+            } else if self.ready {
+                "正在听…".to_string()
+            } else {
+                "正在听，同时加载模型…".to_string()
+            };
+        }
     }
 
     pub(super) fn press_redo(&mut self) {
@@ -241,7 +258,7 @@ impl VoiceApp {
             self.status = "还没有可重说的上一段".to_string();
             return;
         }
-        if self.type_focus != 0 && local_voice::insert::foreground_id() != self.type_focus {
+        if !local_voice::insert::target_still_focused(self.type_focus, self.type_control) {
             self.status = "焦点已离开，保留上一段".to_string();
             return;
         }

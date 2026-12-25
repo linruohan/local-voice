@@ -235,6 +235,18 @@ impl VoiceApp {
                             self.reset_hotkey();
                         }
                     });
+                ui.field("长篇听写")
+                    .description(
+                        "按一次开始、再按一次结束。说话停顿时内部切段，原始音频保持完整，中途不提前定稿",
+                    )
+                    .children(|ui| {
+                        if ui
+                            .switch(&mut self.settings.long_dictation, "按停顿切段")
+                            .changed()
+                        {
+                            self.mark_settings_dirty();
+                        }
+                    });
                 ui.field("按键").children(|ui| {
                     ui.row().gap(8).w_fill().children(|ui| {
                         ui.text(
@@ -503,7 +515,9 @@ impl VoiceApp {
                 .hotkey_name
                 .clone()
                 .unwrap_or_else(|| self.settings.hold_key.clone());
-            let mode = if self.settings.trigger_mode == "toggle" {
+            let mode = if self.settings.long_dictation {
+                "长篇听写"
+            } else if self.settings.trigger_mode == "toggle" {
                 "按一下开关"
             } else {
                 "按住说话"
@@ -715,7 +729,7 @@ impl VoiceApp {
                     let polished = local_voice::rewrite::polish(
                         &self.trial_text,
                         &self.dictionary,
-                        &local_voice::rewrite::PolishOptions::from_settings(&self.settings),
+                        &self.polish_options(),
                     );
                     self.trial_result = local_voice::rewrite::finish_sentence(
                         &polished,
@@ -727,6 +741,49 @@ impl VoiceApp {
             if !self.trial_result.is_empty() {
                 ui.text(&self.trial_result);
                 ui.text(format!("词库命中 {} 处", self.trial_hits)).muted();
+            }
+
+            ui.separator();
+            ui.text("文本替换").muted();
+            ui.text("固定说法按原文精确替换，不进入词库学习。近音写法只出现在建议和热词里，不会自动改字。")
+                .muted();
+            ui.row().gap(8).w_fill().children(|ui| {
+                ui.text_input(&mut self.new_literal_from)
+                    .placeholder("原文，如 本地语音");
+                ui.text_input(&mut self.new_literal_to)
+                    .placeholder("换成，如 local-voice");
+                if ui.button("添加替换").clicked() {
+                    if self
+                        .literals
+                        .add(&self.new_literal_from, &self.new_literal_to)
+                    {
+                        self.new_literal_from.clear();
+                        self.new_literal_to.clear();
+                        self.save_literals();
+                        self.status = "已保存文本替换".to_string();
+                    } else {
+                        self.status = "原文不能为空，也不能含换行".to_string();
+                    }
+                }
+            });
+            if self.literals.rules.is_empty() {
+                ui.text("还没有文本替换").muted();
+            } else {
+                let mut remove: Option<String> = None;
+                for rule in &self.literals.rules {
+                    ui.row().gap(8).w_fill().children(|ui| {
+                        ui.text(&rule.from);
+                        ui.text(&rule.to).muted();
+                        ui.spacer();
+                        if ui.button("删除").small().clicked() {
+                            remove = Some(rule.from.clone());
+                        }
+                    });
+                }
+                if let Some(from) = remove {
+                    self.literals.remove(&from);
+                    self.save_literals();
+                }
             }
 
             ui.row().gap(8).children(|ui| {

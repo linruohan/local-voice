@@ -97,6 +97,7 @@ struct FieldWatch {
     hwnd: isize,
     before: String,
     spoken: String,
+    stable: local_voice::field::StableEdit,
 }
 
 #[derive(Clone)]
@@ -171,6 +172,11 @@ struct VoiceApp {
     type_tx: Option<mpsc::Sender<TypeCmd>>,
     type_rx: Option<Receiver<Result<(), String>>>,
     type_focus: isize,
+    type_control: isize,
+    type_target: Arc<(
+        std::sync::atomic::AtomicIsize,
+        std::sync::atomic::AtomicIsize,
+    )>,
     live_type_ok: bool,
     live_draft: local_voice::stability::Draft,
     instance: Option<SingleInstance>,
@@ -212,6 +218,9 @@ struct VoiceApp {
     session_signature: String,
     last_activity: Instant,
     snippets: local_voice::snippets::SnippetBook,
+    literals: local_voice::literal::LiteralBook,
+    new_literal_from: String,
+    new_literal_to: String,
     new_trigger: String,
     new_body: String,
     trial_text: String,
@@ -234,6 +243,7 @@ struct VoiceApp {
     settings_stamp: Option<(u64, u64)>,
     dictionary_stamp: Option<(u64, u64)>,
     snippets_stamp: Option<(u64, u64)>,
+    literals_stamp: Option<(u64, u64)>,
     temp_words: local_voice::words::TempWords,
     discard_result: bool,
     tray_mode: Option<String>,
@@ -248,6 +258,9 @@ impl VoiceApp {
             Dictionary::load_reporting(&Dictionary::path_in(&home));
         let snippets = local_voice::snippets::SnippetBook::load(
             &local_voice::snippets::SnippetBook::path_in(&home),
+        );
+        let literals = local_voice::literal::LiteralBook::load(
+            &local_voice::literal::LiteralBook::path_in(&home),
         );
         let lib_dir = resolve_lib_dir(None).ok();
         // The sherpa version is reported by the session once the engine has
@@ -289,6 +302,11 @@ impl VoiceApp {
             type_tx: None,
             type_rx: None,
             type_focus: 0,
+            type_control: 0,
+            type_target: Arc::new((
+                std::sync::atomic::AtomicIsize::new(0),
+                std::sync::atomic::AtomicIsize::new(0),
+            )),
             live_type_ok: true,
             live_draft: local_voice::stability::Draft::default(),
             instance,
@@ -333,6 +351,9 @@ impl VoiceApp {
             session_signature: String::new(),
             last_activity: Instant::now(),
             snippets,
+            literals,
+            new_literal_from: String::new(),
+            new_literal_to: String::new(),
             new_trigger: String::new(),
             new_body: String::new(),
             trial_text: String::new(),
@@ -355,6 +376,7 @@ impl VoiceApp {
             settings_stamp: None,
             dictionary_stamp: None,
             snippets_stamp: None,
+            literals_stamp: None,
             temp_words: local_voice::words::TempWords::default(),
             discard_result: false,
             tray_mode: None,
@@ -671,7 +693,9 @@ impl VoiceApp {
                             self.status =
                                 "目标窗口以管理员身份运行，请在托盘菜单选择「以管理员身份重启」"
                                     .to_string();
-                        } else if self.live_type_ok {
+                        } else if self.live_type_ok
+                            && insert::target_still_focused(self.type_focus, self.type_control)
+                        {
                             self.enqueue_type(TypeCmd::Commit(committed.clone()));
                             self.last_typed = committed.clone();
                             self.last_field = local_voice::field::snapshot_focus()
@@ -685,6 +709,9 @@ impl VoiceApp {
                             if let Some((wrong, right)) = &self.post_final_hint {
                                 self.status = format!("定稿里有「{wrong}」，可改成 {right}");
                             }
+                        } else if self.live_type_ok {
+                            self.live_type_ok = false;
+                            self.status = "焦点已离开或读不到，停止上屏".to_string();
                         }
                     } else if self.mic_source && self.settings.type_at_cursor {
                         self.enqueue_type(TypeCmd::Commit(String::new()));
@@ -1210,7 +1237,7 @@ impl App for VoiceApp {
             while let Ok(event) = receiver.try_recv() {
                 held.push(event);
             }
-            let toggling = self.settings.trigger_mode == "toggle";
+            let toggling = self.settings.toggle_like();
             for event in held {
                 match event {
                     HoldEvent::Down => {
@@ -1420,7 +1447,7 @@ impl VoiceApp {
         if self.last_typed.is_empty() {
             return false;
         }
-        if self.type_focus != 0 && insert::foreground_id() != self.type_focus {
+        if !insert::target_still_focused(self.type_focus, self.type_control) {
             return false;
         }
         if local_voice::hotkey::take_user_activity() {
@@ -1592,8 +1619,8 @@ impl VoiceApp {
     fn schedule_field_watch(&self) {
         let waker = self.waker.clone();
         std::thread::spawn(move || {
-            for _ in 0..32 {
-                std::thread::sleep(Duration::from_millis(400));
+            for _ in 0..70 {
+                std::thread::sleep(Duration::from_millis(200));
                 if let Some(waker) = &waker {
                     waker.wake();
                 }
@@ -1612,12 +1639,13 @@ impl VoiceApp {
                             hwnd,
                             before,
                             spoken,
+                            stable: local_voice::field::StableEdit::default(),
                         });
                     }
                 }
             }
         }
-        let Some(watch) = self.field_watch.as_ref() else {
+        let Some(watch) = self.field_watch.as_mut() else {
             return;
         };
         if Instant::now() >= watch.until {
@@ -1628,15 +1656,16 @@ impl VoiceApp {
             self.field_watch = None;
             return;
         };
-        if after == watch.before {
+        if !watch.stable.ready(&watch.before, &after, Instant::now()) {
             return;
         }
         let spoken = watch.spoken.clone();
         let before = watch.before.clone();
-        self.field_watch = None;
         let Some(edited) = local_voice::field::replaced_span(&before, &after, &spoken) else {
+            watch.stable = local_voice::field::StableEdit::default();
             return;
         };
+        self.field_watch = None;
         if !self.dictionary.auto_learn {
             return;
         }
@@ -1704,6 +1733,7 @@ impl VoiceApp {
         self.settings_stamp = file_stamp(&settings_path(&self.home));
         self.dictionary_stamp = file_stamp(&Dictionary::path_in(&self.home));
         self.snippets_stamp = file_stamp(&local_voice::snippets::SnippetBook::path_in(&self.home));
+        self.literals_stamp = file_stamp(&local_voice::literal::LiteralBook::path_in(&self.home));
     }
 
     fn poll_external_files(&mut self) {
@@ -1744,6 +1774,36 @@ impl VoiceApp {
             self.snippets = local_voice::snippets::SnippetBook::load(&snippets_path);
             self.snippets_stamp = snippets_stamp;
         }
+        let literals_path = local_voice::literal::LiteralBook::path_in(&self.home);
+        let literals_stamp = file_stamp(&literals_path);
+        if literals_stamp != self.literals_stamp {
+            self.literals = local_voice::literal::LiteralBook::load(&literals_path);
+            self.literals_stamp = literals_stamp;
+            if let Some(session) = &self.session {
+                session.set_polish(self.polish_options());
+            }
+        }
+    }
+
+    fn polish_options(&self) -> local_voice::rewrite::PolishOptions {
+        let mut options = local_voice::rewrite::PolishOptions::from_settings(&self.settings);
+        options.literals = self.literals.pairs();
+        options
+    }
+
+    fn save_literals(&mut self) {
+        if let Err(error) = self
+            .literals
+            .save(&local_voice::literal::LiteralBook::path_in(&self.home))
+        {
+            self.status = format!("文本替换保存失败：{error}");
+        } else {
+            self.literals_stamp =
+                file_stamp(&local_voice::literal::LiteralBook::path_in(&self.home));
+            if let Some(session) = &self.session {
+                session.set_polish(self.polish_options());
+            }
+        }
     }
 
     fn save_snippets(&mut self) {
@@ -1763,9 +1823,13 @@ impl VoiceApp {
             self.live_type_ok = false;
             return;
         }
-        if self.type_focus != 0 && insert::foreground_id() != self.type_focus {
+        if !insert::target_still_focused(self.type_focus, self.type_control) {
             self.live_type_ok = false;
-            self.status = "焦点已离开，停止改写已上屏的草稿".to_string();
+            self.status = if self.type_focus == 0 || self.type_control == 0 {
+                "焦点读不到，停止上屏".to_string()
+            } else {
+                "焦点已离开，停止改写已上屏的草稿".to_string()
+            };
             return;
         }
         self.enqueue_type(TypeCmd::Live(text.to_string()));
@@ -1776,6 +1840,7 @@ impl VoiceApp {
             let (text_tx, text_rx) = mpsc::channel::<TypeCmd>();
             let (result_tx, result_rx) = mpsc::channel();
             let waker = self.waker.clone();
+            let target = Arc::clone(&self.type_target);
             std::thread::spawn(move || {
                 let mut typed = String::new();
                 while let Ok(command) = text_rx.recv() {
@@ -1785,22 +1850,26 @@ impl VoiceApp {
                             Ok(())
                         }
                         TypeCmd::Live(text) => {
-                            let outcome = insert::replace_typed(&typed, &text)
-                                .map_err(|error| format!("{error:#}"));
+                            let outcome =
+                                type_if_focused(&target, || insert::replace_typed(&typed, &text))
+                                    .map_err(|error| format!("{error:#}"));
                             if outcome.is_ok() {
                                 typed = text;
                             }
                             outcome
                         }
                         TypeCmd::Commit(text) => {
-                            let outcome = insert::replace_typed(&typed, &text)
-                                .map_err(|error| format!("{error:#}"));
+                            let outcome =
+                                type_if_focused(&target, || insert::replace_typed(&typed, &text))
+                                    .map_err(|error| format!("{error:#}"));
                             typed.clear();
                             outcome
                         }
                         TypeCmd::Replace { previous, next } => {
-                            let outcome = insert::replace_typed(&previous, &next)
-                                .map_err(|error| format!("{error:#}"));
+                            let outcome = type_if_focused(&target, || {
+                                insert::replace_typed(&previous, &next)
+                            })
+                            .map_err(|error| format!("{error:#}"));
                             typed.clear();
                             outcome
                         }
@@ -1947,9 +2016,7 @@ impl VoiceApp {
         }
         self.check_session_signature();
         if let Some(session) = &self.session {
-            session.set_polish(local_voice::rewrite::PolishOptions::from_settings(
-                &self.settings,
-            ));
+            session.set_polish(self.polish_options());
         }
         local_voice::hotkey::set_word_shortcuts(self.settings.word_shortcuts);
         self.temp_words.expire(Instant::now());
@@ -2057,56 +2124,42 @@ fn default_import_dir() -> String {
 }
 
 fn mic_icon(listening: bool) -> Bitmap {
-    const SIZE: usize = 32;
-    let mut rgba = vec![0u8; SIZE * SIZE * 4];
+    const GLYPH: &[u8] = include_bytes!("assets/mic-icon.png");
+    let source = Bitmap::from_png(GLYPH).expect("mic icon png");
+    let (width, height) = source.size();
     let (red, green, blue) = if listening {
-        (245, 158, 11)
+        (176, 24, 40)
     } else {
-        (235, 240, 245)
+        (122, 14, 28)
     };
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let fx = x as f32;
-            let fy = y as f32;
-            let mut alpha = 0.0f32;
-
-            let capsule = (4.0..=18.0).contains(&fy) && (fx - 15.5).abs() <= 4.0;
-            if capsule {
-                alpha = 1.0;
-            }
-
-            let dx = fx - 15.5;
-            let arc_radius: f32 = 8.0;
-            let inside_arc = dx * dx + (fy - 17.0) * (fy - 17.0) >= (arc_radius - 1.6).powi(2)
-                && dx * dx + (fy - 17.0) * (fy - 17.0) <= (arc_radius + 1.2).powi(2)
-                && fy >= 17.0;
-            if inside_arc {
-                alpha = 1.0;
-            }
-
-            let stem = (fx - 15.5).abs() <= 1.0 && (25.0..=28.0).contains(&fy);
-            let base = (fx - 15.5).abs() <= 5.0 && (28.0..=29.2).contains(&fy);
-            if stem || base {
-                alpha = 1.0;
-            }
-
-            if listening
-                && ((3.0..=5.0).contains(&fx) || (26.0..=28.0).contains(&fx))
-                && (11.0..=20.0).contains(&fy)
-            {
-                alpha = 1.0;
-            }
-
-            if alpha > 0.0 {
-                let index = (y * SIZE + x) * 4;
-                rgba[index] = red;
-                rgba[index + 1] = green;
-                rgba[index + 2] = blue;
-                rgba[index + 3] = (alpha * 255.0) as u8;
-            }
+    let mut rgba = source.rgba().to_vec();
+    for pixel in rgba.chunks_exact_mut(4) {
+        if pixel[3] == 0 {
+            pixel[0] = 0;
+            pixel[1] = 0;
+            pixel[2] = 0;
+            continue;
         }
+        pixel[0] = red;
+        pixel[1] = green;
+        pixel[2] = blue;
     }
-    Bitmap::from_rgba(SIZE as u32, SIZE as u32, rgba).expect("32x32 icon")
+    Bitmap::from_rgba(width, height, rgba).expect("mic icon rgba")
+}
+
+fn type_if_focused(
+    target: &Arc<(
+        std::sync::atomic::AtomicIsize,
+        std::sync::atomic::AtomicIsize,
+    )>,
+    write: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let window = target.0.load(std::sync::atomic::Ordering::Relaxed);
+    let control = target.1.load(std::sync::atomic::Ordering::Relaxed);
+    if !insert::target_still_focused(window, control) {
+        anyhow::bail!("焦点已离开或读不到，已停止上屏");
+    }
+    write()
 }
 
 fn main() -> Result<(), cpui::Error> {
@@ -2151,6 +2204,23 @@ mod tests {
             Setup::new().size(920, 700),
             VoiceApp::new(temp_home(tag), None),
         )
+    }
+
+    #[test]
+    fn tray_and_app_icon_is_ringless_black_red_and_doubled() {
+        let idle = mic_icon(false);
+        let listening = mic_icon(true);
+        assert_eq!(idle.size(), (82, 82));
+        assert_eq!(listening.size(), (82, 82));
+        let rgba = idle.rgba();
+        assert_eq!(&rgba[0..4], &[0, 0, 0, 0]);
+        let center = ((41 * 82 + 41) * 4) as usize;
+        assert!(rgba[center + 3] > 200, "microphone body should stay opaque");
+        assert_eq!(&rgba[center..center + 3], &[122, 14, 28]);
+        let outside = ((4 * 82 + 4) * 4) as usize;
+        assert_eq!(rgba[outside + 3], 0, "circular border should be gone");
+        let live = listening.rgba();
+        assert_eq!(&live[center..center + 3], &[176, 24, 40]);
     }
 
     #[test]
@@ -2312,6 +2382,7 @@ mod tests {
         harness.frame();
         assert!(harness.find(Role::Switch, "按键触发听写").is_some());
         assert!(harness.find(Role::Switch, "输入到光标位置").is_some());
+        assert!(harness.find(Role::Switch, "按停顿切段").is_some());
         harness.app.settings.trigger_mode = "toggle".to_string();
         harness.app.saved = false;
         harness.frame();

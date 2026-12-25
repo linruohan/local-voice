@@ -70,6 +70,8 @@ pub struct Settings {
     pub word_shortcuts: bool,
     /// `streaming` uses X-ASR only. `offline` uses SenseVoice only.
     pub asr_mode: String,
+    /// Manual-end dictation that splits internally on pauses and keeps PCM.
+    pub long_dictation: bool,
 }
 
 impl Default for Settings {
@@ -111,6 +113,7 @@ impl Default for Settings {
             speech_repair: false,
             word_shortcuts: false,
             asr_mode: "streaming".to_string(),
+            long_dictation: false,
         }
     }
 }
@@ -242,6 +245,11 @@ impl Settings {
         self.asr_mode != "offline"
     }
 
+    /// Long dictation uses the same press-to-start, press-to-stop rhythm.
+    pub fn toggle_like(&self) -> bool {
+        self.trigger_mode == "toggle" || self.long_dictation
+    }
+
     pub fn recording_indicator_opacity(&self) -> f32 {
         self.recording_indicator_opacity.clamp(0.30, 1.00)
     }
@@ -294,6 +302,8 @@ mod tests {
         assert!(!settings.word_shortcuts);
         assert_eq!(settings.asr_mode, "streaming");
         assert!(settings.streaming());
+        assert!(!settings.long_dictation);
+        assert!(!settings.toggle_like());
     }
 
     #[test]

@@ -12,7 +12,9 @@ use crate::audio::{StreamResampler, TARGET_RATE};
 use crate::capture::MicInput;
 use crate::dictionary::Dictionary;
 use crate::gate::{self, GateThresholds, Voiceprint};
+use crate::long::LongState;
 use crate::models::Store;
+use crate::pause::Pause;
 use crate::pipeline::{
     default_threads, Engine, EngineOptions, RecognitionParts, SHORT_UTTERANCE_SECONDS,
     VAD_BUFFER_SECONDS,
@@ -38,7 +40,10 @@ const SHORT_TAIL_LIMIT: Duration = Duration::from_millis(800);
 const LONG_TAIL_LIMIT: Duration = Duration::from_millis(160);
 /// Zipformer needs right-context after the last syllable. Feed decoder silence
 /// instead of waiting on the wall clock.
-const DECODER_SILENCE_SECONDS: f32 = 1.2;
+const DECODER_SILENCE_SECONDS: f32 = 2.4;
+const STARTUP_SAMPLES: usize = TARGET_RATE as usize * 1600 / 1000;
+const STARTUP_CHUNK: usize = TARGET_RATE as usize * 30 / 1000;
+const STREAM_CHUNK: usize = TARGET_RATE as usize * 40 / 1000;
 /// VAD segments closer than this still belong to the same speech run, so the
 /// relaxed `continue_threshold` applies to their voiceprint gate.
 const CONTINUE_GAP_SAMPLES: usize = TARGET_RATE as usize / 2;
@@ -97,6 +102,8 @@ pub struct SessionConfig {
     pub tail_grace_ms: u32,
     /// When true, dictation loads X-ASR only. When false, it loads SenseVoice only.
     pub streaming: bool,
+    /// Split internally on pauses, keep the original PCM, and wait for a manual end.
+    pub long_dictation: bool,
 }
 
 impl SessionConfig {
@@ -125,17 +132,21 @@ impl SessionConfig {
             short_hold_ms: 1_500,
             tail_grace_ms: 800,
             streaming: true,
+            long_dictation: false,
         }
     }
 
     pub fn apply_settings(&mut self, settings: &crate::config::Settings) {
-        self.polish = PolishOptions::from_settings(settings);
+        self.polish = PolishOptions::load(&self.home, settings);
         self.hotword_score = settings.hotword_score();
         self.preroll_ms = settings.preroll_ms;
         self.short_hold_ms = settings.short_hold_ms;
         self.tail_grace_ms = settings.tail_grace_ms;
         self.streaming = settings.streaming();
-        self.auto_stop_silence_ms = if settings.trigger_mode == "toggle" {
+        self.long_dictation = settings.long_dictation;
+        self.auto_stop_silence_ms = if settings.long_dictation {
+            0
+        } else if settings.trigger_mode == "toggle" {
             settings.toggle_silence_ms
         } else {
             0
@@ -230,6 +241,61 @@ fn open_stream(
     ))
 }
 
+/// Re-chunk streaming audio so the first 1.6 s is fed in 30 ms blocks.
+struct StreamChunker {
+    pending: Vec<f32>,
+    startup_remaining: usize,
+}
+
+impl StreamChunker {
+    fn new() -> Self {
+        Self {
+            pending: Vec::new(),
+            startup_remaining: STARTUP_SAMPLES,
+        }
+    }
+
+    fn realign(&mut self) {
+        self.startup_remaining = STARTUP_SAMPLES;
+    }
+
+    fn push(&mut self, samples: &[f32]) -> Vec<Vec<f32>> {
+        self.pending.extend_from_slice(samples);
+        let mut blocks = Vec::new();
+        while let Some(block) = self.take_full() {
+            blocks.push(block);
+        }
+        blocks
+    }
+
+    fn take_full(&mut self) -> Option<Vec<f32>> {
+        let size = match self.startup_remaining {
+            STARTUP_SAMPLES => STARTUP_CHUNK,
+            0 => STREAM_CHUNK,
+            remaining => remaining.min(STREAM_CHUNK),
+        };
+        if self.pending.len() < size {
+            return None;
+        }
+        self.startup_remaining = self.startup_remaining.saturating_sub(size);
+        Some(self.pending.drain(..size).collect())
+    }
+
+    fn flush(&mut self) -> Option<Vec<f32>> {
+        if self.pending.is_empty() {
+            None
+        } else {
+            Some(std::mem::take(&mut self.pending))
+        }
+    }
+}
+
+fn send_stream_audio(tx: &Sender<PreviewMsg>, chunker: &mut StreamChunker, samples: &[f32]) {
+    for block in chunker.push(samples) {
+        let _ = tx.send(PreviewMsg::Audio(block));
+    }
+}
+
 /// Preview drafts wait until speech energy shows up in 2 of the last 3
 /// 40 ms windows. Audio still feeds the stream so the final is complete.
 #[derive(Debug, Default)]
@@ -287,17 +353,57 @@ fn drain_stream_audio(partial_rx: &Receiver<PreviewMsg>, stream: &OnlineStream) 
     stream.decode_ready();
 }
 
+fn decode_stream_raw(stream: &OnlineStream, partial_rx: &Receiver<PreviewMsg>) -> String {
+    drain_stream_audio(partial_rx, stream);
+    let silence = vec![0.0f32; (DECODER_SILENCE_SECONDS * TARGET_RATE as f32) as usize];
+    stream.accept(&silence, TARGET_RATE as i32);
+    stream.decode_ready();
+    stream.text().trim().to_string()
+}
+
 fn finalize_stream_text(
     stream: &OnlineStream,
     partial_rx: &Receiver<PreviewMsg>,
     dictionary: &SharedDictionary,
     polish: &PolishOptions,
+    decode: &mut StreamDecode,
 ) -> String {
-    drain_stream_audio(partial_rx, stream);
-    let silence = vec![0.0f32; (DECODER_SILENCE_SECONDS * TARGET_RATE as f32) as usize];
-    stream.accept(&silence, TARGET_RATE as i32);
-    stream.decode_ready();
-    finish_text(dictionary, polish, stream.text().trim())
+    let tail = decode_stream_raw(stream, partial_rx);
+    let raw = decode.long.finish_raw(&tail);
+    if raw == tail {
+        if let Some(text) = decode.pause.take(&tail) {
+            return text;
+        }
+    }
+    finish_text(dictionary, polish, &raw)
+}
+
+struct StreamDecode {
+    last_text: String,
+    last_raw: String,
+    rms: RmsGate,
+    pause: Pause,
+    long: LongState,
+}
+
+impl StreamDecode {
+    fn new(long_dictation: bool) -> Self {
+        Self {
+            last_text: String::new(),
+            last_raw: String::new(),
+            rms: RmsGate::default(),
+            pause: Pause::default(),
+            long: LongState::new(long_dictation),
+        }
+    }
+
+    fn reset_utterance(&mut self) {
+        self.last_text.clear();
+        self.last_raw.clear();
+        self.rms.reset();
+        self.pause.reset();
+        self.long.reset();
+    }
 }
 
 fn finish_text(dictionary: &SharedDictionary, options: &PolishOptions, raw: &str) -> String {
@@ -538,6 +644,7 @@ fn spawn_engine(
     let dictionary = Arc::clone(&config.dictionary);
     let context_terms = Arc::clone(&config.context_terms);
     let live_preview = config.live_preview;
+    let long_dictation = config.long_dictation;
     let emit_thread = Arc::clone(emit);
     let recog = std::thread::Builder::new()
         .name("local-voice-recognize".to_string())
@@ -549,6 +656,7 @@ fn spawn_engine(
                 context_terms,
                 polish,
                 live_preview,
+                long_dictation,
                 voiceprint,
                 emit_thread,
                 seg_rx,
@@ -741,6 +849,7 @@ fn worker(
                         auto_stop_silence_ms: config.auto_stop_silence_ms,
                         short_hold_ms: config.short_hold_ms,
                         tail_grace_ms: config.tail_grace_ms,
+                        long_dictation: config.long_dictation,
                     });
                     if press_id.load(Ordering::Relaxed) == started_id {
                         recording.store(false, Ordering::Relaxed);
@@ -938,6 +1047,7 @@ struct CaptureArgs<'a> {
     auto_stop_silence_ms: u32,
     short_hold_ms: u32,
     tail_grace_ms: u32,
+    long_dictation: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1006,10 +1116,12 @@ fn capture(args: CaptureArgs<'_>) -> Result<CaptureFollowup> {
         auto_stop_silence_ms,
         short_hold_ms,
         tail_grace_ms,
+        long_dictation,
     } = args;
 
     let mut resampler = StreamResampler::new(mic.sample_rate, TARGET_RATE);
     vad.reset();
+    let mut stream_chunks = StreamChunker::new();
     if streaming {
         let _ = partial_tx.send(PreviewMsg::Reset);
     }
@@ -1101,7 +1213,7 @@ fn capture(args: CaptureArgs<'_>) -> Result<CaptureFollowup> {
             }
 
             if streaming && !chunk.is_empty() {
-                let _ = partial_tx.send(PreviewMsg::Audio(chunk.clone()));
+                send_stream_audio(partial_tx, &mut stream_chunks, &chunk);
             }
 
             if speaking {
@@ -1113,7 +1225,7 @@ fn capture(args: CaptureArgs<'_>) -> Result<CaptureFollowup> {
                 partial_buffer.push(&chunk);
             }
 
-            if use_vad && !speech_repair && !short_utterance(&session_audio) {
+            if use_vad && !speech_repair && !long_dictation && !short_utterance(&session_audio) {
                 let forwarded = forward_segments(
                     vad,
                     seg_tx,
@@ -1122,6 +1234,7 @@ fn capture(args: CaptureArgs<'_>) -> Result<CaptureFollowup> {
                     strictness.threshold,
                 )?;
                 if forwarded && streaming {
+                    stream_chunks.realign();
                     let _ = partial_tx.send(PreviewMsg::Reset);
                 }
                 forwarded_any |= forwarded;
@@ -1173,6 +1286,7 @@ fn capture(args: CaptureArgs<'_>) -> Result<CaptureFollowup> {
         cancelled,
         streaming && live_preview,
         partial_tx,
+        &mut stream_chunks,
         hold_started.elapsed(),
         short_hold_ms,
         tail_grace_ms,
@@ -1192,7 +1306,7 @@ fn capture(args: CaptureArgs<'_>) -> Result<CaptureFollowup> {
     // Short utterances (a single word) transcribe far better as one whole
     // clip, with their natural pauses, than as a VAD-trimmed fragment; the
     // whole-session fallback at Finish below handles those directly.
-    if use_vad && !speech_repair && !short_utterance(&session_audio) {
+    if use_vad && !speech_repair && !long_dictation && !short_utterance(&session_audio) {
         vad.flush();
         let forwarded = forward_segments(
             vad,
@@ -1202,9 +1316,15 @@ fn capture(args: CaptureArgs<'_>) -> Result<CaptureFollowup> {
             strictness.threshold,
         )?;
         if forwarded && streaming {
+            stream_chunks.realign();
             let _ = partial_tx.send(PreviewMsg::Reset);
         }
         forwarded_any |= forwarded;
+    }
+    if streaming {
+        if let Some(rest) = stream_chunks.flush() {
+            let _ = partial_tx.send(PreviewMsg::Audio(rest));
+        }
     }
 
     // When no segment was forwarded, fall back to recognizing the whole
@@ -1260,6 +1380,7 @@ fn collect_tail(
     cancelled: &AtomicBool,
     streaming: bool,
     partial_tx: &Sender<PreviewMsg>,
+    stream_chunks: &mut StreamChunker,
     held_for: Duration,
     short_hold_ms: u32,
     tail_grace_ms: u32,
@@ -1327,7 +1448,7 @@ fn collect_tail(
         partial_buffer.push(chunk);
         session_audio.push(chunk);
         if streaming && !chunk.is_empty() {
-            let _ = partial_tx.send(PreviewMsg::Audio(chunk.clone()));
+            send_stream_audio(partial_tx, stream_chunks, chunk);
         }
         if active {
             quiet_ms = 0;
@@ -1352,7 +1473,12 @@ fn collect_tail(
         partial_buffer.push(chunk);
         session_audio.push(chunk);
         if streaming {
-            let _ = partial_tx.send(PreviewMsg::Audio(chunk.clone()));
+            send_stream_audio(partial_tx, stream_chunks, chunk);
+        }
+    }
+    if streaming {
+        if let Some(rest) = stream_chunks.flush() {
+            let _ = partial_tx.send(PreviewMsg::Audio(rest));
         }
     }
 }
@@ -1470,6 +1596,7 @@ fn recognition_worker(
     context_terms: SharedContext,
     polish: SharedPolish,
     live_preview: bool,
+    long_dictation: bool,
     voiceprint: Option<Voiceprint>,
     emit: SharedEmit,
     seg_rx: Receiver<RecogMsg>,
@@ -1493,8 +1620,7 @@ fn recognition_worker(
         }
         None => None,
     };
-    let mut last_stream_text = String::new();
-    let mut rms = RmsGate::default();
+    let mut decode = StreamDecode::new(long_dictation);
 
     loop {
         // A pending segment or finish always jumps ahead of preview
@@ -1515,8 +1641,7 @@ fn recognition_worker(
                     &partial_rx,
                     &mut stream,
                     streaming.as_ref(),
-                    &mut last_stream_text,
-                    &mut rms,
+                    &mut decode,
                 ) {
                     break;
                 }
@@ -1537,8 +1662,7 @@ fn recognition_worker(
                 live_preview,
                 &emit,
                 &mut partial_shown,
-                &mut last_stream_text,
-                &mut rms,
+                &mut decode,
             ) {
                 // Channel closed.
             }
@@ -1571,8 +1695,7 @@ fn recognition_worker(
                             &partial_rx,
                             &mut stream,
                             streaming.as_ref(),
-                            &mut last_stream_text,
-                            &mut rms,
+                            &mut decode,
                         ) {
                             break;
                         }
@@ -1609,8 +1732,7 @@ fn recognition_worker(
                     &partial_rx,
                     &mut stream,
                     streaming.as_ref(),
-                    &mut last_stream_text,
-                    &mut rms,
+                    &mut decode,
                 ) {
                     break;
                 }
@@ -1631,10 +1753,10 @@ fn drain_streaming_preview(
     live_preview: bool,
     emit: &SharedEmit,
     partial_shown: &mut bool,
-    last_stream_text: &mut String,
-    rms: &mut RmsGate,
+    decode: &mut StreamDecode,
 ) -> bool {
     let mut fed = false;
+    let mut heard = Vec::new();
     loop {
         match partial_rx.try_recv() {
             Ok(PreviewMsg::Reset) => {
@@ -1646,18 +1768,20 @@ fn drain_streaming_preview(
                     &polish.letter_words,
                     polish.letter_hotwords,
                 );
-                last_stream_text.clear();
-                rms.reset();
+                decode.reset_utterance();
                 clear_partial(emit, partial_shown);
                 fed = false;
+                heard.clear();
             }
             Ok(PreviewMsg::Audio(chunk)) => {
                 if !chunk.is_empty() {
-                    rms.observe(&chunk);
+                    decode.rms.observe(&chunk);
+                    decode.long.observe(&chunk);
                     if let Some(stream) = stream.as_ref() {
                         stream.accept(&chunk, TARGET_RATE as i32);
                         fed = true;
                     }
+                    heard.extend_from_slice(&chunk);
                 }
             }
             Ok(PreviewMsg::Snapshot(_)) => {}
@@ -1666,17 +1790,36 @@ fn drain_streaming_preview(
         }
     }
     if fed {
-        let Some(stream) = stream.as_ref() else {
+        let Some(current) = stream.as_ref() else {
             return true;
         };
-        stream.decode_ready();
-        let raw = stream.text();
-        let text = polish_text(dictionary, polish, raw.trim(), false);
-        if text != *last_stream_text {
-            *last_stream_text = text.clone();
+        current.decode_ready();
+        let raw = current.text().trim().to_string();
+        let changed = raw != decode.last_raw;
+        decode.pause.observe(&heard, changed, &raw, false, || {
+            finish_text(dictionary, polish, &raw)
+        });
+        decode.last_raw = raw.clone();
+        if decode.long.should_split(&raw) {
+            decode.long.commit(&raw);
+            decode.pause.reset();
+            decode.last_raw.clear();
+            reopen_stream(
+                stream,
+                recognizer,
+                dictionary,
+                context_terms,
+                &polish.letter_words,
+                polish.letter_hotwords,
+            );
+        }
+        let preview_raw = decode.long.finish_raw(&decode.last_raw);
+        let text = polish_text(dictionary, polish, preview_raw.trim(), false);
+        if text != decode.last_text {
+            decode.last_text = text.clone();
             if !live_preview {
                 // Keep decoding so the final still has a complete stream.
-            } else if !rms.allows_preview() {
+            } else if !decode.rms.allows_preview() {
                 // Quiet audio still feeds the decoder; the draft waits for speech.
             } else if text.is_empty() {
                 clear_partial(emit, partial_shown);
@@ -1731,8 +1874,7 @@ fn handle_message(
     partial_rx: &Receiver<PreviewMsg>,
     stream: &mut Option<OnlineStream>,
     recognizer: Option<&OnlineRecognizer>,
-    last_stream_text: &mut String,
-    rms: &mut RmsGate,
+    decode: &mut StreamDecode,
 ) -> bool {
     match message {
         RecogMsg::Segment { samples, threshold } => {
@@ -1749,12 +1891,11 @@ fn handle_message(
                     &polish.letter_words,
                     polish.letter_hotwords,
                 );
-                last_stream_text.clear();
-                rms.reset();
+                decode.reset_utterance();
                 return true;
             }
             let text = if let Some(current) = stream.as_ref() {
-                finalize_stream_text(current, partial_rx, dictionary, polish)
+                finalize_stream_text(current, partial_rx, dictionary, polish, decode)
             } else {
                 match parts.transcribe_buffer(&samples, TARGET_RATE) {
                     Ok(raw) => finish_text(dictionary, polish, &raw),
@@ -1773,8 +1914,7 @@ fn handle_message(
                 &polish.letter_words,
                 polish.letter_hotwords,
             );
-            last_stream_text.clear();
-            rms.reset();
+            decode.reset_utterance();
             if !text.is_empty() {
                 emit_event(emit, Event::Final(text));
             }
@@ -1789,7 +1929,8 @@ fn handle_message(
                 if !gate_allows(parts, voiceprint, gate_threshold, &audio) {
                     emit_event(emit, Event::Status("声纹不匹配，已忽略这段".to_string()));
                 } else if let Some(current) = stream.as_ref() {
-                    let text = finalize_stream_text(current, partial_rx, dictionary, polish);
+                    let text =
+                        finalize_stream_text(current, partial_rx, dictionary, polish, decode);
                     clear_partial(emit, partial_shown);
                     if !text.is_empty() {
                         emit_event(emit, Event::Final(text));
@@ -1809,7 +1950,7 @@ fn handle_message(
                     }
                 }
             } else if let Some(current) = stream.as_ref() {
-                let text = finalize_stream_text(current, partial_rx, dictionary, polish);
+                let text = finalize_stream_text(current, partial_rx, dictionary, polish, decode);
                 if !text.is_empty() {
                     clear_partial(emit, partial_shown);
                     emit_event(emit, Event::Final(text));
@@ -1826,8 +1967,7 @@ fn handle_message(
                 &polish.letter_words,
                 polish.letter_hotwords,
             );
-            last_stream_text.clear();
-            rms.reset();
+            decode.reset_utterance();
             clear_partial(emit, partial_shown);
             let _ = done.send(());
             true
@@ -1842,8 +1982,7 @@ fn handle_message(
                 &polish.letter_words,
                 polish.letter_hotwords,
             );
-            last_stream_text.clear();
-            rms.reset();
+            decode.reset_utterance();
             clear_partial(emit, partial_shown);
             let _ = done.send(());
             true
@@ -1925,5 +2064,26 @@ mod tests {
             preroll,
             (10..20).map(|value| value as f32).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn startup_chunks_begin_with_thirty_milliseconds() {
+        let mut chunker = StreamChunker::new();
+        let first = chunker.push(&vec![0.1; STARTUP_CHUNK]);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].len(), STARTUP_CHUNK);
+        let second = chunker.push(&vec![0.1; STREAM_CHUNK]);
+        assert_eq!(second[0].len(), STREAM_CHUNK);
+        let mut fed = STARTUP_CHUNK + STREAM_CHUNK;
+        while fed + STREAM_CHUNK < STARTUP_SAMPLES {
+            let blocks = chunker.push(&vec![0.1; STREAM_CHUNK]);
+            assert_eq!(blocks[0].len(), STREAM_CHUNK);
+            fed += STREAM_CHUNK;
+        }
+        let align = STARTUP_SAMPLES - fed;
+        let blocks = chunker.push(&vec![0.1; align]);
+        assert_eq!(blocks[0].len(), align);
+        let later = chunker.push(&vec![0.1; STREAM_CHUNK]);
+        assert_eq!(later[0].len(), STREAM_CHUNK);
     }
 }

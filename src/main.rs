@@ -49,6 +49,10 @@ enum Command {
         #[command(subcommand)]
         command: DictCommand,
     },
+    Literal {
+        #[command(subcommand)]
+        command: LiteralCommand,
+    },
     Transcribe {
         wav: PathBuf,
         #[arg(long)]
@@ -91,6 +95,12 @@ enum Command {
     },
     Chunk {
         wav: PathBuf,
+    },
+    Eval {
+        #[arg(long)]
+        file: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -157,6 +167,13 @@ enum DictCommand {
     },
 }
 
+#[derive(Subcommand)]
+enum LiteralCommand {
+    List,
+    Add { from: String, to: String },
+    Remove { from: String },
+}
+
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
@@ -180,6 +197,7 @@ fn run() -> Result<()> {
         Command::Doctor { json } => doctor(&store, cli.lib_dir.as_deref(), json),
         Command::Models { command } => models(&store, command),
         Command::Dict { command } => dict(&home, command),
+        Command::Literal { command } => literal(&home, command),
         Command::Transcribe {
             wav,
             language,
@@ -254,6 +272,7 @@ fn run() -> Result<()> {
             )
         }
         Command::Chunk { wav } => chunk_report(&wav),
+        Command::Eval { file, json } => eval_polish(&home, file.as_deref(), json),
     }
 }
 
@@ -561,6 +580,40 @@ fn load_dictionary(home: &Path) -> Dictionary {
     dictionary
 }
 
+fn literal(home: &Path, command: LiteralCommand) -> Result<()> {
+    let path = local_voice::literal::LiteralBook::path_in(home);
+    let mut book = local_voice::literal::LiteralBook::load(&path);
+    match command {
+        LiteralCommand::List => {
+            if book.rules.is_empty() {
+                println!("no literal replacements ({})", path.display());
+                return Ok(());
+            }
+            for rule in &book.rules {
+                println!("{} -> {}", rule.from, rule.to);
+            }
+            Ok(())
+        }
+        LiteralCommand::Add { from, to } => {
+            if !book.add(&from, &to) {
+                bail!("cannot add literal replacement");
+            }
+            book.save(&path)?;
+            println!("saved {from} -> {to}");
+            Ok(())
+        }
+        LiteralCommand::Remove { from } => {
+            if book.remove(&from) {
+                book.save(&path)?;
+                println!("removed {from}");
+            } else {
+                println!("no replacement named {from}");
+            }
+            Ok(())
+        }
+    }
+}
+
 fn dict(home: &Path, command: DictCommand) -> Result<()> {
     let path = Dictionary::path_in(home);
     let mut dictionary = load_dictionary(home);
@@ -720,7 +773,7 @@ fn transcribe(
 
     let mut report = engine.transcribe(&samples, TARGET_RATE, use_vad, print.as_ref(), limits)?;
     let settings = load_settings(store.home());
-    let polish = local_voice::rewrite::PolishOptions::from_settings(&settings);
+    let polish = local_voice::rewrite::PolishOptions::load(store.home(), &settings);
     for segment in report.segments.iter_mut() {
         segment.text = local_voice::rewrite::polish(&segment.text, &dictionary, &polish);
     }
@@ -818,7 +871,9 @@ fn mic_mode(
     config.models_dir = store.models_dir().to_path_buf();
     let settings = load_settings(store.home());
     config.apply_settings(&settings);
-    if trigger.trim().eq_ignore_ascii_case("toggle") {
+    if settings.long_dictation {
+        config.auto_stop_silence_ms = 0;
+    } else if trigger.trim().eq_ignore_ascii_case("toggle") {
         config.auto_stop_silence_ms = settings.toggle_silence_ms;
     } else {
         config.auto_stop_silence_ms = 0;
@@ -859,9 +914,9 @@ fn mic_mode(
 
     let toggling = match trigger.trim().to_ascii_lowercase().as_str() {
         "toggle" => true,
-        "hold" | "" => false,
+        "hold" | "" => settings.long_dictation,
         other => bail!("unknown trigger mode {other}; use hold or toggle"),
-    };
+    } || settings.long_dictation;
 
     let mut listener = None;
     match spec {
@@ -926,6 +981,46 @@ fn now_millis() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|value| value.as_millis() as u64)
         .unwrap_or(0)
+}
+
+fn eval_polish(home: &Path, file: Option<&Path>, json: bool) -> Result<()> {
+    let settings = load_settings(home);
+    let dictionary = load_dictionary(home);
+    let cases = if let Some(path) = file {
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("无法读取对照文件 {}", path.display()))?;
+        serde_json::from_str(&text).context("对照文件需要是原文/期望句数组")?
+    } else {
+        local_voice::eval::builtin_cases()
+    };
+    let options = if file.is_some() {
+        local_voice::rewrite::PolishOptions::load(home, &settings)
+    } else {
+        let mut options = local_voice::rewrite::PolishOptions::default();
+        options.literals = local_voice::literal::LiteralBook::load(
+            &local_voice::literal::LiteralBook::path_in(home),
+        )
+        .pairs();
+        options
+    };
+    let report = local_voice::eval::run(&cases, &dictionary, &options);
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "{} 句，通过 {}，失败 {}；负例 {}，误改 {}",
+            report.total, report.passed, report.failed, report.negatives, report.false_rewrites
+        );
+        for case in &report.cases {
+            if !case.ok {
+                println!("  {} => {}（期望 {}）", case.raw, case.got, case.expected);
+            }
+        }
+    }
+    if report.failed > 0 {
+        bail!("定稿对照有 {} 句不一致", report.failed);
+    }
+    Ok(())
 }
 
 fn chunk_report(wav: &Path) -> Result<()> {

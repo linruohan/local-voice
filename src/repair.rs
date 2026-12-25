@@ -129,8 +129,7 @@ fn conclude(clause: &str, correction: &str) -> String {
 fn restates(clause: &str, correction: &str) -> bool {
     let prefix = shared_prefix(clause, correction).chars().count();
     let suffix = shared_suffix(clause, correction).chars().count();
-    prefix >= 1
-        || (suffix >= 2 && correction.chars().count() >= clause.chars().count())
+    prefix >= 1 || (suffix >= 2 && correction.chars().count() >= clause.chars().count())
 }
 
 /// Keep the unrevised opening of the earlier clause and put the later
@@ -206,9 +205,7 @@ fn edit_distance(left: &str, right: &str) -> usize {
         curr[0] = i + 1;
         for (j, right_ch) in right.iter().enumerate() {
             let cost = usize::from(left_ch != right_ch);
-            curr[j + 1] = (prev[j + 1] + 1)
-                .min(curr[j] + 1)
-                .min(prev[j] + cost);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
         }
         std::mem::swap(&mut prev, &mut curr);
     }
