@@ -16,6 +16,18 @@ pub struct Entry {
     pub aliases: Vec<String>,
     #[serde(default)]
     pub hits: u64,
+    /// Unix seconds of the latest dictation that used this term. 0 means unused.
+    #[serde(default)]
+    pub last_used: u64,
+    /// Times the user undid or ignored an automatic rewrite of this term.
+    #[serde(default)]
+    pub ignored: u32,
+    /// True when the term was created by silent learning rather than by hand.
+    #[serde(default)]
+    pub auto: bool,
+    /// Unix seconds when an automatic variant last became live. 0 means unknown.
+    #[serde(default)]
+    pub confirmed_at: u64,
 }
 
 /// A correction seen once. It becomes a live variant after a second independent edit.
@@ -42,6 +54,7 @@ struct CompiledCorrections {
     data_version: u64,
     /// Sorted longest pattern first, so the longest variant wins.
     pairs: Vec<CompiledPair>,
+    terms: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -69,9 +82,15 @@ impl CompiledCorrections {
             }
         }
         pairs.sort_by_key(|pair| std::cmp::Reverse(pair.pattern.len()));
+        let terms = entries
+            .iter()
+            .map(|entry| entry.term.clone())
+            .filter(|term| term.chars().count() > 1)
+            .collect();
         Self {
             data_version,
             pairs,
+            terms,
         }
     }
 }
@@ -82,12 +101,15 @@ pub struct Dictionary {
     pub version: u32,
     #[serde(default)]
     pub entries: Vec<Entry>,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub auto_learn: bool,
     #[serde(default = "default_true")]
     pub enabled: bool,
     #[serde(default)]
     pub pending: Vec<Pending>,
+    /// First Han→English name sights. A second same-app sight becomes an alias.
+    #[serde(default)]
+    pub name_evidence: Vec<NameEvidence>,
     /// Bumped on every content mutation so the compiled index can detect
     /// staleness without walking all entries.
     #[serde(skip, default)]
@@ -105,6 +127,7 @@ impl Clone for Dictionary {
             auto_learn: self.auto_learn,
             enabled: self.enabled,
             pending: self.pending.clone(),
+            name_evidence: self.name_evidence.clone(),
             data_version: self.data_version,
             // Each copy compiles against its own content; sharing the index
             // across copies would go stale independently.
@@ -151,13 +174,24 @@ impl Default for Dictionary {
         Self {
             version: 1,
             entries: Vec::new(),
-            auto_learn: true,
+            auto_learn: false,
             enabled: true,
             pending: Vec::new(),
+            name_evidence: Vec::new(),
             data_version: 0,
             compiled: RwLock::new(None),
         }
     }
+}
+
+/// One Han spelling rewritten as an English proper name in a given app.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NameEvidence {
+    pub from: String,
+    pub to: String,
+    pub app: String,
+    #[serde(default)]
+    pub seen_at: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -189,6 +223,7 @@ impl Dictionary {
                 Ok(mut dictionary) => {
                     dictionary.normalize_variants();
                     dictionary.prune_stale_pending();
+                    dictionary.demote_stale_auto_rules();
                     (dictionary, None)
                 }
                 Err(error) => {
@@ -282,13 +317,52 @@ impl Dictionary {
             .is_some_and(|entry| entry.variants.is_empty() && entry.aliases.is_empty())
     }
 
+    /// Undo an auto-learned term or one of its aliases. Hand entries stay put.
+    pub fn undo_auto_term(&mut self, term: &str) -> bool {
+        let term = term.trim();
+        if term.is_empty() {
+            return false;
+        }
+        if self.term(term).is_some_and(|entry| entry.auto) {
+            return self.remove(term);
+        }
+        let Some(index) = self.entries.iter().position(|entry| {
+            entry.auto
+                && entry
+                    .aliases
+                    .iter()
+                    .any(|alias| alias.eq_ignore_ascii_case(term))
+        }) else {
+            return false;
+        };
+        let drop_entry = {
+            let entry = &mut self.entries[index];
+            let before = entry.aliases.len();
+            entry
+                .aliases
+                .retain(|alias| !alias.eq_ignore_ascii_case(term));
+            if entry.aliases.len() == before {
+                return false;
+            }
+            entry.aliases.is_empty() && entry.variants.is_empty()
+        };
+        if drop_entry {
+            let gone = self.entries[index].term.clone();
+            self.entries.remove(index);
+            self.pending.retain(|item| item.to != gone);
+        }
+        self.mark_dirty();
+        true
+    }
+
     /// Canonical spellings offered to the streaming decoder as hotwords.
     pub fn terms(&self) -> Vec<String> {
-        self.entries
-            .iter()
-            .map(|entry| entry.term.clone())
-            .filter(|term| term.chars().count() > 1)
-            .collect()
+        self.compiled_index().terms.clone()
+    }
+
+    /// Terms reused by letter joining on the preview path.
+    pub fn letter_terms(&self) -> Vec<String> {
+        self.terms()
     }
 
     pub fn add_term(&mut self, term: &str) -> bool {
@@ -301,6 +375,10 @@ impl Dictionary {
             variants: Vec::new(),
             aliases: Vec::new(),
             hits: 0,
+            last_used: 0,
+            ignored: 0,
+            auto: false,
+            confirmed_at: 0,
         });
         self.mark_dirty();
         true
@@ -347,6 +425,9 @@ impl Dictionary {
         self.pending.retain(|item| {
             !(item.to.eq_ignore_ascii_case(term) && item.from.eq_ignore_ascii_case(variant.trim()))
         });
+        if entry.auto {
+            entry.confirmed_at = unix_secs();
+        }
         self.mark_dirty();
         true
     }
@@ -434,8 +515,15 @@ impl Dictionary {
 
     /// Canonical terms plus candidate aliases, for hotwords.
     pub fn hotword_terms(&self) -> Vec<String> {
-        let mut words = self.terms();
+        let now = unix_secs();
+        let mut words = Vec::new();
         for entry in &self.entries {
+            if !hotword_live(entry, now) {
+                continue;
+            }
+            if entry.term.chars().count() > 1 {
+                words.push(entry.term.clone());
+            }
             for alias in &entry.aliases {
                 if alias.chars().count() > 1 && !words.iter().any(|word| word == alias) {
                     words.push(alias.clone());
@@ -510,6 +598,42 @@ impl Dictionary {
         self.add_variant(to_term, variant)
     }
 
+    /// Automatic variants unused for 180 days drop back to candidates.
+    pub fn demote_stale_auto_rules(&mut self) {
+        let now = unix_secs();
+        let mut demoted = Vec::new();
+        for entry in &mut self.entries {
+            if !entry.auto || entry.variants.is_empty() {
+                continue;
+            }
+            let active = entry.last_used.max(entry.confirmed_at);
+            if active == 0 || now.saturating_sub(active) <= AUTO_RULE_TTL_SECS {
+                continue;
+            }
+            for variant in entry.variants.drain(..) {
+                demoted.push(Pending {
+                    from: variant,
+                    to: entry.term.clone(),
+                    seen: 1,
+                    seen_at: now,
+                });
+            }
+            entry.confirmed_at = 0;
+        }
+        if demoted.is_empty() {
+            return;
+        }
+        for item in demoted {
+            if !self.pending.iter().any(|known| {
+                known.from.eq_ignore_ascii_case(&item.from)
+                    && known.to.eq_ignore_ascii_case(&item.to)
+            }) {
+                self.pending.push(item);
+            }
+        }
+        self.mark_dirty();
+    }
+
     /// Drop first-sight corrections that have not been seen again for 30 days.
     pub fn prune_stale_pending(&mut self) {
         let now = unix_secs();
@@ -533,6 +657,9 @@ impl Dictionary {
             picked.push(value.to_string());
         };
         for entry in &self.entries {
+            if entry.ignored >= IGNORE_HOTWORD_LIMIT {
+                continue;
+            }
             let hit = entry
                 .variants
                 .iter()
@@ -549,15 +676,25 @@ impl Dictionary {
         }
         for (alias, term) in self.sound_pairs() {
             if crate::phonetic::near_sound(wrong, &alias) {
+                if self
+                    .term(&term)
+                    .is_some_and(|entry| entry.ignored >= IGNORE_HOTWORD_LIMIT)
+                {
+                    continue;
+                }
                 push(&mut picked, &term);
             }
         }
         let mut nearby_terms: Vec<&Entry> = self
             .entries
             .iter()
-            .filter(|entry| entry.term != wrong && nearby.contains(&entry.term))
+            .filter(|entry| {
+                entry.term != wrong
+                    && nearby.contains(&entry.term)
+                    && entry.ignored < IGNORE_HOTWORD_LIMIT
+            })
             .collect();
-        nearby_terms.sort_by_key(|entry| std::cmp::Reverse(entry.hits));
+        nearby_terms.sort_by_key(|entry| (entry.ignored, std::cmp::Reverse(entry.hits)));
         for entry in nearby_terms {
             push(&mut picked, &entry.term);
             if picked.len() >= limit {
@@ -635,6 +772,7 @@ impl Dictionary {
                 || (entry.term.is_ascii() && folded.contains(&entry.term.to_lowercase()));
             if hit {
                 entry.hits = entry.hits.saturating_add(1);
+                entry.last_used = unix_secs();
                 changed = true;
             }
         }
@@ -665,6 +803,17 @@ impl Dictionary {
         added
     }
 
+    /// Replace terms, variants and aliases with the imported dictionary.
+    /// Learning switches on this dictionary stay as they are.
+    pub fn replace_from(&mut self, other: &Dictionary) -> usize {
+        self.entries = other.entries.clone();
+        self.pending = other.pending.clone();
+        self.name_evidence = other.name_evidence.clone();
+        self.normalize_variants();
+        self.mark_dirty();
+        self.entries.len()
+    }
+
     pub fn remove(&mut self, term: &str) -> bool {
         let before = self.entries.len();
         self.entries.retain(|entry| entry.term != term);
@@ -678,9 +827,11 @@ impl Dictionary {
     }
 
     pub fn clear(&mut self) {
-        let was_empty = self.entries.is_empty() && self.pending.is_empty();
+        let was_empty =
+            self.entries.is_empty() && self.pending.is_empty() && self.name_evidence.is_empty();
         self.entries.clear();
         self.pending.clear();
+        self.name_evidence.clear();
         if !was_empty {
             self.mark_dirty();
         }
@@ -878,6 +1029,9 @@ impl Dictionary {
                             .find(|entry| entry.term == change.to)
                         {
                             entry.hits += 1;
+                            if entry.auto {
+                                entry.confirmed_at = unix_secs();
+                            }
                         }
                         outcome.applied.push(change);
                     }
@@ -899,6 +1053,81 @@ impl Dictionary {
         outcome
     }
 
+    /// First field edit becomes a hotword alias. A later independent edit can
+    /// still promote the pair when it meets the stricter auto-learn rules.
+    pub fn learn_hotword_evidence(&mut self, heard: &str, corrected: &str) -> LearnOutcome {
+        self.learn_hotword_evidence_in(heard, corrected, "")
+    }
+
+    pub fn learn_hotword_evidence_in(
+        &mut self,
+        heard: &str,
+        corrected: &str,
+        app: &str,
+    ) -> LearnOutcome {
+        if let Some((han, latin)) = han_english_name(heard, corrected) {
+            return self.record_name_evidence(&han, &latin, app);
+        }
+        let outcome = self.learn_outcome(heard, corrected);
+        for change in outcome.pending.iter().chain(outcome.applied.iter()) {
+            let created = self.term(&change.to).is_none();
+            if self.add_alias(&change.to, &change.from) && created {
+                if let Some(entry) = self
+                    .entries
+                    .iter_mut()
+                    .find(|entry| entry.term == change.to)
+                {
+                    entry.auto = true;
+                    self.mark_dirty();
+                }
+            }
+        }
+        outcome
+    }
+
+    fn record_name_evidence(&mut self, han: &str, latin: &str, app: &str) -> LearnOutcome {
+        let mut outcome = LearnOutcome::default();
+        let change = Change {
+            from: han.to_string(),
+            to: latin.to_string(),
+        };
+        let app = app.trim();
+        if app.is_empty() {
+            outcome.pending.push(change);
+            return outcome;
+        }
+        let now = unix_secs();
+        self.name_evidence.retain(|item| {
+            item.seen_at == 0 || now.saturating_sub(item.seen_at) <= PENDING_TTL_SECS
+        });
+        if let Some(index) = self.name_evidence.iter().position(|item| {
+            item.from == han
+                && item.to.eq_ignore_ascii_case(latin)
+                && item.app.eq_ignore_ascii_case(app)
+        }) {
+            self.name_evidence.remove(index);
+            let created = self.term(latin).is_none();
+            if self.add_alias(latin, han) && created {
+                if let Some(entry) = self.entries.iter_mut().find(|entry| entry.term == latin) {
+                    entry.auto = true;
+                    self.mark_dirty();
+                }
+            }
+            self.mark_dirty();
+            outcome.pending.push(change);
+            return outcome;
+        }
+        self.name_evidence.push(NameEvidence {
+            from: han.to_string(),
+            to: latin.to_string(),
+            app: app.to_string(),
+            seen_at: now,
+        });
+        self.mark_dirty();
+        outcome.pending.push(change);
+        outcome
+    }
+
     /// If the user turns a confirmed replacement back into the original wording,
     /// drop that variant so a one-off mistake does not keep rewriting later text.
     fn undo_replacement(&mut self, change: &Change) -> bool {
@@ -916,6 +1145,7 @@ impl Dictionary {
         if entry.variants.len() == before {
             return false;
         }
+        entry.ignored = entry.ignored.saturating_add(1);
         if entry.variants.is_empty() {
             let term = entry.term.clone();
             self.entries.retain(|item| item.term != term);
@@ -944,6 +1174,22 @@ fn backup_corrupt(path: &Path) -> PathBuf {
 const LEARN_MAX_CHARS: usize = 1_200;
 /// First-sight corrections expire if they are not seen again.
 const PENDING_TTL_SECS: u64 = 30 * 24 * 60 * 60;
+const AUTO_HOTWORD_TTL_SECS: u64 = 30 * 24 * 60 * 60;
+const AUTO_RULE_TTL_SECS: u64 = 180 * 24 * 60 * 60;
+const IGNORE_HOTWORD_LIMIT: u32 = 3;
+
+fn hotword_live(entry: &Entry, now: u64) -> bool {
+    if entry.ignored >= IGNORE_HOTWORD_LIMIT {
+        return false;
+    }
+    if entry.auto
+        && entry.last_used > 0
+        && now.saturating_sub(entry.last_used) > AUTO_HOTWORD_TTL_SECS
+    {
+        return false;
+    }
+    true
+}
 
 fn unix_secs() -> u64 {
     std::time::SystemTime::now()
@@ -1013,7 +1259,19 @@ fn is_auto_promotable(change: &Change) -> bool {
     if has_particle_edge(from) || has_particle_edge(to) {
         return false;
     }
-    !is_function_word(from) && !is_function_word(to)
+    if is_function_word(from) || is_function_word(to) {
+        return false;
+    }
+    let from_cjk = from.chars().all(is_cjk);
+    let to_cjk = to.chars().all(is_cjk);
+    if from_cjk && to_cjk {
+        let count = from.chars().count();
+        if count != to.chars().count() || !(3..=10).contains(&count) {
+            return false;
+        }
+        return crate::phonetic::near_sound(from, to);
+    }
+    true
 }
 
 fn has_meaning_marker(value: &str) -> bool {
@@ -1150,6 +1408,61 @@ fn is_separator_term(term: &str) -> bool {
 fn is_cjk(value: char) -> bool {
     matches!(value as u32,
         0x3040..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xAC00..=0xD7AF
+    )
+}
+
+/// Isolated Han span rewritten as an English proper name.
+fn han_english_name(original: &str, edited: &str) -> Option<(String, String)> {
+    let original = original.trim();
+    let edited = edited.trim();
+    let prefix = original
+        .chars()
+        .zip(edited.chars())
+        .take_while(|(left, right)| left == right)
+        .count();
+    let left: Vec<char> = original.chars().skip(prefix).collect();
+    let right: Vec<char> = edited.chars().skip(prefix).collect();
+    let tail = left
+        .iter()
+        .rev()
+        .zip(right.iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    if left.len() < tail || right.len() < tail {
+        return None;
+    }
+    let wrong: String = left[..left.len() - tail].iter().collect();
+    let name: String = right[..right.len() - tail].iter().collect();
+    if !(2..=8).contains(&wrong.chars().count())
+        || !wrong.chars().all(is_cjk)
+        || wrong.chars().any(is_name_function_char)
+        || !(3..=18).contains(&name.len())
+        || !name.as_bytes()[0].is_ascii_uppercase()
+        || !name.chars().all(|ch| ch.is_ascii_alphabetic())
+        || original.matches(&wrong).count() != 1
+    {
+        return None;
+    }
+    Some((wrong, name))
+}
+
+fn is_name_function_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '的' | '了'
+            | '是'
+            | '在'
+            | '和'
+            | '与'
+            | '或'
+            | '就'
+            | '都'
+            | '也'
+            | '把'
+            | '被'
+            | '吗'
+            | '呢'
+            | '吧'
     )
 }
 
@@ -1428,6 +1741,69 @@ mod tests {
     }
 
     #[test]
+    fn first_field_edit_records_hotword_alias_only() {
+        let mut dictionary = Dictionary::default();
+        let outcome = dictionary.learn_hotword_evidence("请问秦海阳来了", "请问秦海洋来了");
+        assert!(outcome.applied.is_empty());
+        assert_eq!(dictionary.correct("请问秦海阳来了"), "请问秦海阳来了");
+        assert!(dictionary
+            .hotword_terms()
+            .iter()
+            .any(|term| term == "秦海洋" || term == "秦海阳"));
+        let second = dictionary.learn_hotword_evidence("请问秦海阳来了", "请问秦海洋来了");
+        assert_eq!(second.applied.len(), 1);
+        assert_eq!(dictionary.correct("请问秦海阳来了"), "请问秦海洋来了");
+        assert!(dictionary.undo_auto_term("秦海洋") || dictionary.undo_auto_term("秦海阳"));
+    }
+
+    #[test]
+    fn han_english_name_needs_two_same_app_sights() {
+        let mut dictionary = Dictionary::default();
+        let first =
+            dictionary.learn_hotword_evidence_in("正在用希罗测试", "正在用Hero测试", "notepad.exe");
+        assert!(first.applied.is_empty());
+        assert!(dictionary.term("Hero").is_none());
+        assert_eq!(dictionary.correct("正在用希罗测试"), "正在用希罗测试");
+        let other =
+            dictionary.learn_hotword_evidence_in("正在用希罗测试", "正在用Hero测试", "word.exe");
+        assert!(other.applied.is_empty());
+        assert!(dictionary.term("Hero").is_none());
+        let second =
+            dictionary.learn_hotword_evidence_in("正在用希罗测试", "正在用Hero测试", "notepad.exe");
+        assert!(second.applied.is_empty());
+        assert_eq!(dictionary.correct("正在用希罗测试"), "正在用希罗测试");
+        assert!(dictionary
+            .hotword_terms()
+            .iter()
+            .any(|term| term == "Hero" || term == "希罗"));
+        assert!(dictionary.undo_auto_term("Hero"));
+        assert!(dictionary.term("Hero").is_none());
+    }
+
+    #[test]
+    fn stale_auto_terms_leave_hotword_list() {
+        let mut dictionary = Dictionary::default();
+        dictionary.add_term("旧自动词");
+        if let Some(entry) = dictionary
+            .entries
+            .iter_mut()
+            .find(|entry| entry.term == "旧自动词")
+        {
+            entry.auto = true;
+            entry.last_used = 1;
+        }
+        assert!(!dictionary
+            .hotword_terms()
+            .iter()
+            .any(|term| term == "旧自动词"));
+        dictionary.add_term("手动词");
+        assert!(dictionary
+            .hotword_terms()
+            .iter()
+            .any(|term| term == "手动词"));
+    }
+
+    #[test]
     fn applies_longest_variant_and_respects_word_boundaries() {
         let mut dictionary = Dictionary::default();
         dictionary.add_variant("Kubernetes", "库伯内提斯");
@@ -1497,6 +1873,10 @@ mod tests {
             variants: vec!["杰森.jason".to_string(), "jason,杰森".to_string()],
             aliases: Vec::new(),
             hits: 0,
+            last_used: 0,
+            ignored: 0,
+            auto: false,
+            confirmed_at: 0,
         });
         dictionary.normalize_variants();
         let entry = dictionary.term("json").expect("term");
@@ -1597,6 +1977,22 @@ mod tests {
         assert_eq!(left.correct("杰森"), "JSON");
         assert_eq!(left.correct("杰生"), "JSON");
         assert!(left.term("Redis").is_some());
+        let mut replaced = Dictionary::default();
+        replaced.add_term("旧词");
+        replaced.auto_learn = true;
+        assert_eq!(replaced.replace_from(&right), right.entries.len());
+        assert!(replaced.term("旧词").is_none());
+        assert!(replaced.auto_learn);
+    }
+
+    #[test]
+    fn auto_learn_defaults_off_and_keeps_saved_true() {
+        assert!(!Dictionary::default().auto_learn);
+        let omitted: Dictionary = serde_json::from_str(r#"{"entries":[]}"#).expect("json");
+        assert!(!omitted.auto_learn);
+        let saved: Dictionary =
+            serde_json::from_str(r#"{"auto_learn":true,"entries":[]}"#).expect("json");
+        assert!(saved.auto_learn);
     }
 
     #[test]
@@ -1679,6 +2075,37 @@ mod tests {
         }
         let picked = dictionary.suggest("错词", "附近有 Redis 和 JSON", 2);
         assert_eq!(picked, vec!["JSON".to_string(), "Redis".to_string()]);
+        if let Some(entry) = dictionary
+            .entries
+            .iter_mut()
+            .find(|entry| entry.term == "JSON")
+        {
+            entry.ignored = 3;
+        }
+        let picked = dictionary.suggest("错词", "附近有 Redis 和 JSON", 2);
+        assert_eq!(picked, vec!["Redis".to_string()]);
+    }
+
+    #[test]
+    fn stale_auto_rules_drop_back_to_pending() {
+        let mut dictionary = Dictionary::default();
+        dictionary.add_term("秦海洋");
+        if let Some(entry) = dictionary
+            .entries
+            .iter_mut()
+            .find(|entry| entry.term == "秦海洋")
+        {
+            entry.auto = true;
+            entry.variants.push("秦海阳".to_string());
+            entry.confirmed_at = 1;
+            entry.last_used = 1;
+        }
+        dictionary.demote_stale_auto_rules();
+        assert_eq!(dictionary.correct("请问秦海阳来了"), "请问秦海阳来了");
+        assert!(dictionary
+            .pending
+            .iter()
+            .any(|item| item.from == "秦海阳" && item.to == "秦海洋"));
     }
 
     #[test]

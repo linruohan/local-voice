@@ -1,8 +1,9 @@
 //! Read and, when it is safe, rewrite the focused Windows text field.
 //!
 //! Native Edit and Rich Edit controls expose the whole buffer, caret and
-//! selection. Password boxes are refused before any text is read. Other
-//! controls can still yield a selection through a temporary copy.
+//! selection. Password boxes are refused before any text is read. Password
+//! and read-only native edits also refuse injected typing. Other controls
+//! can still yield a selection through a temporary copy.
 
 use anyhow::Result;
 
@@ -64,6 +65,142 @@ pub fn replace_native_selection(hwnd: isize, start: usize, end: usize, text: &st
     platform::replace_native_selection(hwnd, start, end, text)
 }
 
+/// True when a native edit accepts only one line.
+pub fn is_single_line(hwnd: isize) -> bool {
+    platform::is_single_line(hwnd)
+}
+
+/// True when the control still has an IME composition or result string.
+pub fn ime_composing(hwnd: isize) -> anyhow::Result<bool> {
+    platform::ime_composing(hwnd)
+}
+
+/// Document text expected after replacing `previous` with `next` at `caret`.
+pub fn expected_after_typed(
+    before: &str,
+    caret_utf16: usize,
+    previous: &str,
+    next: &str,
+) -> Option<String> {
+    let units: Vec<u16> = before.encode_utf16().collect();
+    let caret = caret_utf16.min(units.len());
+    let prev: Vec<u16> = previous.encode_utf16().collect();
+    let start = if prev.is_empty() {
+        caret
+    } else {
+        if caret < prev.len() {
+            return None;
+        }
+        let start = caret - prev.len();
+        if units[start..caret] != prev {
+            return None;
+        }
+        start
+    };
+    let mut out = units[..start].to_vec();
+    out.extend(next.encode_utf16());
+    out.extend_from_slice(&units[caret..]);
+    String::from_utf16(&out).ok()
+}
+
+/// Caret UTF-16 offset after replacing `previous` with `next` at `caret`.
+pub fn expected_caret_after_typed(
+    before: &str,
+    caret_utf16: usize,
+    previous: &str,
+    next: &str,
+) -> Option<usize> {
+    expected_after_typed(before, caret_utf16, previous, next)?;
+    let caret = caret_utf16.min(before.encode_utf16().count());
+    let start = caret.saturating_sub(previous.encode_utf16().count());
+    Some(start + next.encode_utf16().count())
+}
+
+/// Retry the post-write native read until the document and caret match, or 300 ms pass.
+pub fn verify_native_write(
+    hwnd: isize,
+    expected: &str,
+    caret_utf16: usize,
+) -> Result<(), &'static str> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
+    loop {
+        match snapshot_hwnd(hwnd) {
+            Some(snapshot)
+                if snapshot.text == expected
+                    && snapshot.sel_start == caret_utf16
+                    && snapshot.sel_end == caret_utf16 =>
+            {
+                return Ok(());
+            }
+            current => {
+                if std::time::Instant::now() >= deadline {
+                    return match current {
+                        Some(_) => Err("上屏结果与预期不一致，已停止上屏"),
+                        None => Err("原文读不到，已停止上屏"),
+                    };
+                }
+                std::thread::sleep(std::time::Duration::from_millis(30));
+            }
+        }
+    }
+}
+
+pub fn snapshot_hwnd(hwnd: isize) -> Option<FieldSnapshot> {
+    platform::snapshot_hwnd(hwnd)
+}
+
+pub fn focused_control() -> Option<isize> {
+    platform::focused_control()
+}
+
+/// Re-read the selection twice within 1.5 s. Focus, process and password state must stay put.
+pub fn confirmed_selected_word(allow_clipboard: bool) -> Result<String, &'static str> {
+    const STALE: &str = "选区已变化或无法确认，未保存";
+    let started = std::time::Instant::now();
+    let Some(hwnd) = focused_control() else {
+        return Err(STALE);
+    };
+    if write_block(hwnd).is_some() {
+        return Err("密码框或只读框不能选词");
+    }
+    let pid = platform::window_process_id(hwnd);
+    let still_valid = || {
+        started.elapsed() < std::time::Duration::from_millis(1_500)
+            && focused_control() == Some(hwnd)
+            && platform::window_process_id(hwnd) == pid
+            && write_block(hwnd).is_none()
+    };
+    let read = || {
+        selected_text_with_clipboard(allow_clipboard)
+            .map(|text| text.trim().to_string())
+            .filter(|text| !text.is_empty())
+    };
+    if !still_valid() {
+        return Err(STALE);
+    }
+    let Some(term) = read() else {
+        return Err("请先选中一个 2–32 字的短词");
+    };
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    if !still_valid() {
+        return Err(STALE);
+    }
+    match read() {
+        Some(again) if again == term && still_valid() => Ok(term),
+        Some(_) => Err(STALE),
+        None => Err(STALE),
+    }
+}
+
+pub fn take_timeout_diag() -> Option<String> {
+    platform::take_timeout_diag()
+}
+
+/// False when the interactive desktop is locked or switched away.
+pub fn input_desktop_available() -> bool {
+    platform::input_desktop_available()
+}
+
 pub fn text_still_contains(hwnd: isize, needle: &str) -> bool {
     platform::text_still_contains(hwnd, needle)
 }
@@ -74,6 +211,24 @@ pub fn focus_window(hwnd: isize) -> bool {
 
 pub fn native_text(hwnd: isize) -> Option<String> {
     platform::native_text(hwnd)
+}
+
+/// Password or read-only native edits must not receive injected typing.
+pub fn write_block(hwnd: isize) -> Option<&'static str> {
+    platform::write_block(hwnd)
+}
+
+pub fn is_native_control(hwnd: isize) -> bool {
+    platform::is_native_control(hwnd)
+}
+
+/// Native documents must still match the last text this session observed.
+pub fn native_document_matches(expected: &str, current: Option<&str>) -> Result<(), &'static str> {
+    match current {
+        Some(text) if text == expected => Ok(()),
+        Some(_) => Err("原文已改动，已停止上屏"),
+        None => Err("原文读不到，已停止上屏"),
+    }
 }
 
 pub fn code_editor_focused() -> bool {
@@ -149,32 +304,67 @@ pub fn titled_names(text: &str) -> Vec<String> {
     names
 }
 
+/// Prefix and suffix lengths plus hashes around the just-typed span.
+#[derive(Debug, Clone)]
+pub struct SpanPrint {
+    prefix_len: usize,
+    suffix_len: usize,
+    prefix_hash: u64,
+    suffix_hash: u64,
+    spoken: String,
+}
+
+impl SpanPrint {
+    pub fn capture(before: &str, spoken: &str) -> Option<Self> {
+        let spoken = spoken.trim();
+        if spoken.is_empty() || before.matches(spoken).count() != 1 {
+            return None;
+        }
+        let at = before.rfind(spoken)?;
+        let prefix = &before[..at];
+        let suffix = &before[at + spoken.len()..];
+        Some(Self {
+            prefix_len: prefix.len(),
+            suffix_len: suffix.len(),
+            prefix_hash: fingerprint(prefix),
+            suffix_hash: fingerprint(suffix),
+            spoken: spoken.to_string(),
+        })
+    }
+
+    pub fn extract(&self, after: &str) -> Option<String> {
+        if after.len() < self.prefix_len + self.suffix_len {
+            return None;
+        }
+        let prefix = after.get(..self.prefix_len)?;
+        let suffix = after.get(after.len() - self.suffix_len..)?;
+        if fingerprint(prefix) != self.prefix_hash || fingerprint(suffix) != self.suffix_hash {
+            return None;
+        }
+        let mid = after.get(self.prefix_len..after.len() - self.suffix_len)?;
+        if mid == self.spoken || mid.trim().is_empty() {
+            return None;
+        }
+        if mid.chars().count() > self.spoken.chars().count() + 24 {
+            return None;
+        }
+        Some(mid.to_string())
+    }
+}
+
+fn fingerprint(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
+}
+
 /// If only the just-typed span changed, return the edited span.
 pub fn replaced_span(before: &str, after: &str, spoken: &str) -> Option<String> {
-    let spoken = spoken.trim();
-    if spoken.is_empty() || before == after {
+    if before == after {
         return None;
     }
-    if before.matches(spoken).count() != 1 {
-        return None;
-    }
-    let at = before.rfind(spoken)?;
-    let prefix = &before[..at];
-    let suffix = &before[at + spoken.len()..];
-    if !after.starts_with(prefix) || !after.ends_with(suffix) {
-        return None;
-    }
-    if after.len() < prefix.len() + suffix.len() {
-        return None;
-    }
-    let mid = &after[prefix.len()..after.len() - suffix.len()];
-    if mid == spoken || mid.trim().is_empty() {
-        return None;
-    }
-    if mid.chars().count() > spoken.chars().count() + 24 {
-        return None;
-    }
-    Some(mid.to_string())
+    SpanPrint::capture(before, spoken)?.extract(after)
 }
 
 /// Wait until the same field edit is seen twice, at least 500 ms apart.
@@ -292,55 +482,146 @@ mod platform {
         GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
     };
     use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
+    use windows_sys::Win32::System::StationsAndDesktops::{
+        CloseDesktop, OpenInputDesktop, DESKTOP_READOBJECTS,
+    };
     use windows_sys::Win32::System::Threading::{
         OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
     };
     use windows_sys::Win32::UI::Controls::{EM_GETSEL, EM_REPLACESEL, EM_SETSEL};
+    use windows_sys::Win32::UI::Input::Ime::{
+        ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, GCS_COMPSTR, GCS_RESULTSTR,
+    };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_CONTROL,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetWindowLongW,
-        GetWindowThreadProcessId, SendMessageW, SetForegroundWindow, GUITHREADINFO, GWL_STYLE,
-        WM_GETTEXT, WM_GETTEXTLENGTH,
+        GetWindowThreadProcessId, IsWindow, SendMessageTimeoutW, SetForegroundWindow,
+        GUITHREADINFO, GWL_STYLE, SMTO_ABORTIFHUNG, SMTO_ERRORONEXIT, WM_GETTEXT, WM_GETTEXTLENGTH,
     };
 
+    const ES_MULTILINE: i32 = 0x0004;
     const ES_PASSWORD: i32 = 0x0020;
+    const ES_READONLY: i32 = 0x0800;
+    const SEND_TIMEOUT_MS: u32 = 75;
+    const READ_RETRY: std::time::Duration = std::time::Duration::from_millis(300);
+    const READ_STEP: std::time::Duration = std::time::Duration::from_millis(30);
 
-    pub fn snapshot_focus() -> Option<FieldSnapshot> {
-        unsafe {
-            let hwnd = focused_hwnd()?;
-            if is_password(hwnd) {
+    unsafe fn send_message(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) -> Option<isize> {
+        let deadline = std::time::Instant::now() + READ_RETRY;
+        loop {
+            let mut result = 0usize;
+            let ok = SendMessageTimeoutW(
+                hwnd,
+                msg,
+                wparam,
+                lparam,
+                SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT,
+                SEND_TIMEOUT_MS,
+                &mut result,
+            );
+            if ok != 0 {
+                return Some(result as isize);
+            }
+            if std::time::Instant::now() >= deadline {
+                note_timeout(hwnd, msg);
                 return None;
             }
-            let native = is_native_edit(hwnd);
-            if !native {
-                return Some(FieldSnapshot {
-                    hwnd: hwnd as isize,
-                    text: String::new(),
-                    sel_start: 0,
-                    sel_end: 0,
-                    native: false,
-                });
-            }
-            let text = window_text(hwnd)?;
-            let mut start = 0u32;
-            let mut end = 0u32;
-            SendMessageW(
-                hwnd,
-                EM_GETSEL,
-                &mut start as *mut u32 as usize,
-                &mut end as *mut u32 as isize,
-            );
-            Some(FieldSnapshot {
-                hwnd: hwnd as isize,
-                text,
-                sel_start: start as usize,
-                sel_end: end as usize,
-                native: true,
-            })
+            std::thread::sleep(READ_STEP);
         }
     }
+
+    pub fn focused_control() -> Option<isize> {
+        unsafe { focused_hwnd().map(|hwnd| hwnd as isize) }
+    }
+
+    pub fn snapshot_focus() -> Option<FieldSnapshot> {
+        unsafe { snapshot_hwnd_raw(focused_hwnd()?) }
+    }
+
+    pub fn snapshot_hwnd(hwnd: isize) -> Option<FieldSnapshot> {
+        unsafe { snapshot_hwnd_raw(hwnd as HWND) }
+    }
+
+    unsafe fn snapshot_hwnd_raw(hwnd: HWND) -> Option<FieldSnapshot> {
+        if hwnd.is_null() || is_password(hwnd) {
+            return None;
+        }
+        let native = is_native_edit(hwnd);
+        if !native {
+            return Some(FieldSnapshot {
+                hwnd: hwnd as isize,
+                text: String::new(),
+                sel_start: 0,
+                sel_end: 0,
+                native: false,
+            });
+        }
+        let text = window_text(hwnd)?;
+        let mut start = 0u32;
+        let mut end = 0u32;
+        send_message(
+            hwnd,
+            EM_GETSEL,
+            &mut start as *mut u32 as usize,
+            &mut end as *mut u32 as isize,
+        )?;
+        Some(FieldSnapshot {
+            hwnd: hwnd as isize,
+            text,
+            sel_start: start as usize,
+            sel_end: end as usize,
+            native: true,
+        })
+    }
+
+    pub fn window_process_id(hwnd: isize) -> u32 {
+        unsafe {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd as HWND, &mut pid);
+            pid
+        }
+    }
+
+    pub fn take_timeout_diag() -> Option<String> {
+        TIMEOUT_DIAG
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+    }
+
+    pub fn input_desktop_available() -> bool {
+        unsafe {
+            let desk = OpenInputDesktop(0, 0, DESKTOP_READOBJECTS);
+            if desk.is_null() {
+                return false;
+            }
+            CloseDesktop(desk);
+            true
+        }
+    }
+
+    fn note_timeout(hwnd: HWND, msg: u32) {
+        let op = match msg {
+            WM_GETTEXTLENGTH => "WM_GETTEXTLENGTH",
+            WM_GETTEXT => "WM_GETTEXT",
+            EM_GETSEL => "EM_GETSEL",
+            EM_SETSEL => "EM_SETSEL",
+            EM_REPLACESEL => "EM_REPLACESEL",
+            _ => "SendMessageTimeout",
+        };
+        let alive = unsafe { IsWindow(hwnd) != 0 };
+        let thread_alive = unsafe { GetWindowThreadProcessId(hwnd, std::ptr::null_mut()) != 0 };
+        let line = format!(
+            "win32 message timeout: op={op} window_alive={alive} target_thread_alive={thread_alive}"
+        );
+        *TIMEOUT_DIAG
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(line);
+    }
+
+    static TIMEOUT_DIAG: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
     pub fn copy_selection(target: isize) -> Option<String> {
         if crate::insert::modifiers_held() {
@@ -516,13 +797,25 @@ mod platform {
     ) -> Result<()> {
         unsafe {
             let hwnd = hwnd as HWND;
-            if hwnd.is_null() || !is_native_edit(hwnd) || is_password(hwnd) {
+            if hwnd.is_null() || !is_native_edit(hwnd) || is_password(hwnd) || is_readonly(hwnd) {
                 bail!("当前输入框不能安全改写选区");
             }
+            match ime_composing(hwnd as isize) {
+                Ok(true) => bail!("输入法还在组字，已停止改写选区"),
+                Ok(false) => {}
+                Err(_) => bail!("无法确认输入法组合状态，已停止改写选区"),
+            }
+            if text.encode_utf16().count() > 4096 {
+                bail!("本次改写文本过长，已停止改写选区");
+            }
             SetForegroundWindow(hwnd);
-            SendMessageW(hwnd, EM_SETSEL, start, end as isize);
+            if send_message(hwnd, EM_SETSEL, start, end as isize).is_none() {
+                bail!("无法选中要改写的文字");
+            }
             let mut wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-            SendMessageW(hwnd, EM_REPLACESEL, 1, wide.as_mut_ptr() as isize);
+            if send_message(hwnd, EM_REPLACESEL, 1, wide.as_mut_ptr() as isize).is_none() {
+                bail!("选区改写没有送达");
+            }
         }
         Ok(())
     }
@@ -553,6 +846,29 @@ mod platform {
                 return None;
             }
             window_text(hwnd)
+        }
+    }
+
+    pub fn write_block(hwnd: isize) -> Option<&'static str> {
+        unsafe {
+            let hwnd = hwnd as HWND;
+            if hwnd.is_null() || !is_native_edit(hwnd) {
+                return None;
+            }
+            if is_password(hwnd) {
+                Some("密码框不会上屏")
+            } else if is_readonly(hwnd) {
+                Some("只读框不会上屏")
+            } else {
+                None
+            }
+        }
+    }
+
+    pub fn is_native_control(hwnd: isize) -> bool {
+        unsafe {
+            let hwnd = hwnd as HWND;
+            !hwnd.is_null() && is_native_edit(hwnd)
         }
     }
 
@@ -601,6 +917,10 @@ mod platform {
         GetWindowLongW(hwnd, GWL_STYLE) & ES_PASSWORD != 0
     }
 
+    unsafe fn is_readonly(hwnd: HWND) -> bool {
+        GetWindowLongW(hwnd, GWL_STYLE) & ES_READONLY != 0
+    }
+
     unsafe fn is_native_edit(hwnd: HWND) -> bool {
         let mut class = [0u16; 64];
         let len = GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32);
@@ -612,16 +932,45 @@ mod platform {
     }
 
     unsafe fn window_text(hwnd: HWND) -> Option<String> {
-        let len = SendMessageW(hwnd, WM_GETTEXTLENGTH, 0, 0);
+        let len = send_message(hwnd, WM_GETTEXTLENGTH, 0, 0)?;
         if len < 0 {
             return None;
         }
         let mut buf = vec![0u16; len as usize + 1];
-        let copied = SendMessageW(hwnd, WM_GETTEXT, buf.len(), buf.as_mut_ptr() as isize);
+        let copied = send_message(hwnd, WM_GETTEXT, buf.len(), buf.as_mut_ptr() as isize)?;
         if copied < 0 {
             return None;
         }
         Some(String::from_utf16_lossy(&buf[..copied as usize]))
+    }
+
+    pub fn is_single_line(hwnd: isize) -> bool {
+        unsafe {
+            let hwnd = hwnd as HWND;
+            !hwnd.is_null()
+                && is_native_edit(hwnd)
+                && GetWindowLongW(hwnd, GWL_STYLE) & ES_MULTILINE == 0
+        }
+    }
+
+    pub fn ime_composing(hwnd: isize) -> anyhow::Result<bool> {
+        if hwnd == 0 {
+            return Ok(false);
+        }
+        unsafe {
+            let context = ImmGetContext(hwnd as _);
+            if context.is_null() {
+                return Ok(false);
+            }
+            let composition =
+                ImmGetCompositionStringW(context, GCS_COMPSTR, std::ptr::null_mut(), 0);
+            let result = ImmGetCompositionStringW(context, GCS_RESULTSTR, std::ptr::null_mut(), 0);
+            let released = ImmReleaseContext(hwnd as _, context);
+            if composition < -1 || result < -1 || released == 0 {
+                anyhow::bail!("无法确认输入法组合状态，已停止上屏");
+            }
+            Ok(composition > 0 || result > 0)
+        }
     }
 
     fn clipboard_text() -> Option<String> {
@@ -690,8 +1039,28 @@ mod platform {
     use super::FieldSnapshot;
     use anyhow::{bail, Result};
 
+    pub fn focused_control() -> Option<isize> {
+        None
+    }
+
     pub fn snapshot_focus() -> Option<FieldSnapshot> {
         None
+    }
+
+    pub fn snapshot_hwnd(_hwnd: isize) -> Option<FieldSnapshot> {
+        None
+    }
+
+    pub fn window_process_id(_hwnd: isize) -> u32 {
+        0
+    }
+
+    pub fn take_timeout_diag() -> Option<String> {
+        None
+    }
+
+    pub fn input_desktop_available() -> bool {
+        true
     }
 
     pub fn copy_selection(_target: isize) -> Option<String> {
@@ -719,6 +1088,22 @@ mod platform {
         None
     }
 
+    pub fn is_single_line(_hwnd: isize) -> bool {
+        false
+    }
+
+    pub fn ime_composing(_hwnd: isize) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
+    pub fn write_block(_hwnd: isize) -> Option<&'static str> {
+        None
+    }
+
+    pub fn is_native_control(_hwnd: isize) -> bool {
+        false
+    }
+
     pub fn foreground_process_name() -> Option<String> {
         None
     }
@@ -741,6 +1126,21 @@ mod tests {
             Some("健客模式")
         );
         assert!(replaced_span("剑客剑客", "健客剑客", "剑客").is_none());
+        let print = SpanPrint::capture("请打开剑客模式。", "剑客模式").expect("span");
+        assert_eq!(
+            print.extract("请打开健客模式。").as_deref(),
+            Some("健客模式")
+        );
+        assert!(print.extract("请关闭健客模式。").is_none());
+        assert!(native_document_matches("原稿", Some("原稿")).is_ok());
+        assert_eq!(
+            native_document_matches("原稿", Some("改过")),
+            Err("原文已改动，已停止上屏")
+        );
+        assert_eq!(
+            native_document_matches("原稿", None),
+            Err("原文读不到，已停止上屏")
+        );
         let mut stable = StableEdit::default();
         let start = std::time::Instant::now();
         assert!(!stable.ready("原稿", "中间态", start));
@@ -786,6 +1186,20 @@ mod tests {
         assert_eq!(
             ascii_terms(&["Redis".to_string(), "秦海洋".to_string()], 4),
             vec!["Redis".to_string()]
+        );
+        assert_eq!(
+            expected_after_typed("前文", 2, "", "开会").as_deref(),
+            Some("前文开会")
+        );
+        assert_eq!(
+            expected_after_typed("前文开会", 4, "开会", "开会。").as_deref(),
+            Some("前文开会。")
+        );
+        assert!(expected_after_typed("前文开会", 4, "聚餐", "开会。").is_none());
+        assert_eq!(expected_caret_after_typed("前文", 2, "", "开会"), Some(4));
+        assert_eq!(
+            expected_caret_after_typed("前文开会", 4, "开会", "开会。"),
+            Some(5)
         );
     }
 }

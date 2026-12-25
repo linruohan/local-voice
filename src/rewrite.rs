@@ -81,7 +81,7 @@ fn polish_stage(
         return String::new();
     }
     let mut extra: Vec<String> = options.letter_words.clone();
-    extra.extend(dictionary.entries.iter().map(|entry| entry.term.clone()));
+    extra.extend(dictionary.letter_terms());
     let mut text = if final_text {
         letters::join(text, &options.join_letters, &extra)
     } else {
@@ -111,6 +111,16 @@ fn polish_stage(
         }
     }
     text
+}
+
+/// True when speech repair actually changed the finished sentence.
+pub fn speech_repair_changed(raw: &str, dictionary: &Dictionary, options: &PolishOptions) -> bool {
+    if !options.speech_repair || raw.trim().is_empty() {
+        return false;
+    }
+    let mut without = options.clone();
+    without.speech_repair = false;
+    polish(raw, dictionary, &without) != polish(raw, dictionary, options)
 }
 
 /// Drop a filler only when it is its own comma-separated clause.
@@ -267,6 +277,12 @@ mod tests {
         assert_eq!(polish(heard, &dictionary, &options), heard);
         options.speech_repair = true;
         assert_eq!(polish(heard, &dictionary, &options), "订在周四开会");
+        assert!(speech_repair_changed(heard, &dictionary, &options));
+        assert!(!speech_repair_changed(
+            "今天下午开会",
+            &dictionary,
+            &options
+        ));
         for (input, expected) in [
             ("预算三百元，哦不对，改为五百元。", "预算500元。"),
             ("明天十一点，哦不对，改到十点半开会。", "明天10点半开会。"),

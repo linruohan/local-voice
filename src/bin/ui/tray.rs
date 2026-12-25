@@ -3,8 +3,8 @@ use cpui_desktop::{TrayItem, TrayMenu};
 use local_voice::insert;
 
 use super::{
-    VoiceApp, MENU_CANCEL, MENU_FIELD_CANDIDATE, MENU_MODE, MENU_OPEN, MENU_OPEN_HOME, MENU_PAUSE,
-    MENU_QUIT, MENU_RESTART_ELEVATED, WINDOW,
+    VoiceApp, MENU_CANCEL, MENU_MODE, MENU_OPEN, MENU_OPEN_HOME, MENU_PAUSE, MENU_QUIT,
+    MENU_RESTART_ELEVATED, WINDOW,
 };
 
 impl VoiceApp {
@@ -29,9 +29,6 @@ impl VoiceApp {
         menu = menu
             .item(TrayItem::new(MENU_OPEN_HOME, "打开数据目录"))
             .item(TrayItem::new(MENU_PAUSE, pause_label));
-        if self.field_candidate.is_some() {
-            menu = menu.item(TrayItem::new(MENU_FIELD_CANDIDATE, "查看这次改字候选"));
-        }
         let menu = if insert::is_elevated() {
             menu
         } else {
@@ -44,7 +41,6 @@ impl VoiceApp {
         let Some(tray) = &self.tray else {
             return;
         };
-        let has_candidate = self.field_candidate.is_some();
         let listening = self.recording || self.status.contains("补录尾音") || self.discard_result;
         let mode = self.settings.trigger_mode.clone();
         let tooltip = if self.paused {
@@ -62,7 +58,6 @@ impl VoiceApp {
         };
         if self.tray_recording == Some(listening)
             && self.tray_paused == Some(self.paused)
-            && self.tray_candidate == Some(has_candidate)
             && self.tray_tooltip.as_deref() == Some(tooltip)
             && self.tray_mode.as_deref() == Some(mode.as_str())
         {
@@ -73,7 +68,6 @@ impl VoiceApp {
         tray.set_tooltip(tooltip);
         self.tray_recording = Some(listening);
         self.tray_paused = Some(self.paused);
-        self.tray_candidate = Some(has_candidate);
         self.tray_tooltip = Some(tooltip.to_string());
         self.tray_mode = Some(mode);
     }

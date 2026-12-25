@@ -12,7 +12,7 @@ impl VoiceApp {
         let thresholds = self.settings.gate_thresholds();
         let thresholds = format!("{}/{}", thresholds.threshold, thresholds.continue_threshold);
         format!(
-            "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+            "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
             self.settings.device_name().unwrap_or_default(),
             self.settings.language_hint().unwrap_or_default(),
             self.settings.threads,
@@ -38,6 +38,8 @@ impl VoiceApp {
             self.settings.tail_grace_ms,
             self.settings.asr_mode,
             self.settings.long_dictation,
+            self.settings.pause_precompute,
+            self.settings.conservative_tail,
         )
     }
 
@@ -83,6 +85,8 @@ impl VoiceApp {
             tail_grace_ms: self.settings.tail_grace_ms,
             streaming: self.settings.streaming(),
             long_dictation: self.settings.long_dictation,
+            pause_precompute: self.settings.pause_precompute,
+            conservative_tail: self.settings.conservative_tail,
         }
     }
 
@@ -186,6 +190,14 @@ impl VoiceApp {
         terms.extend(self.settings.letter_word_list());
         let app = local_voice::field::foreground_app();
         let mut context = self.temp_words.active(&app, Instant::now());
+        for term in self.recent_terms(&app) {
+            if context.len() >= 8 {
+                break;
+            }
+            if !context.iter().any(|known| known == &term) {
+                context.push(term);
+            }
+        }
         for term in &context {
             if !terms.iter().any(|known| known == term) {
                 terms.push(term.clone());
@@ -216,7 +228,11 @@ impl VoiceApp {
         session.set_context_terms(context);
         self.field_watch = None;
         self.watch_arm = None;
+        self.post_final_hint = None;
+        self.post_final_until = None;
         self.discard_result = false;
+        self.bump_type_generation();
+        self.stop_notice.session_started();
         session.press();
         let (window, control) = local_voice::insert::capture_target();
         self.type_focus = window;
@@ -229,9 +245,35 @@ impl VoiceApp {
             .store(control, std::sync::atomic::Ordering::Relaxed);
         self.live_draft.reset();
         let _ = local_voice::hotkey::take_user_activity();
+        *self
+            .type_native
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         if window == 0 || control == 0 {
             self.live_type_ok = false;
             self.status = "焦点读不到，停止上屏".to_string();
+        } else if let Some(reason) = local_voice::field::write_block(control) {
+            self.live_type_ok = false;
+            self.status = reason.to_string();
+        } else if local_voice::field::is_native_control(control) {
+            match local_voice::field::native_text(control) {
+                Some(text) => {
+                    *self
+                        .type_native
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((control, text));
+                    if self.redo_mode || self.snippet_mode {
+                        self.live_type_ok = false;
+                    } else {
+                        self.live_type_ok = true;
+                        self.enqueue_type(super::TypeCmd::Reset);
+                    }
+                }
+                None => {
+                    self.live_type_ok = false;
+                    self.status = "原文读不到，停止上屏".to_string();
+                }
+            }
         } else if self.redo_mode || self.snippet_mode {
             self.live_type_ok = false;
         } else {

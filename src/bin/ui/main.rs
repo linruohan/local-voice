@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cpui::{App, AppControl, Bitmap, Options, Ui, Waker, Window};
@@ -45,7 +45,6 @@ const MENU_OPEN: &str = "open";
 const MENU_QUIT: &str = "quit";
 const MENU_RESTART_ELEVATED: &str = "restart-elevated";
 const MENU_PAUSE: &str = "pause";
-const MENU_FIELD_CANDIDATE: &str = "field-candidate";
 const MENU_OPEN_HOME: &str = "open-home";
 const MENU_CANCEL: &str = "cancel";
 const MENU_MODE: &str = "mode";
@@ -63,8 +62,6 @@ enum WordAction {
     Temporary,
     Forget,
 }
-/// Keep a post-dictation edit candidate in memory for one minute.
-const FIELD_CANDIDATE_TTL: Duration = Duration::from_secs(60);
 /// Keep only the most recent characters of the recognition history, so the
 /// learning diff and the UI stay fast during long sessions.
 const MAX_HISTORY_CHARS: usize = 4_000;
@@ -83,6 +80,33 @@ enum TypeCmd {
     Replace { previous: String, next: String },
 }
 
+struct TypeJob {
+    generation: u64,
+    command: TypeCmd,
+}
+
+#[derive(Default)]
+struct StopNoticeGate {
+    notified: Option<String>,
+}
+
+impl StopNoticeGate {
+    fn session_started(&mut self) {
+        self.notified = None;
+    }
+
+    fn allow(&mut self, message: &str, had_session: bool) -> bool {
+        if !had_session || message.is_empty() {
+            return false;
+        }
+        if self.notified.as_deref() == Some(message) {
+            return false;
+        }
+        self.notified = Some(message.to_string());
+        true
+    }
+}
+
 #[derive(Clone)]
 struct CorrectionTarget {
     hwnd: isize,
@@ -97,14 +121,8 @@ struct FieldWatch {
     hwnd: isize,
     before: String,
     spoken: String,
+    print: local_voice::field::SpanPrint,
     stable: local_voice::field::StableEdit,
-}
-
-#[derive(Clone)]
-struct FieldCandidate {
-    spoken: String,
-    edited: String,
-    until: Instant,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,7 +187,7 @@ struct VoiceApp {
     verify_rx: Option<Receiver<Result<Vec<(String, bool)>, String>>>,
     auto_verified: bool,
     enroll_slot: Option<usize>,
-    type_tx: Option<mpsc::Sender<TypeCmd>>,
+    type_tx: Option<mpsc::Sender<TypeJob>>,
     type_rx: Option<Receiver<Result<(), String>>>,
     type_focus: isize,
     type_control: isize,
@@ -177,6 +195,8 @@ struct VoiceApp {
         std::sync::atomic::AtomicIsize,
         std::sync::atomic::AtomicIsize,
     )>,
+    type_native: Arc<Mutex<Option<(isize, String)>>>,
+    type_generation: Arc<std::sync::atomic::AtomicU64>,
     live_type_ok: bool,
     live_draft: local_voice::stability::Draft,
     instance: Option<SingleInstance>,
@@ -184,7 +204,6 @@ struct VoiceApp {
     tray_tried: bool,
     tray_recording: Option<bool>,
     tray_paused: Option<bool>,
-    tray_candidate: Option<bool>,
     tray_tooltip: Option<String>,
     paused: bool,
     session: Option<Arc<Session>>,
@@ -235,11 +254,12 @@ struct VoiceApp {
     new_alias: String,
     dict_path: String,
     field_watch: Option<FieldWatch>,
-    field_candidate: Option<FieldCandidate>,
     watch_arm: Option<(Instant, isize, String)>,
     import_backup: Option<Dictionary>,
+    import_replace: bool,
     conflict_variant: String,
     post_final_hint: Option<(String, String)>,
+    post_final_until: Option<Instant>,
     settings_stamp: Option<(u64, u64)>,
     dictionary_stamp: Option<(u64, u64)>,
     snippets_stamp: Option<(u64, u64)>,
@@ -247,6 +267,8 @@ struct VoiceApp {
     temp_words: local_voice::words::TempWords,
     discard_result: bool,
     tray_mode: Option<String>,
+    recent_said: Vec<(String, Instant, String)>,
+    stop_notice: StopNoticeGate,
 }
 
 impl VoiceApp {
@@ -307,6 +329,8 @@ impl VoiceApp {
                 std::sync::atomic::AtomicIsize::new(0),
                 std::sync::atomic::AtomicIsize::new(0),
             )),
+            type_native: Arc::new(Mutex::new(None)),
+            type_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             live_type_ok: true,
             live_draft: local_voice::stability::Draft::default(),
             instance,
@@ -314,7 +338,6 @@ impl VoiceApp {
             tray_tried: false,
             tray_recording: None,
             tray_paused: None,
-            tray_candidate: None,
             tray_tooltip: None,
             paused: false,
             session: None,
@@ -368,11 +391,12 @@ impl VoiceApp {
             new_alias: String::new(),
             dict_path,
             field_watch: None,
-            field_candidate: None,
             watch_arm: None,
             import_backup: None,
+            import_replace: false,
             conflict_variant: String::new(),
             post_final_hint: None,
+            post_final_until: None,
             settings_stamp: None,
             dictionary_stamp: None,
             snippets_stamp: None,
@@ -380,6 +404,8 @@ impl VoiceApp {
             temp_words: local_voice::words::TempWords::default(),
             discard_result: false,
             tray_mode: None,
+            recent_said: Vec::new(),
+            stop_notice: StopNoticeGate::default(),
         };
         app.rebuild_device_options();
         app.rebuild_dictionary_rows();
@@ -466,6 +492,62 @@ impl VoiceApp {
             .collect();
     }
 
+    fn record_eval_cases(&self, outcome: &local_voice::dictionary::LearnOutcome) {
+        if !self.settings.save_eval_cases {
+            return;
+        }
+        for change in &outcome.applied {
+            let _ =
+                local_voice::eval::append_eval_case(&self.home, &change.from, &change.to, false);
+        }
+        for change in &outcome.undone {
+            let _ = local_voice::eval::append_eval_case(&self.home, &change.from, &change.to, true);
+        }
+    }
+
+    fn remember_recent(&mut self, text: &str) {
+        let app = local_voice::field::foreground_app();
+        if !self.learning_allowed(&app) {
+            self.recent_said.clear();
+            return;
+        }
+        let tail: String = text
+            .chars()
+            .rev()
+            .take(60)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        if tail.trim().is_empty() {
+            return;
+        }
+        self.recent_said
+            .retain(|(known, at, _)| known == &app && at.elapsed() < Duration::from_secs(300));
+        self.recent_said.push((app, Instant::now(), tail));
+        if self.recent_said.len() > 2 {
+            let extra = self.recent_said.len() - 2;
+            self.recent_said.drain(..extra);
+        }
+    }
+
+    fn learning_allowed(&self, app: &str) -> bool {
+        self.dictionary.auto_learn && !app.trim().is_empty() && !self.settings.learn_skipped(app)
+    }
+
+    fn recent_terms(&self, app: &str) -> Vec<String> {
+        if !self.learning_allowed(app) {
+            return Vec::new();
+        }
+        let mut nearby = String::new();
+        for (known, at, text) in &self.recent_said {
+            if known == app && at.elapsed() < Duration::from_secs(300) {
+                nearby.push_str(text);
+            }
+        }
+        local_voice::field::context_terms(&nearby, &self.dictionary.hotword_terms(), 8)
+    }
+
     fn save_dictionary(&mut self) {
         self.import_backup = None;
         self.rebuild_dictionary_rows();
@@ -499,6 +581,12 @@ impl VoiceApp {
         if !self.dictionary.auto_learn || !self.corrected_dirty || self.last.is_empty() {
             return;
         }
+        if self
+            .settings
+            .learn_skipped(&local_voice::field::foreground_app())
+        {
+            return;
+        }
         let Some(edited_at) = self.last_edit else {
             return;
         };
@@ -506,6 +594,7 @@ impl VoiceApp {
             return;
         }
         let outcome = self.dictionary.learn_outcome(&self.last, &self.corrected);
+        self.record_eval_cases(&outcome);
         if !outcome.applied.is_empty() || !outcome.pending.is_empty() || !outcome.undone.is_empty()
         {
             self.save_dictionary();
@@ -578,6 +667,7 @@ impl VoiceApp {
         let correct = KeySpec::parse(&self.settings.correct_key).ok();
         let snippet = KeySpec::parse(&self.settings.snippet_key).ok();
         local_voice::hotkey::set_word_shortcuts(self.settings.word_shortcuts);
+        local_voice::hotkey::set_correction_shortcut(self.settings.correction_shortcut);
         let result = HoldListener::start_watch(spec, correct, snippet, move |event| {
             let _ = sender.send(event);
             if let Some(waker) = &waker {
@@ -606,7 +696,9 @@ impl VoiceApp {
         self.poll_user_activity();
         self.flush_stable_draft();
         self.poll_field_edit();
-        self.expire_field_candidate();
+        self.poll_timeout_diag();
+        self.poll_desktop();
+        self.poll_recent_scope();
         let Some(receiver) = &self.receiver else {
             return;
         };
@@ -653,11 +745,13 @@ impl VoiceApp {
                 }
                 Event::Final(text) => {
                     if self.discard_result {
+                        let _ = local_voice::mic::take_last_final_repaired();
                         self.live_draft.reset();
                         self.partial.clear();
                         continue;
                     }
                     let committed = self.live_draft.commit(&text);
+                    let repaired = local_voice::mic::take_last_final_repaired();
                     if self.snippet_mode {
                         self.snippet_mode = false;
                         if let Some(body) = self.snippets.expand(&committed) {
@@ -695,6 +789,8 @@ impl VoiceApp {
                                     .to_string();
                         } else if self.live_type_ok
                             && insert::target_still_focused(self.type_focus, self.type_control)
+                            && local_voice::field::write_block(self.type_control).is_none()
+                            && native_watch_ok(&self.type_native, self.type_control).is_ok()
                         {
                             self.enqueue_type(TypeCmd::Commit(committed.clone()));
                             self.last_typed = committed.clone();
@@ -702,16 +798,39 @@ impl VoiceApp {
                                 .filter(|snapshot| snapshot.native)
                                 .map(|snapshot| snapshot.hwnd);
                             if let Some(hwnd) = self.last_field {
-                                self.watch_arm = Some((Instant::now(), hwnd, committed.clone()));
-                                self.schedule_field_watch();
+                                if !repaired {
+                                    self.watch_arm =
+                                        Some((Instant::now(), hwnd, committed.clone()));
+                                    self.schedule_field_watch();
+                                }
                             }
                             self.post_final_hint = self.dictionary.find_tail_variant(&committed);
+                            self.post_final_until = self
+                                .post_final_hint
+                                .as_ref()
+                                .map(|_| Instant::now() + FIELD_WATCH);
                             if let Some((wrong, right)) = &self.post_final_hint {
-                                self.status = format!("定稿里有「{wrong}」，可改成 {right}");
+                                self.status = if self.settings.correction_shortcut
+                                    && self.dictionary.auto_learn
+                                {
+                                    format!("定稿里有「{wrong}」，可按 Ctrl+Alt+F8 改成 {right}")
+                                } else {
+                                    format!("定稿里有「{wrong}」，可改成 {right}")
+                                };
                             }
                         } else if self.live_type_ok {
                             self.live_type_ok = false;
-                            self.status = "焦点已离开或读不到，停止上屏".to_string();
+                            self.status = if let Some(reason) =
+                                local_voice::field::write_block(self.type_control)
+                            {
+                                reason.to_string()
+                            } else if let Err(reason) =
+                                native_watch_ok(&self.type_native, self.type_control)
+                            {
+                                reason.to_string()
+                            } else {
+                                "焦点已离开或读不到，停止上屏".to_string()
+                            };
                         }
                     } else if self.mic_source && self.settings.type_at_cursor {
                         self.enqueue_type(TypeCmd::Commit(String::new()));
@@ -732,6 +851,9 @@ impl VoiceApp {
                     }
                     if !committed.is_empty() && self.dictionary.touch_terms(&committed) {
                         self.save_dictionary();
+                    }
+                    if !committed.is_empty() {
+                        self.remember_recent(&committed);
                     }
                     self.partial.clear();
                 }
@@ -758,7 +880,9 @@ impl VoiceApp {
                     self.show_indicator = false;
                     if self.discard_result {
                         self.discard_result = false;
-                        self.status = "已取消这次听写".to_string();
+                        if self.stop_notice.allow("已取消这次听写", true) {
+                            self.status = "已取消这次听写".to_string();
+                        }
                     } else if self.status.starts_with("正在听") {
                         self.status = "已停止".to_string();
                     }
@@ -1127,7 +1251,6 @@ impl App for VoiceApp {
         self.poll_background();
         self.poll_auto_learn();
         self.poll_field_edit();
-        self.expire_field_candidate();
 
         ui.column().fill().children(|ui| {
             ui.row().fill().items_start().children(|ui| {
@@ -1213,7 +1336,6 @@ impl App for VoiceApp {
                     tray.set_menu(&self.menu());
                     self.tray_recording = Some(false);
                     self.tray_paused = Some(false);
-                    self.tray_candidate = Some(false);
                     self.tray_tooltip = Some("本地语音输入".to_string());
                     self.tray = Some(tray);
                 }
@@ -1226,6 +1348,8 @@ impl App for VoiceApp {
 
         self.ensure_hotkey();
         self.poll_uipi();
+        self.poll_desktop();
+        self.poll_timeout_diag();
         self.poll_external_files();
         self.apply_runtime_settings();
         self.maybe_verify_unmarked();
@@ -1302,6 +1426,7 @@ impl App for VoiceApp {
                     HoldEvent::RememberWord => self.apply_word_shortcut(WordAction::Remember),
                     HoldEvent::TempWord => self.apply_word_shortcut(WordAction::Temporary),
                     HoldEvent::ForgetWord => self.apply_word_shortcut(WordAction::Forget),
+                    HoldEvent::CorrectLast => self.correct_last_sentence(),
                 }
             }
         }
@@ -1335,11 +1460,6 @@ impl App for VoiceApp {
                 TrayEvent::Menu(id) if id == MENU_CANCEL => self.cancel_dictation(),
                 TrayEvent::Menu(id) if id == MENU_MODE => self.switch_trigger_mode(),
                 TrayEvent::Menu(id) if id == MENU_PAUSE => self.set_paused(!self.paused),
-                TrayEvent::Menu(id) if id == MENU_FIELD_CANDIDATE => {
-                    self.section = Section::Dictionary;
-                    self.open_settings(app);
-                    self.status = "确认或丢掉这次改字候选".to_string();
-                }
                 TrayEvent::Menu(id) if id == MENU_RESTART_ELEVATED => {
                     self.stop_live_capture();
                     // Let go of the single-instance claim first so the
@@ -1474,11 +1594,11 @@ impl VoiceApp {
     fn cancel_dictation(&mut self) {
         let tailing = self.status.contains("补录尾音");
         if !self.recording && !tailing && !self.discard_result {
-            self.status = "当前没有进行中的听写".to_string();
             return;
         }
         log_line(&self.home, "cancel capture");
         self.discard_result = true;
+        self.bump_type_generation();
         if let Some(session) = &self.session {
             session.cancel();
         }
@@ -1492,7 +1612,9 @@ impl VoiceApp {
             self.enqueue_type(TypeCmd::Live(String::new()));
             self.enqueue_type(TypeCmd::Reset);
         }
-        self.status = "已取消这次听写".to_string();
+        if self.stop_notice.allow("已取消这次听写", true) {
+            self.status = "已取消这次听写".to_string();
+        }
     }
 
     fn switch_trigger_mode(&mut self) {
@@ -1521,12 +1643,14 @@ impl VoiceApp {
             self.status = "听写或改键进行中，先选词再按快捷键".to_string();
             return;
         }
-        let Some(selected) =
-            local_voice::field::selected_text_with_clipboard(self.settings.selection_clipboard)
-        else {
-            self.status = "请先选中一个 2–32 字的短词".to_string();
-            return;
-        };
+        let selected =
+            match local_voice::field::confirmed_selected_word(self.settings.selection_clipboard) {
+                Ok(term) => term,
+                Err(reason) => {
+                    self.status = reason.to_string();
+                    return;
+                }
+            };
         let term = selected.trim();
         if !local_voice::words::is_short_word(term) {
             self.status = "请选中一个 2–32 字的短词，不要选整句或路径".to_string();
@@ -1550,6 +1674,9 @@ impl VoiceApp {
             WordAction::Forget => {
                 if self.temp_words.forget(&term) {
                     self.status = format!("已去掉临时词 {term}");
+                } else if self.dictionary.undo_auto_term(&term) {
+                    self.save_dictionary();
+                    self.status = format!("已撤销自动学到的 {term}");
                 } else if self.dictionary.shortcut_removable(&term) && self.dictionary.remove(&term)
                 {
                     self.save_dictionary();
@@ -1616,6 +1743,82 @@ impl VoiceApp {
         self.status = "改好选中的词后，可只改这次或记住纠错".to_string();
     }
 
+    fn correct_last_sentence(&mut self) {
+        if !self.settings.correction_shortcut || !self.dictionary.auto_learn {
+            return;
+        }
+        if self.recording || self.capturing {
+            self.status = "听写或改键进行中，先结束再纠正上一句".to_string();
+            return;
+        }
+        if self
+            .post_final_until
+            .is_none_or(|until| Instant::now() >= until)
+        {
+            self.post_final_hint = None;
+            self.post_final_until = None;
+            self.status = "上一句纠正已过期".to_string();
+            return;
+        }
+        let Some((wrong, right)) = self.post_final_hint.clone() else {
+            self.status = "上一句没有可纠正的候选".to_string();
+            return;
+        };
+        let Some(hwnd) = self.last_field else {
+            self.status = "上一句不在可核对的原生输入框里".to_string();
+            return;
+        };
+        let Some(snapshot) = local_voice::field::snapshot_hwnd(hwnd).filter(|item| item.native)
+        else {
+            self.status = "原文读不到，未纠正上一句".to_string();
+            return;
+        };
+        let expected = self
+            .type_native
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .filter(|(known, _)| *known == hwnd)
+            .map(|(_, text)| text.clone());
+        if expected.as_deref() != Some(snapshot.text.as_str()) {
+            self.status = "原文已改动，未纠正上一句".to_string();
+            return;
+        }
+        if snapshot.text.matches(&self.last_typed).count() != 1
+            || self.last_typed.matches(&wrong).count() != 1
+        {
+            self.status = "上一句对不上，未纠正".to_string();
+            return;
+        }
+        let Some(at) = snapshot.text.find(&self.last_typed) else {
+            self.status = "上一句对不上，未纠正".to_string();
+            return;
+        };
+        let Some(inner) = self.last_typed.find(&wrong) else {
+            self.status = "上一句对不上，未纠正".to_string();
+            return;
+        };
+        let start = snapshot.text[..at + inner].encode_utf16().count();
+        let end = start + wrong.encode_utf16().count();
+        match local_voice::field::replace_native_selection(hwnd, start, end, &right) {
+            Ok(()) => {
+                self.last_typed = self.last_typed.replacen(&wrong, &right, 1);
+                if let Some((_, text)) = self
+                    .type_native
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .as_mut()
+                {
+                    *text = snapshot.text.replacen(&wrong, &right, 1);
+                }
+                self.post_final_hint = None;
+                self.post_final_until = None;
+                self.status = format!("已把上一句的「{wrong}」改成 {right}");
+            }
+            Err(error) => self.status = format!("纠正上一句失败：{error}"),
+        }
+    }
+
     fn schedule_field_watch(&self) {
         let waker = self.waker.clone();
         std::thread::spawn(move || {
@@ -1628,17 +1831,45 @@ impl VoiceApp {
         });
     }
 
+    fn poll_timeout_diag(&mut self) {
+        if let Some(line) = local_voice::field::take_timeout_diag() {
+            log_line(&self.home, &line);
+        }
+    }
+
+    fn poll_desktop(&mut self) {
+        if self.recording && !local_voice::field::input_desktop_available() {
+            self.cancel_dictation();
+            self.status = "桌面已切换，已结束这次听写".to_string();
+        }
+    }
+
+    fn poll_recent_scope(&mut self) {
+        let app = local_voice::field::foreground_app();
+        if !self.learning_allowed(&app) {
+            self.recent_said.clear();
+        }
+    }
+
+    fn field_composing(hwnd: isize) -> bool {
+        local_voice::field::ime_composing(hwnd).unwrap_or(true)
+    }
+
     fn poll_field_edit(&mut self) {
         if let Some((armed_at, hwnd, spoken)) = self.watch_arm.clone() {
+            if Self::field_composing(hwnd) {
+                return;
+            }
             if armed_at.elapsed() >= FIELD_SETTLE {
                 self.watch_arm = None;
                 if let Some(before) = local_voice::field::native_text(hwnd) {
-                    if before.contains(&spoken) {
+                    if let Some(print) = local_voice::field::SpanPrint::capture(&before, &spoken) {
                         self.field_watch = Some(FieldWatch {
                             until: Instant::now() + FIELD_WATCH,
                             hwnd,
                             before,
                             spoken,
+                            print,
                             stable: local_voice::field::StableEdit::default(),
                         });
                     }
@@ -1652,6 +1883,10 @@ impl VoiceApp {
             self.field_watch = None;
             return;
         }
+        if Self::field_composing(watch.hwnd) {
+            watch.stable = local_voice::field::StableEdit::default();
+            return;
+        }
         let Some(after) = local_voice::field::native_text(watch.hwnd) else {
             self.field_watch = None;
             return;
@@ -1660,73 +1895,35 @@ impl VoiceApp {
             return;
         }
         let spoken = watch.spoken.clone();
-        let before = watch.before.clone();
-        let Some(edited) = local_voice::field::replaced_span(&before, &after, &spoken) else {
+        let Some(edited) = watch.print.extract(&after) else {
             watch.stable = local_voice::field::StableEdit::default();
             return;
         };
         self.field_watch = None;
-        if !self.dictionary.auto_learn {
+        let app = local_voice::field::foreground_app();
+        if !self.learning_allowed(&app) {
             return;
         }
-        self.field_candidate = Some(FieldCandidate {
-            spoken,
-            edited,
-            until: Instant::now() + FIELD_CANDIDATE_TTL,
-        });
-        self.status = "已看到这次改字，确认后才写入词库".to_string();
-        self.schedule_field_candidate_expiry();
-    }
-
-    fn schedule_field_candidate_expiry(&self) {
-        let waker = self.waker.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(FIELD_CANDIDATE_TTL);
-            if let Some(waker) = waker {
-                waker.wake();
-            }
-        });
-    }
-
-    fn expire_field_candidate(&mut self) {
-        if self
-            .field_candidate
-            .as_ref()
-            .is_some_and(|candidate| Instant::now() >= candidate.until)
-        {
-            self.field_candidate = None;
-        }
-    }
-
-    fn confirm_field_candidate(&mut self) {
-        let Some(candidate) = self.field_candidate.take() else {
-            return;
-        };
         let outcome = self
             .dictionary
-            .learn_outcome(&candidate.spoken, &candidate.edited);
-        for change in &outcome.pending {
-            self.dictionary.confirm_pending(&change.from, &change.to);
-        }
-        if !outcome.applied.is_empty()
-            || !outcome.pending.is_empty()
-            || !outcome.undone.is_empty()
-            || !outcome.known.is_empty()
+            .learn_hotword_evidence_in(&spoken, &edited, &app);
+        self.record_eval_cases(&outcome);
+        if !outcome.applied.is_empty() || !outcome.pending.is_empty() || !outcome.undone.is_empty()
         {
             self.save_dictionary();
         }
         if !outcome.undone.is_empty() {
             self.status = format!("已撤销 {}", summarize_changes(&outcome.undone));
-        } else if !outcome.applied.is_empty() || !outcome.pending.is_empty() {
-            self.status = "已把这次改字写入词库".to_string();
-        } else if !outcome.known.is_empty() {
-            self.status = format!(
-                "这处差别词库已经记过了：{}",
-                summarize_changes(&outcome.known)
-            );
+        } else if !outcome.applied.is_empty() {
+            self.status = format!("已确认并生效 {}", summarize_changes(&outcome.applied));
         } else {
-            self.status = "这次改字没有可写入的词条".to_string();
+            self.status = "已记下这次改字的热词证据".to_string();
         }
+    }
+
+    fn bump_type_generation(&self) {
+        self.type_generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn refresh_file_stamps(&mut self) {
@@ -1832,44 +2029,67 @@ impl VoiceApp {
             };
             return;
         }
+        if let Some(reason) = local_voice::field::write_block(self.type_control) {
+            self.live_type_ok = false;
+            self.status = reason.to_string();
+            return;
+        }
+        if let Err(reason) = native_watch_ok(&self.type_native, self.type_control) {
+            self.live_type_ok = false;
+            self.status = reason.to_string();
+            return;
+        }
         self.enqueue_type(TypeCmd::Live(text.to_string()));
     }
 
     fn enqueue_type(&mut self, command: TypeCmd) {
         if self.type_tx.is_none() {
-            let (text_tx, text_rx) = mpsc::channel::<TypeCmd>();
+            let (text_tx, text_rx) = mpsc::channel::<TypeJob>();
             let (result_tx, result_rx) = mpsc::channel();
             let waker = self.waker.clone();
             let target = Arc::clone(&self.type_target);
+            let native = Arc::clone(&self.type_native);
+            let generation = Arc::clone(&self.type_generation);
             std::thread::spawn(move || {
                 let mut typed = String::new();
-                while let Ok(command) = text_rx.recv() {
-                    let result = match command {
+                while let Ok(job) = text_rx.recv() {
+                    if job.generation != generation.load(std::sync::atomic::Ordering::Relaxed) {
+                        let _ = result_tx.send(Ok(()));
+                        continue;
+                    }
+                    let result = match job.command {
                         TypeCmd::Reset => {
                             typed.clear();
                             Ok(())
                         }
                         TypeCmd::Live(text) => {
+                            let previous = typed.clone();
                             let outcome =
-                                type_if_focused(&target, || insert::replace_typed(&typed, &text))
-                                    .map_err(|error| format!("{error:#}"));
+                                type_if_focused(&target, &native, &previous, &text, || {
+                                    insert::replace_typed(&previous, &text)
+                                })
+                                .map_err(|error| format!("{error:#}"));
                             if outcome.is_ok() {
                                 typed = text;
                             }
                             outcome
                         }
                         TypeCmd::Commit(text) => {
+                            let previous = typed.clone();
                             let outcome =
-                                type_if_focused(&target, || insert::replace_typed(&typed, &text))
-                                    .map_err(|error| format!("{error:#}"));
+                                type_if_focused(&target, &native, &previous, &text, || {
+                                    insert::replace_typed(&previous, &text)
+                                })
+                                .map_err(|error| format!("{error:#}"));
                             typed.clear();
                             outcome
                         }
                         TypeCmd::Replace { previous, next } => {
-                            let outcome = type_if_focused(&target, || {
-                                insert::replace_typed(&previous, &next)
-                            })
-                            .map_err(|error| format!("{error:#}"));
+                            let outcome =
+                                type_if_focused(&target, &native, &previous, &next, || {
+                                    insert::replace_typed(&previous, &next)
+                                })
+                                .map_err(|error| format!("{error:#}"));
                             typed.clear();
                             outcome
                         }
@@ -1884,7 +2104,13 @@ impl VoiceApp {
             self.type_rx = Some(result_rx);
         }
         if let Some(sender) = &self.type_tx {
-            if sender.send(command).is_err() {
+            let job = TypeJob {
+                generation: self
+                    .type_generation
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                command,
+            };
+            if sender.send(job).is_err() {
                 self.type_tx = None;
                 self.type_rx = None;
                 self.status = "无法输入到光标：输入线程已退出".to_string();
@@ -2019,6 +2245,7 @@ impl VoiceApp {
             session.set_polish(self.polish_options());
         }
         local_voice::hotkey::set_word_shortcuts(self.settings.word_shortcuts);
+        local_voice::hotkey::set_correction_shortcut(self.settings.correction_shortcut);
         self.temp_words.expire(Instant::now());
     }
 }
@@ -2152,6 +2379,9 @@ fn type_if_focused(
         std::sync::atomic::AtomicIsize,
         std::sync::atomic::AtomicIsize,
     )>,
+    native: &Arc<Mutex<Option<(isize, String)>>>,
+    previous: &str,
+    next: &str,
     write: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     let window = target.0.load(std::sync::atomic::Ordering::Relaxed);
@@ -2159,7 +2389,96 @@ fn type_if_focused(
     if !insert::target_still_focused(window, control) {
         anyhow::bail!("焦点已离开或读不到，已停止上屏");
     }
-    write()
+    if let Some(reason) = local_voice::field::write_block(control) {
+        anyhow::bail!("{reason}");
+    }
+    native_watch_ok(native, control).map_err(|reason| anyhow::anyhow!("{reason}"))?;
+    let expected = native_expected_after(native, control, previous, next)?;
+    write()?;
+    if !insert::target_still_focused(window, control) {
+        anyhow::bail!("焦点已离开或读不到，已停止上屏");
+    }
+    if let Some((expected, caret)) = expected {
+        local_voice::field::verify_native_write(control, &expected, caret)
+            .map_err(|reason| anyhow::anyhow!("{reason}"))?;
+        let mut guard = native
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((hwnd, current)) = guard.as_mut() {
+            if *hwnd == control {
+                *current = expected;
+            }
+        }
+    } else {
+        refresh_native_watch(native, control);
+    }
+    Ok(())
+}
+
+fn native_expected_after(
+    native: &Arc<Mutex<Option<(isize, String)>>>,
+    control: isize,
+    previous: &str,
+    next: &str,
+) -> anyhow::Result<Option<(String, usize)>> {
+    let watching = native
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .as_ref()
+        .is_some_and(|(hwnd, _)| *hwnd == control);
+    if !watching {
+        return Ok(None);
+    }
+    let Some(snapshot) = local_voice::field::snapshot_focus()
+        .filter(|snapshot| snapshot.native && snapshot.hwnd == control)
+    else {
+        anyhow::bail!("原文读不到，已停止上屏");
+    };
+    let expected =
+        local_voice::field::expected_after_typed(&snapshot.text, snapshot.sel_end, previous, next)
+            .ok_or_else(|| anyhow::anyhow!("原文已改动，已停止上屏"))?;
+    let caret = local_voice::field::expected_caret_after_typed(
+        &snapshot.text,
+        snapshot.sel_end,
+        previous,
+        next,
+    )
+    .ok_or_else(|| anyhow::anyhow!("原文已改动，已停止上屏"))?;
+    Ok(Some((expected, caret)))
+}
+
+fn native_watch_ok(
+    native: &Arc<Mutex<Option<(isize, String)>>>,
+    control: isize,
+) -> Result<(), &'static str> {
+    let guard = native
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some((hwnd, expected)) = guard.as_ref() else {
+        return Ok(());
+    };
+    if *hwnd != control {
+        return Ok(());
+    }
+    local_voice::field::native_document_matches(
+        expected,
+        local_voice::field::native_text(control).as_deref(),
+    )
+}
+
+fn refresh_native_watch(native: &Arc<Mutex<Option<(isize, String)>>>, control: isize) {
+    let mut guard = native
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some((hwnd, expected)) = guard.as_mut() else {
+        return;
+    };
+    if *hwnd != control {
+        return;
+    }
+    if let Some(text) = local_voice::field::native_text(control) {
+        *expected = text;
+    }
 }
 
 fn main() -> Result<(), cpui::Error> {

@@ -145,6 +145,223 @@ pub fn run(cases: &[Case], dictionary: &Dictionary, base: &PolishOptions) -> Rep
     }
 }
 
+/// Count how many listed terms appear in `text`. Latin terms need word edges.
+pub fn term_hits(text: &str, terms: &[String]) -> usize {
+    terms
+        .iter()
+        .filter(|term| contains_term(text, term))
+        .count()
+}
+
+pub fn alphanumeric_changed(text: &str, baseline: &str) -> bool {
+    fn letters(input: &str) -> impl Iterator<Item = char> + '_ {
+        input
+            .chars()
+            .filter(|ch| ch.is_alphanumeric())
+            .map(|ch| ch.to_ascii_lowercase())
+    }
+    letters(text).ne(letters(baseline))
+}
+
+fn contains_term(text: &str, term: &str) -> bool {
+    if term.is_empty() {
+        return false;
+    }
+    if !term.is_ascii() {
+        return text.contains(term);
+    }
+    let folded = text.to_ascii_lowercase();
+    let word = |ch: char| ch.is_ascii_alphanumeric() || ch == '_' || ch == '\'';
+    folded
+        .match_indices(&term.to_ascii_lowercase())
+        .any(|(index, matched)| {
+            !folded[..index].chars().next_back().is_some_and(word)
+                && !folded[index + matched.len()..]
+                    .chars()
+                    .next()
+                    .is_some_and(word)
+        })
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HotwordArm {
+    pub name: &'static str,
+    pub target_hits: usize,
+    pub distractor_hits: usize,
+    pub changed: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HotwordReport {
+    pub arms: Vec<HotwordArm>,
+}
+
+pub fn hotword_report(
+    none: &str,
+    reference: &str,
+    distractor: &str,
+    targets: &[String],
+    distractors: &[String],
+) -> HotwordReport {
+    HotwordReport {
+        arms: vec![
+            HotwordArm {
+                name: "none",
+                target_hits: term_hits(none, targets),
+                distractor_hits: term_hits(none, distractors),
+                changed: false,
+            },
+            HotwordArm {
+                name: "reference",
+                target_hits: term_hits(reference, targets),
+                distractor_hits: term_hits(reference, distractors),
+                changed: alphanumeric_changed(reference, none),
+            },
+            HotwordArm {
+                name: "distractor",
+                target_hits: term_hits(distractor, targets),
+                distractor_hits: term_hits(distractor, distractors),
+                changed: alphanumeric_changed(distractor, none),
+            },
+        ],
+    }
+}
+
+pub fn eval_cases_path(home: &std::path::Path) -> std::path::PathBuf {
+    home.join("eval_cases.jsonl")
+}
+
+/// Load correction pairs from jsonl and turn them into polish cases.
+pub fn load_eval_cases(path: &std::path::Path) -> std::io::Result<Vec<Case>> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut cases = Vec::new();
+    for (index, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let value: serde_json::Value = serde_json::from_str(line).map_err(|error| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("eval_cases.jsonl 第 {} 行无法解析：{error}", index + 1),
+            )
+        })?;
+        if let Some(case) = case_from_eval_value(&value) {
+            cases.push(case);
+        }
+    }
+    Ok(cases)
+}
+
+/// Keep jsonl pairs that the live dictionary can already rewrite, plus undo negatives.
+pub fn retain_live_eval_cases(cases: Vec<Case>, dictionary: &Dictionary) -> Vec<Case> {
+    cases
+        .into_iter()
+        .filter(|case| {
+            if case.negative {
+                return true;
+            }
+            if case.raw == case.expected {
+                return true;
+            }
+            dictionary.correct(&case.raw) == case.expected
+                || rewrite::polish(&case.raw, dictionary, &PolishOptions::default())
+                    == case.expected
+        })
+        .collect()
+}
+
+fn case_from_eval_value(value: &serde_json::Value) -> Option<Case> {
+    if let (Some(raw), Some(expected)) = (
+        value.get("raw").and_then(|item| item.as_str()),
+        value.get("expected").and_then(|item| item.as_str()),
+    ) {
+        return Some(Case {
+            raw: raw.to_string(),
+            expected: expected.to_string(),
+            negative: value
+                .get("negative")
+                .and_then(|item| item.as_bool())
+                .unwrap_or(false),
+            speech_repair: false,
+            remove_fillers: false,
+        });
+    }
+    if let (Some(raw), Some(expected)) = (
+        value.get("raw_text").and_then(|item| item.as_str()),
+        value.get("edited_text").and_then(|item| item.as_str()),
+    ) {
+        return Some(Case {
+            raw: raw.to_string(),
+            expected: expected.to_string(),
+            negative: raw == expected,
+            speech_repair: false,
+            remove_fillers: false,
+        });
+    }
+    let from = value.get("from").and_then(|item| item.as_str())?;
+    let to = value.get("to").and_then(|item| item.as_str())?;
+    if !eval_pair_ok(from, to) {
+        return None;
+    }
+    let undone = value
+        .get("undone")
+        .and_then(|item| item.as_bool())
+        .unwrap_or(false);
+    Some(Case {
+        raw: from.to_string(),
+        expected: if undone {
+            from.to_string()
+        } else {
+            to.to_string()
+        },
+        negative: undone,
+        speech_repair: false,
+        remove_fillers: false,
+    })
+}
+
+pub fn eval_pair_ok(from: &str, to: &str) -> bool {
+    fn ok(value: &str) -> bool {
+        let count = value.chars().count();
+        (2..=24).contains(&count)
+            && value
+                .chars()
+                .all(|ch| ch.is_alphanumeric() || ('\u{3400}'..='\u{9fff}').contains(&ch))
+    }
+    from != to && ok(from) && ok(to)
+}
+
+pub fn append_eval_case(
+    home: &std::path::Path,
+    from: &str,
+    to: &str,
+    undone: bool,
+) -> std::io::Result<()> {
+    if !eval_pair_ok(from, to) {
+        return Ok(());
+    }
+    use std::io::Write;
+    let path = eval_cases_path(home);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    let line = serde_json::json!({
+        "from": from,
+        "to": to,
+        "undone": undone,
+    });
+    writeln!(file, "{line}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -165,5 +382,57 @@ mod tests {
         assert!(failed.is_empty(), "eval mismatches:\n{}", failed.join("\n"));
         assert_eq!(report.false_rewrites, 0);
         assert!(report.negatives >= 8);
+    }
+
+    #[test]
+    fn hotword_counts_stay_numeric() {
+        let targets = vec!["Monday".to_string(), "礼拜二".to_string()];
+        let distractors = vec!["money".to_string()];
+        let report = hotword_report(
+            "see you monday",
+            "see you Monday 礼拜二",
+            "see you money",
+            &targets,
+            &distractors,
+        );
+        assert_eq!(report.arms[0].target_hits, 1);
+        assert_eq!(report.arms[1].target_hits, 2);
+        assert_eq!(report.arms[2].distractor_hits, 1);
+        assert!(report.arms[1].changed);
+        assert!(!contains_term("Mondays", "Monday"));
+    }
+
+    #[test]
+    fn eval_pairs_keep_short_letter_words() {
+        assert!(eval_pair_ok("杰森", "JSON"));
+        assert!(!eval_pair_ok("a", "b"));
+        assert!(!eval_pair_ok("请打开剑客模式。", "请打开健客模式。"));
+    }
+
+    #[test]
+    fn eval_jsonl_pairs_become_polish_cases() {
+        let dir = std::env::temp_dir().join(format!("local-voice-eval-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("eval_cases.jsonl");
+        std::fs::write(
+            &path,
+            "{\"from\":\"杰森\",\"to\":\"JSON\",\"undone\":false}\n{\"from\":\"杰森\",\"to\":\"JSON\",\"undone\":true}\n",
+        )
+        .unwrap();
+        let cases = load_eval_cases(&path).unwrap();
+        assert_eq!(cases.len(), 2);
+        assert_eq!(cases[0].raw, "杰森");
+        assert_eq!(cases[0].expected, "JSON");
+        assert!(!cases[0].negative);
+        assert_eq!(cases[1].expected, "杰森");
+        assert!(cases[1].negative);
+        let mut dictionary = Dictionary::default();
+        let live = retain_live_eval_cases(cases.clone(), &dictionary);
+        assert_eq!(live.len(), 1);
+        assert!(live[0].negative);
+        dictionary.add_variant("JSON", "杰森");
+        let live = retain_live_eval_cases(cases, &dictionary);
+        assert_eq!(live.len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

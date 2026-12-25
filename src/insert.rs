@@ -1,11 +1,19 @@
 use anyhow::{bail, Result};
+use unicode_general_category::{get_general_category, GeneralCategory};
+use unicode_normalization::UnicodeNormalization;
+
+/// Maximum UTF-16 units accepted for one injected utterance.
+pub const MAX_TYPED_UTF16: usize = 4096;
 
 pub fn type_text(text: &str) -> Result<usize> {
     let text = sanitize_typed(text);
     if text.is_empty() {
         return Ok(0);
     }
+    refuse_typed_len(&text)?;
+    refuse_single_line(&text)?;
     refuse_if_modifiers_held()?;
+    refuse_unsafe_target()?;
     platform::type_text(&text)
 }
 
@@ -21,7 +29,38 @@ fn refuse_if_modifiers_held() -> Result<()> {
     Ok(())
 }
 
-/// Drop control characters that would otherwise become stray keys.
+fn refuse_unsafe_target() -> Result<()> {
+    let control = focused_control();
+    if let Some(reason) = crate::field::write_block(control) {
+        bail!("{reason}");
+    }
+    match crate::field::ime_composing(control) {
+        Ok(true) => bail!("输入法还在组字，已停止上屏"),
+        Ok(false) => Ok(()),
+        Err(_) => bail!("无法确认输入法组合状态，已停止上屏"),
+    }
+}
+
+/// True when the focused control still has an IME composition or result string.
+pub fn ime_composing(hwnd: isize) -> Result<bool> {
+    crate::field::ime_composing(hwnd)
+}
+
+fn refuse_typed_len(text: &str) -> Result<()> {
+    if text.encode_utf16().count() > MAX_TYPED_UTF16 {
+        bail!("本次识别文本过长，已停止上屏");
+    }
+    Ok(())
+}
+
+fn refuse_single_line(text: &str) -> Result<()> {
+    if text.contains('\n') && crate::field::is_single_line(focused_control()) {
+        bail!("当前输入框只接受单行文字");
+    }
+    Ok(())
+}
+
+/// Drop control characters that would otherwise become stray keys, then NFC.
 pub fn sanitize_typed(text: &str) -> String {
     text.chars()
         .map(|ch| {
@@ -33,6 +72,8 @@ pub fn sanitize_typed(text: &str) -> String {
                 ch
             }
         })
+        .collect::<String>()
+        .nfc()
         .collect()
 }
 
@@ -43,6 +84,8 @@ pub fn replace_typed(previous: &str, next: &str) -> Result<()> {
     if previous == next {
         return Ok(());
     }
+    refuse_typed_len(&next)?;
+    refuse_single_line(&next)?;
     let (backspaces, suffix) = edit_plan(&previous, &next);
     if backspaces > 0 {
         let removed: String = previous
@@ -53,10 +96,12 @@ pub fn replace_typed(previous: &str, next: &str) -> Result<()> {
             bail!("无法安全修订这段字符，已保留现有文字");
         }
         refuse_if_modifiers_held()?;
+        refuse_unsafe_target()?;
         platform::backspace(backspaces)?;
     }
     if !suffix.is_empty() {
         refuse_if_modifiers_held()?;
+        refuse_unsafe_target()?;
         platform::type_text(&suffix)?;
     }
     Ok(())
@@ -66,12 +111,17 @@ pub fn replace_typed(previous: &str, next: &str) -> Result<()> {
 fn unsafe_rewrite_char(ch: char) -> bool {
     let code = ch as u32;
     code > 0xFFFF
-        || (0x0300..=0x036F).contains(&code)
-        || (0x1AB0..=0x1AFF).contains(&code)
-        || (0x1DC0..=0x1DFF).contains(&code)
-        || (0x20D0..=0x20FF).contains(&code)
-        || (0xFE20..=0xFE2F).contains(&code)
-        || (0xFE00..=0xFE0F).contains(&code)
+        || matches!(
+            get_general_category(ch),
+            GeneralCategory::Control
+                | GeneralCategory::Format
+                | GeneralCategory::Surrogate
+                | GeneralCategory::PrivateUse
+                | GeneralCategory::Unassigned
+                | GeneralCategory::NonspacingMark
+                | GeneralCategory::SpacingMark
+                | GeneralCategory::EnclosingMark
+        )
         || (0x1100..=0x11FF).contains(&code)
 }
 
@@ -102,9 +152,25 @@ pub fn capture_target() -> (isize, isize) {
 }
 
 /// True only when both handles were readable and still match the live focus.
+/// A brief mismatch is retried for about 300 ms before typing stops.
 pub fn target_still_focused(window: isize, control: isize) -> bool {
-    target_matches(window, control, foreground_id(), focused_control())
+    if window == 0 || control == 0 {
+        return false;
+    }
+    let deadline = std::time::Instant::now() + FOCUS_RETRY_DEADLINE;
+    loop {
+        if target_matches(window, control, foreground_id(), focused_control()) {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(FOCUS_RETRY_INTERVAL);
+    }
 }
+
+const FOCUS_RETRY_DEADLINE: std::time::Duration = std::time::Duration::from_millis(300);
+const FOCUS_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(30);
 
 fn target_matches(window: isize, control: isize, now_window: isize, now_control: isize) -> bool {
     window != 0
@@ -394,6 +460,11 @@ mod tests {
         assert!(error.to_string().contains("无法安全修订"));
         assert!(!unsafe_rewrite_char('今'));
         assert!(unsafe_rewrite_char('😀'));
+        assert!(unsafe_rewrite_char('\u{200B}'));
+        assert!(unsafe_rewrite_char('\u{0301}'));
+        assert_eq!(sanitize_typed("e\u{0301}"), "é");
+        assert!(refuse_typed_len(&"字".repeat(MAX_TYPED_UTF16 + 1)).is_err());
+        assert!(refuse_typed_len("今天开会").is_ok());
     }
 
     #[test]
@@ -411,5 +482,7 @@ mod tests {
         assert!(!target_matches(10, 20, 10, 0));
         assert!(!target_matches(10, 20, 11, 20));
         assert!(!target_matches(10, 20, 10, 21));
+        assert!(!target_still_focused(0, 20));
+        assert!(!target_still_focused(10, 0));
     }
 }

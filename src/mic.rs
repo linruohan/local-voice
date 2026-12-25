@@ -41,6 +41,8 @@ const LONG_TAIL_LIMIT: Duration = Duration::from_millis(160);
 /// Zipformer needs right-context after the last syllable. Feed decoder silence
 /// instead of waiting on the wall clock.
 const DECODER_SILENCE_SECONDS: f32 = 2.4;
+const DECODER_SILENCE_ENDPOINT_SECONDS: f32 = 1.2;
+const DECODER_SILENCE_CONSERVATIVE_SECONDS: f32 = 3.0;
 const STARTUP_SAMPLES: usize = TARGET_RATE as usize * 1600 / 1000;
 const STARTUP_CHUNK: usize = TARGET_RATE as usize * 30 / 1000;
 const STREAM_CHUNK: usize = TARGET_RATE as usize * 40 / 1000;
@@ -104,6 +106,10 @@ pub struct SessionConfig {
     pub streaming: bool,
     /// Split internally on pauses, keep the original PCM, and wait for a manual end.
     pub long_dictation: bool,
+    /// Format the current draft during a mid-utterance pause.
+    pub pause_precompute: bool,
+    /// Use a longer decoder silence after release.
+    pub conservative_tail: bool,
 }
 
 impl SessionConfig {
@@ -133,6 +139,8 @@ impl SessionConfig {
             tail_grace_ms: 800,
             streaming: true,
             long_dictation: false,
+            pause_precompute: false,
+            conservative_tail: false,
         }
     }
 
@@ -144,6 +152,8 @@ impl SessionConfig {
         self.tail_grace_ms = settings.tail_grace_ms;
         self.streaming = settings.streaming();
         self.long_dictation = settings.long_dictation;
+        self.pause_precompute = settings.pause_precompute;
+        self.conservative_tail = settings.conservative_tail;
         self.auto_stop_silence_ms = if settings.long_dictation {
             0
         } else if settings.trigger_mode == "toggle" {
@@ -353,9 +363,20 @@ fn drain_stream_audio(partial_rx: &Receiver<PreviewMsg>, stream: &OnlineStream) 
     stream.decode_ready();
 }
 
-fn decode_stream_raw(stream: &OnlineStream, partial_rx: &Receiver<PreviewMsg>) -> String {
+fn decode_stream_raw(
+    stream: &OnlineStream,
+    partial_rx: &Receiver<PreviewMsg>,
+    conservative_tail: bool,
+) -> String {
     drain_stream_audio(partial_rx, stream);
-    let silence = vec![0.0f32; (DECODER_SILENCE_SECONDS * TARGET_RATE as f32) as usize];
+    let seconds = if conservative_tail {
+        DECODER_SILENCE_CONSERVATIVE_SECONDS
+    } else if stream.is_endpoint() {
+        DECODER_SILENCE_ENDPOINT_SECONDS
+    } else {
+        DECODER_SILENCE_SECONDS
+    };
+    let silence = vec![0.0f32; (seconds * TARGET_RATE as f32) as usize];
     stream.accept(&silence, TARGET_RATE as i32);
     stream.decode_ready();
     stream.text().trim().to_string()
@@ -368,7 +389,7 @@ fn finalize_stream_text(
     polish: &PolishOptions,
     decode: &mut StreamDecode,
 ) -> String {
-    let tail = decode_stream_raw(stream, partial_rx);
+    let tail = decode_stream_raw(stream, partial_rx, decode.conservative_tail);
     let raw = decode.long.finish_raw(&tail);
     if raw == tail {
         if let Some(text) = decode.pause.take(&tail) {
@@ -383,16 +404,20 @@ struct StreamDecode {
     last_raw: String,
     rms: RmsGate,
     pause: Pause,
+    pause_precompute: bool,
+    conservative_tail: bool,
     long: LongState,
 }
 
 impl StreamDecode {
-    fn new(long_dictation: bool) -> Self {
+    fn new(long_dictation: bool, pause_precompute: bool, conservative_tail: bool) -> Self {
         Self {
             last_text: String::new(),
             last_raw: String::new(),
             rms: RmsGate::default(),
             pause: Pause::default(),
+            pause_precompute,
+            conservative_tail,
             long: LongState::new(long_dictation),
         }
     }
@@ -407,10 +432,22 @@ impl StreamDecode {
 }
 
 fn finish_text(dictionary: &SharedDictionary, options: &PolishOptions, raw: &str) -> String {
+    let repaired = {
+        let dictionary = read_dictionary(dictionary);
+        rewrite::speech_repair_changed(raw, &dictionary, options)
+    };
+    LAST_FINAL_REPAIRED.store(repaired, Ordering::Relaxed);
     rewrite::finish_sentence(
         &polish_text(dictionary, options, raw, true),
         options.final_punctuation,
     )
+}
+
+static LAST_FINAL_REPAIRED: AtomicBool = AtomicBool::new(false);
+
+/// True when the latest finished sentence was rewritten by speech repair.
+pub fn take_last_final_repaired() -> bool {
+    LAST_FINAL_REPAIRED.swap(false, Ordering::Relaxed)
 }
 
 pub struct Session {
@@ -645,6 +682,8 @@ fn spawn_engine(
     let context_terms = Arc::clone(&config.context_terms);
     let live_preview = config.live_preview;
     let long_dictation = config.long_dictation;
+    let pause_precompute = config.pause_precompute;
+    let conservative_tail = config.conservative_tail;
     let emit_thread = Arc::clone(emit);
     let recog = std::thread::Builder::new()
         .name("local-voice-recognize".to_string())
@@ -657,6 +696,8 @@ fn spawn_engine(
                 polish,
                 live_preview,
                 long_dictation,
+                pause_precompute,
+                conservative_tail,
                 voiceprint,
                 emit_thread,
                 seg_rx,
@@ -1190,22 +1231,24 @@ fn capture(args: CaptureArgs<'_>) -> Result<CaptureFollowup> {
             session_audio.push(&chunk);
 
             if auto_stop_silence_ms > 0 {
-                speech_gate.observe(&chunk);
-                let rms = chunk_rms(&chunk);
-                silence_peak = silence_peak.max(rms);
-                if speech_gate.allows_preview() {
+                let chunk_ms = (chunk.len() as u32 * 1000) / TARGET_RATE;
+                let voiced = if use_vad {
+                    speaking
+                } else {
+                    speech_gate.observe(&chunk);
+                    let rms = chunk_rms(&chunk);
+                    silence_peak = silence_peak.max(rms);
+                    speech_gate.allows_preview() && rms > 0.008_f32.max(silence_peak * 0.08)
+                };
+                if voiced {
                     heard_speech = true;
-                }
-                if heard_speech {
-                    if rms <= 0.008_f32.max(silence_peak * 0.08) {
-                        quiet_ms += (chunk.len() as u32 * 1000) / TARGET_RATE;
-                        if quiet_ms >= auto_stop_silence_ms {
-                            auto_stopped = true;
-                            emit_event(emit, Event::Status("静音后自动停止".to_string()));
-                            break;
-                        }
-                    } else {
-                        quiet_ms = 0;
+                    quiet_ms = 0;
+                } else {
+                    quiet_ms = quiet_ms.saturating_add(chunk_ms);
+                    if quiet_ms >= silence_stop_limit(auto_stop_silence_ms, heard_speech) {
+                        auto_stopped = true;
+                        emit_event(emit, Event::Status("静音后自动停止".to_string()));
+                        break;
                     }
                 }
             } else if speaking {
@@ -1292,6 +1335,7 @@ fn capture(args: CaptureArgs<'_>) -> Result<CaptureFollowup> {
         tail_grace_ms,
         auto_stopped,
     );
+    maybe_write_session_wav(session_audio.as_slice());
 
     if cancelled.load(Ordering::Relaxed) && press_id.load(Ordering::Relaxed) == started_id {
         let (done_tx, done_rx) = mpsc::channel::<()>();
@@ -1483,6 +1527,15 @@ fn collect_tail(
     }
 }
 
+/// Silence needed before toggle auto-stop. No speech yet waits at least 3 s.
+pub fn silence_stop_limit(threshold_ms: u32, heard_speech: bool) -> u32 {
+    if heard_speech {
+        threshold_ms
+    } else {
+        threshold_ms.max(3_000)
+    }
+}
+
 /// Whether a chunk carries speech-level energy (used when VAD is off).
 fn chunk_rms(chunk: &[f32]) -> f32 {
     if chunk.is_empty() {
@@ -1546,6 +1599,25 @@ fn short_utterance(session_audio: &TrimBuffer) -> bool {
     session_audio.len() < (SHORT_UTTERANCE_SECONDS * TARGET_RATE as f32) as usize
 }
 
+fn maybe_write_session_wav(samples: &[f32]) {
+    if !cfg!(debug_assertions) || std::env::var_os("LOCAL_VOICE_CAPTURE_WAV").is_none() {
+        return;
+    }
+    if samples.is_empty() {
+        return;
+    }
+    let Some(base) = std::env::var_os("LOCAL_VOICE_HOME").or_else(|| std::env::var_os("APPDATA"))
+    else {
+        return;
+    };
+    let mut home = PathBuf::from(base);
+    if std::env::var_os("LOCAL_VOICE_HOME").is_none() {
+        home = home.join("local-voice");
+    }
+    let _ = std::fs::create_dir_all(&home);
+    let _ = crate::audio::write_wav(&home.join("session_audio.wav"), samples, TARGET_RATE);
+}
+
 fn forward_segments(
     vad: &Vad,
     seg_tx: &Sender<RecogMsg>,
@@ -1597,6 +1669,8 @@ fn recognition_worker(
     polish: SharedPolish,
     live_preview: bool,
     long_dictation: bool,
+    pause_precompute: bool,
+    conservative_tail: bool,
     voiceprint: Option<Voiceprint>,
     emit: SharedEmit,
     seg_rx: Receiver<RecogMsg>,
@@ -1620,7 +1694,7 @@ fn recognition_worker(
         }
         None => None,
     };
-    let mut decode = StreamDecode::new(long_dictation);
+    let mut decode = StreamDecode::new(long_dictation, pause_precompute, conservative_tail);
 
     loop {
         // A pending segment or finish always jumps ahead of preview
@@ -1795,12 +1869,14 @@ fn drain_streaming_preview(
         };
         current.decode_ready();
         let raw = current.text().trim().to_string();
-        let changed = raw != decode.last_raw;
-        decode.pause.observe(&heard, changed, &raw, false, || {
-            finish_text(dictionary, polish, &raw)
-        });
+        if decode.pause_precompute {
+            let changed = raw != decode.last_raw;
+            decode.pause.observe(&heard, changed, &raw, false, || {
+                finish_text(dictionary, polish, &raw)
+            });
+        }
         decode.last_raw = raw.clone();
-        if decode.long.should_split(&raw) {
+        if decode.long.should_split(&raw, current.is_endpoint()) {
             decode.long.commit(&raw);
             decode.pause.reset();
             decode.last_raw.clear();
@@ -2085,5 +2161,12 @@ mod tests {
         assert_eq!(blocks[0].len(), align);
         let later = chunker.push(&vec![0.1; STREAM_CHUNK]);
         assert_eq!(later[0].len(), STREAM_CHUNK);
+    }
+
+    #[test]
+    fn silence_stop_waits_three_seconds_before_speech() {
+        assert_eq!(silence_stop_limit(800, false), 3_000);
+        assert_eq!(silence_stop_limit(4_000, false), 4_000);
+        assert_eq!(silence_stop_limit(800, true), 800);
     }
 }

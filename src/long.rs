@@ -68,10 +68,15 @@ impl LongState {
         }
     }
 
-    pub fn should_split(&self, raw: &str) -> bool {
-        self.enabled
-            && !raw.trim().is_empty()
-            && accept_pause(self.segment_samples, self.seen, self.quiet_ms)
+    pub fn should_split(&self, raw: &str, endpoint: bool) -> bool {
+        if !self.enabled || raw.trim().is_empty() {
+            return false;
+        }
+        // Twenty seconds still splits even if the recognizer never lights the endpoint.
+        if self.segment_samples >= 20 * SAMPLE_RATE {
+            return true;
+        }
+        endpoint && accept_pause(self.segment_samples, self.seen, self.quiet_ms)
     }
 
     pub fn commit(&mut self, raw: &str) {
@@ -100,6 +105,14 @@ mod tests {
         assert!(!accept_pause(8 * sec, false, 1200));
         assert!(accept_pause(8 * sec, true, 480));
         assert!(accept_pause(20 * sec, false, 0));
+        let mut state = LongState::new(true);
+        state.observe(&vec![0.1; 8 * sec]);
+        state.observe(&vec![0.0; SAMPLE_RATE / 2]);
+        assert!(!state.should_split("今天开会", false));
+        assert!(state.should_split("今天开会", true));
+        let mut stuck = LongState::new(true);
+        stuck.observe(&vec![0.1; 20 * sec]);
+        assert!(stuck.should_split("今天开会", false));
     }
 
     #[test]

@@ -49,6 +49,10 @@ const ONLINE_DECODING_OFFSET: usize = 144;
 const ONLINE_MODELING_UNIT_OFFSET: usize = 96;
 const ONLINE_BPE_VOCAB_OFFSET: usize = 104;
 const ONLINE_MAX_ACTIVE_PATHS_OFFSET: usize = 152;
+const ONLINE_ENABLE_ENDPOINT_OFFSET: usize = 156;
+const ONLINE_RULE1_OFFSET: usize = 160;
+const ONLINE_RULE2_OFFSET: usize = 164;
+const ONLINE_RULE3_OFFSET: usize = 168;
 const ONLINE_HOTWORDS_SCORE_OFFSET: usize = 184;
 const ONLINE_RESULT_TEXT_OFFSET: usize = 0;
 
@@ -230,6 +234,8 @@ type FnGetOnlineResult =
     unsafe extern "C" fn(recognizer: *const c_void, stream: *const c_void) -> *const c_void;
 type FnDestroyOnlineResult = unsafe extern "C" fn(result: *const c_void);
 type FnOnlineReset = unsafe extern "C" fn(recognizer: *const c_void, stream: *const c_void);
+type FnOnlineIsEndpoint =
+    unsafe extern "C" fn(recognizer: *const c_void, stream: *const c_void) -> i32;
 type FnVersion = unsafe extern "C" fn() -> *const c_char;
 
 pub struct Sherpa {
@@ -272,6 +278,7 @@ pub struct Sherpa {
     get_online_result: FnGetOnlineResult,
     destroy_online_result: FnDestroyOnlineResult,
     online_reset: FnOnlineReset,
+    online_is_endpoint: FnOnlineIsEndpoint,
     version: FnVersion,
 }
 
@@ -471,6 +478,9 @@ impl Sherpa {
             let online_reset = *lib
                 .get::<FnOnlineReset>(b"SherpaOnnxOnlineStreamReset\0")
                 .context("symbol SherpaOnnxOnlineStreamReset missing")?;
+            let online_is_endpoint = *lib
+                .get::<FnOnlineIsEndpoint>(b"SherpaOnnxOnlineStreamIsEndpoint\0")
+                .context("symbol SherpaOnnxOnlineStreamIsEndpoint missing")?;
             let version = *lib
                 .get::<FnVersion>(b"SherpaOnnxGetVersionStr\0")
                 .context("symbol SherpaOnnxGetVersionStr missing")?;
@@ -515,6 +525,7 @@ impl Sherpa {
                 get_online_result,
                 destroy_online_result,
                 online_reset,
+                online_is_endpoint,
                 version,
             })
         }
@@ -725,6 +736,10 @@ impl OnlineRecognizer {
         } else {
             config.set_ptr(ONLINE_DECODING_OFFSET, greedy_c.as_ptr());
         }
+        config.set_i32(ONLINE_ENABLE_ENDPOINT_OFFSET, 1);
+        config.set_f32(ONLINE_RULE1_OFFSET, 2.4);
+        config.set_f32(ONLINE_RULE2_OFFSET, 1.2);
+        config.set_f32(ONLINE_RULE3_OFFSET, 20.0);
 
         let ptr = unsafe { (sherpa.create_online_recognizer)(&config) };
         if ptr.is_null() {
@@ -847,6 +862,13 @@ impl OnlineStream {
             return;
         }
         unsafe { (self.sherpa.online_reset)(self.recognizer, self.ptr) };
+    }
+
+    pub fn is_endpoint(&self) -> bool {
+        if self.ptr.is_null() {
+            return false;
+        }
+        unsafe { (self.sherpa.online_is_endpoint)(self.recognizer, self.ptr) != 0 }
     }
 }
 
@@ -1303,6 +1325,10 @@ mod tests {
             ("online_modeling_unit", ONLINE_MODELING_UNIT_OFFSET),
             ("online_bpe_vocab", ONLINE_BPE_VOCAB_OFFSET),
             ("online_max_active_paths", ONLINE_MAX_ACTIVE_PATHS_OFFSET),
+            ("online_enable_endpoint", ONLINE_ENABLE_ENDPOINT_OFFSET),
+            ("online_rule1", ONLINE_RULE1_OFFSET),
+            ("online_rule2", ONLINE_RULE2_OFFSET),
+            ("online_rule3", ONLINE_RULE3_OFFSET),
             ("online_hotwords_score", ONLINE_HOTWORDS_SCORE_OFFSET),
         ];
         for (name, value) in expected {

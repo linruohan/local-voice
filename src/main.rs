@@ -101,6 +101,10 @@ enum Command {
         file: Option<PathBuf>,
         #[arg(long)]
         json: bool,
+        /// Decode one WAV with no hotwords, target hotwords, and distractors.
+        /// Prints counts only.
+        #[arg(long)]
+        hotwords: Option<PathBuf>,
     },
 }
 
@@ -157,6 +161,9 @@ enum DictCommand {
     },
     Import {
         path: String,
+        /// Replace the current dictionary instead of merging.
+        #[arg(long)]
+        replace: bool,
     },
     Alias {
         term: String,
@@ -272,7 +279,17 @@ fn run() -> Result<()> {
             )
         }
         Command::Chunk { wav } => chunk_report(&wav),
-        Command::Eval { file, json } => eval_polish(&home, file.as_deref(), json),
+        Command::Eval {
+            file,
+            json,
+            hotwords,
+        } => {
+            if let Some(wav) = hotwords {
+                eval_hotwords(&home, cli.lib_dir.as_deref(), &wav, json)
+            } else {
+                eval_polish(&home, file.as_deref(), json)
+            }
+        }
     }
 }
 
@@ -705,11 +722,19 @@ fn dict(home: &Path, command: DictCommand) -> Result<()> {
             println!("exported {}", dest);
             Ok(())
         }
-        DictCommand::Import { path: src } => {
+        DictCommand::Import { path: src, replace } => {
             let incoming = Dictionary::load(Path::new(&src));
-            let added = dictionary.merge_from(&incoming);
+            let added = if replace {
+                dictionary.replace_from(&incoming)
+            } else {
+                dictionary.merge_from(&incoming)
+            };
             dictionary.save(&path)?;
-            println!("imported {added} item(s) from {src}");
+            if replace {
+                println!("replaced dictionary with {added} term(s) from {src}");
+            } else {
+                println!("imported {added} item(s) from {src}");
+            }
             Ok(())
         }
         DictCommand::Alias { term, alias } => {
@@ -947,7 +972,8 @@ fn mic_mode(
                 | HoldEvent::SnippetUp
                 | HoldEvent::RememberWord
                 | HoldEvent::TempWord
-                | HoldEvent::ForgetWord => {}
+                | HoldEvent::ForgetWord
+                | HoldEvent::CorrectLast => {}
             })?);
             if toggling {
                 println!("press {label} to start, press again to stop, Ctrl+C to quit");
@@ -983,16 +1009,107 @@ fn now_millis() -> u64 {
         .unwrap_or(0)
 }
 
+fn eval_hotwords(home: &Path, lib_dir: Option<&Path>, wav: &Path, json: bool) -> Result<()> {
+    let settings = load_settings(home);
+    let dictionary = load_dictionary(home);
+    let store = Store::resolve(Some(home))?;
+    if !store.ready_for_streaming() {
+        bail!("热词回放需要已安装的 X-ASR 流式模型");
+    }
+    let lib = resolve_lib_dir(lib_dir)?;
+    let sherpa = Sherpa::shared(&lib)?;
+    let vocab = store.ensure_bpe_vocab()?;
+    let recognizer = local_voice::abi::OnlineRecognizer::with_hotwords(
+        &sherpa,
+        &store.require(Role::StreamEncoder)?,
+        &store.require(Role::StreamDecoder)?,
+        &store.require(Role::StreamJoiner)?,
+        &store.require(Role::StreamTokens)?,
+        settings.threads.max(1),
+        vocab.as_deref(),
+        settings.hotword_score(),
+    )?;
+    let clip = read_wav(wav)?;
+    let samples = to_target_rate(clip);
+    let mut targets = dictionary.hotword_terms();
+    targets.retain(|term| term.chars().count() > 1);
+    targets.truncate(8);
+    if targets.is_empty() {
+        targets.push("今天天气不错".to_string());
+    }
+    let mut distractors = Vec::new();
+    for entry in &dictionary.entries {
+        if !targets.iter().any(|term| term == &entry.term) {
+            continue;
+        }
+        for variant in &entry.variants {
+            if variant.chars().count() > 1 && !distractors.iter().any(|known| known == variant) {
+                distractors.push(variant.clone());
+            }
+        }
+    }
+    if distractors.is_empty() {
+        distractors.push("干扰热词".to_string());
+    }
+    let none = decode_stream(&recognizer, &samples, &[])?;
+    let reference = decode_stream(&recognizer, &samples, &targets)?;
+    let distractor = decode_stream(&recognizer, &samples, &distractors)?;
+    let report =
+        local_voice::eval::hotword_report(&none, &reference, &distractor, &targets, &distractors);
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        for arm in &report.arms {
+            println!(
+                "{} 目标命中 {} 干扰命中 {} 相对无热词有变化 {}",
+                arm.name,
+                arm.target_hits,
+                arm.distractor_hits,
+                if arm.changed { "是" } else { "否" }
+            );
+        }
+    }
+    Ok(())
+}
+
+fn decode_stream(
+    recognizer: &local_voice::abi::OnlineRecognizer,
+    samples: &[f32],
+    hotwords: &[String],
+) -> Result<String> {
+    let stream = recognizer.create_stream_with_hotwords(hotwords)?;
+    for chunk in samples.chunks(3_200) {
+        stream.accept(chunk, TARGET_RATE as i32);
+        stream.decode_ready();
+    }
+    let tail = vec![0.0f32; 8_000];
+    stream.accept(&tail, TARGET_RATE as i32);
+    stream.finish();
+    Ok(stream.text().trim().to_string())
+}
+
 fn eval_polish(home: &Path, file: Option<&Path>, json: bool) -> Result<()> {
     let settings = load_settings(home);
     let dictionary = load_dictionary(home);
-    let cases = if let Some(path) = file {
-        let text = std::fs::read_to_string(path)
-            .with_context(|| format!("无法读取对照文件 {}", path.display()))?;
-        serde_json::from_str(&text).context("对照文件需要是原文/期望句数组")?
+    let mut cases = if let Some(path) = file {
+        if path.extension().and_then(|ext| ext.to_str()) == Some("jsonl") {
+            local_voice::eval::load_eval_cases(path)
+                .with_context(|| format!("无法读取对照文件 {}", path.display()))?
+        } else {
+            let text = std::fs::read_to_string(path)
+                .with_context(|| format!("无法读取对照文件 {}", path.display()))?;
+            serde_json::from_str(&text).context("对照文件需要是原文/期望句数组")?
+        }
     } else {
         local_voice::eval::builtin_cases()
     };
+    if file.is_none() {
+        cases.extend(local_voice::eval::retain_live_eval_cases(
+            local_voice::eval::load_eval_cases(&local_voice::eval::eval_cases_path(home))
+                .context("无法读取 eval_cases.jsonl")?,
+            &dictionary,
+        ));
+    }
     let options = if file.is_some() {
         local_voice::rewrite::PolishOptions::load(home, &settings)
     } else {

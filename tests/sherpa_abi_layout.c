@@ -84,6 +84,14 @@ int main(void) {
            offsetof(SherpaOnnxOnlineRecognizerConfig, model_config.bpe_vocab));
     printf("online_max_active_paths %zu\n",
            offsetof(SherpaOnnxOnlineRecognizerConfig, max_active_paths));
+    printf("online_enable_endpoint %zu\n",
+           offsetof(SherpaOnnxOnlineRecognizerConfig, enable_endpoint));
+    printf("online_rule1 %zu\n",
+           offsetof(SherpaOnnxOnlineRecognizerConfig, rule1_min_trailing_silence));
+    printf("online_rule2 %zu\n",
+           offsetof(SherpaOnnxOnlineRecognizerConfig, rule2_min_trailing_silence));
+    printf("online_rule3 %zu\n",
+           offsetof(SherpaOnnxOnlineRecognizerConfig, rule3_min_utterance_length));
     printf("online_hotwords_score %zu\n",
            offsetof(SherpaOnnxOnlineRecognizerConfig, hotwords_score));
     return 0;

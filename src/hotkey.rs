@@ -12,6 +12,7 @@ pub enum HoldEvent {
     RememberWord,
     TempWord,
     ForgetWord,
+    CorrectLast,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -170,6 +171,12 @@ static WORD_SHORTCUTS: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 #[cfg(windows)]
 static WORD_PRESSED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 #[cfg(windows)]
+static CORRECTION_SHORTCUT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(windows)]
+static CORRECT_LAST_PRESSED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(windows)]
 const LLKHF_INJECTED: u32 = 0x10;
 #[cfg(windows)]
 const LLMHF_INJECTED: u32 = 0x01;
@@ -206,6 +213,23 @@ const WM_WORD_REMEMBER: u32 = 0x8000 + 28;
 const WM_WORD_TEMP: u32 = 0x8000 + 29;
 #[cfg(windows)]
 const WM_WORD_FORGET: u32 = 0x8000 + 30;
+#[cfg(windows)]
+const WM_CORRECT_LAST: u32 = 0x8000 + 31;
+
+/// Enable or disable Ctrl+Alt+F8 last-sentence correction without restarting the hook.
+pub fn set_correction_shortcut(enabled: bool) {
+    #[cfg(windows)]
+    {
+        CORRECTION_SHORTCUT.store(enabled, std::sync::atomic::Ordering::Relaxed);
+        if !enabled {
+            CORRECT_LAST_PRESSED.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = enabled;
+    }
+}
 
 /// Enable or disable Ctrl+Alt+F5/F6/F7 without restarting the hook.
 pub fn set_word_shortcuts(enabled: bool) {
@@ -317,6 +341,25 @@ impl HoldListener {
                                 && WORD_PRESSED.load(Ordering::Relaxed) == vk
                             {
                                 WORD_PRESSED.store(0, Ordering::Relaxed);
+                            }
+                        }
+                        return 1;
+                    }
+                    if CORRECTION_SHORTCUT.load(Ordering::Relaxed) && vk == 0x77 && ctrl_alt_down()
+                    {
+                        if thread_id != 0 {
+                            if message == WM_KEYDOWN || message == WM_SYSKEYDOWN {
+                                if !CORRECT_LAST_PRESSED.swap(true, Ordering::Relaxed) {
+                                    let _ = windows_sys::Win32::UI::WindowsAndMessaging::PostThreadMessageW(
+                                        thread_id,
+                                        WM_CORRECT_LAST,
+                                        0,
+                                        0,
+                                    );
+                                }
+                            } else if (message == WM_KEYUP || message == WM_SYSKEYUP)
+                                && CORRECT_LAST_PRESSED.swap(false, Ordering::Relaxed)
+                            {
                             }
                         }
                         return 1;
@@ -598,6 +641,7 @@ fn hold_event(message: u32) -> Option<HoldEvent> {
         WM_WORD_REMEMBER => Some(HoldEvent::RememberWord),
         WM_WORD_TEMP => Some(HoldEvent::TempWord),
         WM_WORD_FORGET => Some(HoldEvent::ForgetWord),
+        WM_CORRECT_LAST => Some(HoldEvent::CorrectLast),
         _ => None,
     }
 }

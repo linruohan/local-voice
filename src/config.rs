@@ -68,10 +68,20 @@ pub struct Settings {
     pub speech_repair: bool,
     /// Ctrl+Alt+F5/F6/F7 act on the selected short word.
     pub word_shortcuts: bool,
+    /// Ctrl+Alt+F8 corrects the last native sentence when a tail candidate exists.
+    pub correction_shortcut: bool,
     /// `streaming` uses X-ASR only. `offline` uses SenseVoice only.
     pub asr_mode: String,
     /// Manual-end dictation that splits internally on pauses and keeps PCM.
     pub long_dictation: bool,
+    /// Format the current draft during a mid-utterance pause. Off by default.
+    pub pause_precompute: bool,
+    /// Append accepted correction pairs to eval_cases.jsonl. Off by default.
+    pub save_eval_cases: bool,
+    /// Comma-separated process names where learning stays off, such as `keepass.exe`.
+    pub learn_skip_apps: String,
+    /// Feed a longer decoder silence after release when the last syllable is unstable.
+    pub conservative_tail: bool,
 }
 
 impl Default for Settings {
@@ -112,8 +122,13 @@ impl Default for Settings {
             remove_fillers: false,
             speech_repair: false,
             word_shortcuts: false,
+            correction_shortcut: false,
             asr_mode: "streaming".to_string(),
             long_dictation: false,
+            pause_precompute: false,
+            save_eval_cases: false,
+            learn_skip_apps: String::new(),
+            conservative_tail: false,
         }
     }
 }
@@ -173,6 +188,24 @@ impl Settings {
             return None;
         }
         Some(PathBuf::from(path))
+    }
+
+    /// True when the hold, snippet or correction key occupies F5–F7.
+    pub fn word_shortcut_conflict(&self) -> bool {
+        [&self.hold_key, &self.snippet_key, &self.correct_key]
+            .into_iter()
+            .any(|key| matches!(key.trim().to_ascii_uppercase().as_str(), "F5" | "F6" | "F7"))
+    }
+
+    pub fn learn_skipped(&self, app: &str) -> bool {
+        let app = app.trim();
+        if app.is_empty() {
+            return false;
+        }
+        self.learn_skip_apps
+            .split([',', '，', '、', ';', '；'])
+            .map(|part| part.trim())
+            .any(|part| !part.is_empty() && part.eq_ignore_ascii_case(app))
     }
 
     pub fn letter_word_list(&self) -> Vec<String> {
@@ -300,9 +333,18 @@ mod tests {
         assert!(!settings.remove_fillers);
         assert!(!settings.speech_repair);
         assert!(!settings.word_shortcuts);
+        assert!(!settings.correction_shortcut);
+        assert!(!settings.word_shortcut_conflict());
+        let mut conflict = Settings::default();
+        conflict.hold_key = "F6".to_string();
+        assert!(conflict.word_shortcut_conflict());
         assert_eq!(settings.asr_mode, "streaming");
         assert!(settings.streaming());
         assert!(!settings.long_dictation);
+        assert!(!settings.pause_precompute);
+        assert!(!settings.save_eval_cases);
+        assert!(settings.learn_skip_apps.is_empty());
+        assert!(!settings.conservative_tail);
         assert!(!settings.toggle_like());
     }
 

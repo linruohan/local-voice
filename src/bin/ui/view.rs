@@ -414,6 +414,26 @@ impl VoiceApp {
                             self.mark_settings_dirty();
                         }
                     });
+                ui.field("停顿预整理")
+                    .description("说话中途安静约半秒时先整理当前草稿，再开口就丢掉。默认关闭")
+                    .children(|ui| {
+                        if ui
+                            .switch(&mut self.settings.pause_precompute, "停顿时预整理")
+                            .changed()
+                        {
+                            self.mark_settings_dirty();
+                        }
+                    });
+                ui.field("保守尾音")
+                    .description("末字不稳时多补一段解码静音。默认关闭")
+                    .children(|ui| {
+                        if ui
+                            .switch(&mut self.settings.conservative_tail, "加长解码静音")
+                            .changed()
+                        {
+                            self.mark_settings_dirty();
+                        }
+                    });
                 ui.field("定稿标点")
                     .description("中文句子结尾没有标点时补上句号")
                     .children(|ui| {
@@ -498,7 +518,7 @@ impl VoiceApp {
                         }
                     });
                 ui.field("开关静音停止")
-                    .description("按一下开关模式下，说完后静音达到设定毫秒就自动结束。0 表示关闭")
+                    .description("按一下开关模式下，结合人声检测，静音达到设定毫秒就自动结束。还没听到人声时至少等 3 秒。0 表示关闭")
                     .children(|ui| {
                         let mut millis = self.settings.toggle_silence_ms as i32;
                         if ui.slider(&mut millis, 0..=10000).changed() {
@@ -556,7 +576,25 @@ impl VoiceApp {
                 {
                     self.save_dictionary();
                 }
+                if ui
+                    .switch(&mut self.settings.save_eval_cases, "记下改词评测样本")
+                    .changed()
+                {
+                    self.mark_settings_dirty();
+                }
             });
+            ui.field("不学习的应用")
+                .description("逗号分隔进程名，例如 keepass.exe。这些应用里的改字不会写入词库")
+                .children(|ui| {
+                    if ui
+                        .text_input(&mut self.settings.learn_skip_apps)
+                        .placeholder("keepass.exe, bitwarden.exe")
+                        .w_fill()
+                        .changed()
+                    {
+                        self.mark_settings_dirty();
+                    }
+                });
             ui.field("选词快捷键")
                 .description("选中短词后：Ctrl+Alt+F7 记住，Ctrl+Alt+F6 仅当前应用临时使用，Ctrl+Alt+F5 撤销")
                 .children(|ui| {
@@ -566,6 +604,23 @@ impl VoiceApp {
                     {
                         self.mark_settings_dirty();
                         local_voice::hotkey::set_word_shortcuts(self.settings.word_shortcuts);
+                    }
+                    if self.settings.word_shortcuts && self.settings.word_shortcut_conflict() {
+                        ui.text("听写键、模板键或纠错键占用了 F5 到 F7，选词快捷键会抢这些键")
+                            .muted();
+                    }
+                });
+            ui.field("纠正上一句")
+                .description("原生输入框整段仍对得上时，Ctrl+Alt+F8 改上一句的已知错法。需同时开启自动学习")
+                .children(|ui| {
+                    if ui
+                        .switch(&mut self.settings.correction_shortcut, "启用纠正上一句快捷键")
+                        .changed()
+                    {
+                        self.mark_settings_dirty();
+                        local_voice::hotkey::set_correction_shortcut(
+                            self.settings.correction_shortcut,
+                        );
                     }
                 });
 
@@ -640,6 +695,7 @@ impl VoiceApp {
             });
             ui.row().gap(8).w_fill().children(|ui| {
                 ui.text_input(&mut self.dict_path).placeholder("词库文件路径");
+                let _ = ui.switch(&mut self.import_replace, "导入时替换");
                 if ui.button("导出词库").clicked() {
                     match self.dictionary.save(std::path::Path::new(self.dict_path.trim())) {
                         Ok(()) => self.status = "词库已导出".to_string(),
@@ -649,10 +705,18 @@ impl VoiceApp {
                 if ui.button("导入词库").clicked() {
                     let backup = self.dictionary.clone();
                     let incoming = Dictionary::load(std::path::Path::new(self.dict_path.trim()));
-                    let added = self.dictionary.merge_from(&incoming);
+                    let added = if self.import_replace {
+                        self.dictionary.replace_from(&incoming)
+                    } else {
+                        self.dictionary.merge_from(&incoming)
+                    };
                     self.save_dictionary();
                     self.import_backup = Some(backup);
-                    self.status = format!("已合并 {added} 项");
+                    self.status = if self.import_replace {
+                        format!("已替换为 {added} 项")
+                    } else {
+                        format!("已合并 {added} 项")
+                    };
                 }
                 if self.import_backup.is_some() && ui.button("撤销导入").clicked() {
                     if let Some(backup) = self.import_backup.take() {
@@ -789,6 +853,7 @@ impl VoiceApp {
             ui.row().gap(8).children(|ui| {
                 if ui.button("学习这处修改").clicked() {
                     let outcome = self.dictionary.learn_outcome(&self.last, &self.corrected);
+                    self.record_eval_cases(&outcome);
                     if !outcome.applied.is_empty()
                         || !outcome.pending.is_empty()
                         || !outcome.undone.is_empty()
@@ -869,21 +934,6 @@ impl VoiceApp {
                     }
                     if ui.button("忽略").clicked() {
                         self.post_final_hint = None;
-                    }
-                });
-            }
-
-            if let Some(candidate) = self.field_candidate.clone() {
-                ui.separator();
-                ui.text("这次改字候选").muted();
-                ui.text(format!("{} → {}", candidate.spoken, candidate.edited));
-                ui.row().gap(8).children(|ui| {
-                    if ui.button("确认写入").clicked() {
-                        self.confirm_field_candidate();
-                    }
-                    if ui.button("丢掉这次").clicked() {
-                        self.field_candidate = None;
-                        self.status = "已丢掉这次改字候选".to_string();
                     }
                 });
             }
