@@ -6,7 +6,9 @@ use super::{log_line, typing, TypeCmd, VoiceApp, FIELD_WATCH};
 
 impl VoiceApp {
     pub(super) fn apply_final(&mut self, text: String) {
-        if self.runtime.discard_result || !self.runtime.recording {
+        // Release clears `recording` immediately, while Final arrives after
+        // tail capture and decoder flush. Only a cancelled utterance drops it.
+        if self.runtime.discard_result {
             let _ = local_voice::mic::take_last_final_repaired();
             self.typing.live_draft.reset();
             self.runtime.partial.clear();

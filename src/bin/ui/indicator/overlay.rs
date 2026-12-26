@@ -233,4 +233,6 @@ mod platform {
     pub(crate) fn hide(_overlay: &Overlay) {}
 }
 
+#[cfg(all(test, windows))]
+pub(crate) use platform::CLASS;
 pub(super) use platform::{hide, refresh, show};

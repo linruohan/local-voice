@@ -14,7 +14,7 @@ pub(super) fn resume_hasher<F>(
     resume: bool,
     total: u64,
     progress: &mut F,
-    mut buffer: &mut [u8],
+    buffer: &mut [u8],
 ) -> Result<(Sha256State, u64, u64)>
 where
     F: FnMut(u64, u64),

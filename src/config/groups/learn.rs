@@ -13,4 +13,3 @@ pub struct LearnSettings {
     /// Comma-separated process names where learning stays off, such as `keepass.exe`.
     pub learn_skip_apps: String,
 }
-
