@@ -20,7 +20,11 @@ impl Store {
         crate::hf::check_repo(repo)?;
         let url = crate::hf::resolve_url(repo, file);
         let name = file.rsplit('/').next().unwrap_or("model.bin");
-        let dir = self.models_dir().join("hf").join(repo.replace('/', "__"));
+        let dir = self
+            .models_dir()
+            .join("cache")
+            .join("hf")
+            .join(repo.replace('/', "__"));
         fs::create_dir_all(&dir)?;
         let target = dir.join(name);
         let part = dir.join(format!("{name}.part"));

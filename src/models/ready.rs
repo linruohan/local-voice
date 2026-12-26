@@ -29,7 +29,7 @@ impl Store {
     /// Directory Qwen3-ASR reads its tokenizer from (vocab.json, merges.txt,
     /// tokenizer_config.json under their canonical names).
     pub fn qwen3_tokenizer_dir(&self) -> PathBuf {
-        self.models_dir().join("asr").join("qwen3-tokenizer")
+        self.models_dir().join("qwen3").join("tokenizer")
     }
 
     /// Copy the hashed Qwen3 tokenizer files into a plain directory the
@@ -76,7 +76,7 @@ impl Store {
     }
 
     pub fn bpe_vocab_path(&self) -> PathBuf {
-        self.models_dir().join("asr").join("x-asr-bpe.vocab")
+        self.models_dir().join("x-asr").join("bpe.vocab")
     }
 
     pub fn missing_for_dictation(&self, need_speaker: bool, streaming: bool) -> usize {

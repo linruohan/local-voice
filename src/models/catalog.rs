@@ -38,6 +38,16 @@ impl Role {
         }
     }
 
+    /// Files the runtime requires under their original names inside a plain
+    /// directory (Qwen3 tokenizer); every other model file keeps the hash
+    /// prefix so two copies can live side by side.
+    pub fn keeps_canonical_name(self) -> bool {
+        matches!(
+            self,
+            Role::Qwen3Vocab | Role::Qwen3Merges | Role::Qwen3TokenizerConfig
+        )
+    }
+
     pub fn is_qwen3(self) -> bool {
         matches!(
             self,

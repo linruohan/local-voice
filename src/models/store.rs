@@ -15,14 +15,18 @@ impl Store {
     pub fn new(home: impl Into<PathBuf>) -> Self {
         let home = home.into();
         let models = home.join("models");
-        Self { home, models }
+        let store = Self { home, models };
+        store.migrate_layout();
+        store
     }
 
     pub fn with_models_dir(home: impl Into<PathBuf>, models: impl Into<PathBuf>) -> Self {
-        Self {
+        let store = Self {
             home: home.into(),
             models: models.into(),
-        }
+        };
+        store.migrate_layout();
+        store
     }
 
     pub fn resolve(explicit: Option<&Path>) -> Result<Self> {
@@ -56,12 +60,19 @@ impl Store {
         if !asset.subdir.is_empty() {
             dir = dir.join(asset.subdir);
         }
-        dir.join(local_name(asset))
+        if asset.role.keeps_canonical_name() {
+            dir.join(asset.file)
+        } else {
+            dir.join(local_name(asset))
+        }
     }
 
     pub(super) fn marker(&self, asset: &Asset) -> PathBuf {
-        let mut name = local_name(asset);
-        name.push_str(".verified");
+        let name = if asset.role.keeps_canonical_name() {
+            format!("{}.verified", asset.file)
+        } else {
+            format!("{}.verified", local_name(asset))
+        };
         self.path(asset).with_file_name(name)
     }
 

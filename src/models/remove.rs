@@ -37,7 +37,7 @@ impl Store {
             }
         }
         if id == "x-asr" {
-            let cache = self.models_dir().join("x-asr");
+            let cache = self.models_dir().join("cache").join("x-asr");
             if cache.exists() {
                 fs::remove_dir_all(&cache)?;
             }

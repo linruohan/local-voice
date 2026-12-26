@@ -19,6 +19,7 @@ mod download;
 mod fetch;
 mod hash;
 mod install;
+mod layout;
 mod prune;
 mod pull;
 mod ready;

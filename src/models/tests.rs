@@ -86,10 +86,18 @@ fn prune_install_cache_drops_unused_hf_zipformer() {
     let dir = std::env::temp_dir().join(format!("local-voice-prune-hf-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     let store = Store::new(&dir);
-    let leftover = store.models_dir().join("hf").join(UNUSED_HF_REPOS[0]);
+    let leftover = store
+        .models_dir()
+        .join("cache")
+        .join("hf")
+        .join(UNUSED_HF_REPOS[0]);
     fs::create_dir_all(&leftover).unwrap();
     fs::write(leftover.join("encoder-epoch-99-avg-1.int8.onnx"), b"old").unwrap();
-    let keep = store.models_dir().join("hf").join("someone__custom-model");
+    let keep = store
+        .models_dir()
+        .join("cache")
+        .join("hf")
+        .join("someone__custom-model");
     fs::create_dir_all(&keep).unwrap();
     fs::write(keep.join("model.onnx"), b"keep").unwrap();
     store.prune_install_cache();
@@ -319,5 +327,83 @@ fn remove_model_deletes_only_its_files() {
     // VAD is shared and stays.
     assert!(store.is_installed(asset(Role::Vad)));
     assert!(store.remove_model("sensevoice").is_err());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn old_flat_layout_migrates_to_per_model_folders() {
+    let dir = std::env::temp_dir().join(format!("local-voice-layout-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let first = Store::new(&dir);
+    let models = first.models_dir().to_path_buf();
+    let write_old = |path: std::path::PathBuf, body: &[u8]| {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, body).unwrap();
+    };
+    let asr = asset(Role::AsrModel);
+    write_old(models.join("asr").join(local_name(asr)), b"sv");
+    write_old(
+        models
+            .join("asr")
+            .join(format!("{}.verified", local_name(asr))),
+        b"ok",
+    );
+    let vad = asset(Role::Vad);
+    write_old(models.join(local_name(vad)), b"vad");
+    let qwen = asset(Role::Qwen3Conv);
+    write_old(
+        models.join("asr").join("qwen3").join(local_name(qwen)),
+        b"qw",
+    );
+    let vocab = asset(Role::Qwen3Vocab);
+    write_old(
+        models.join("asr").join("qwen3").join(local_name(vocab)),
+        b"vocab",
+    );
+    write_old(
+        models
+            .join("asr")
+            .join("qwen3-tokenizer")
+            .join("tokenizer_config.json"),
+        b"cfg",
+    );
+    write_old(models.join("asr").join("x-asr-bpe.vocab"), b"bpe");
+    let stream = asset(Role::StreamEncoder);
+    write_old(models.join("asr").join(local_name(stream)), b"stream");
+    write_old(
+        models
+            .join("x-asr")
+            .join("sherpa-onnx-x-asr-dir")
+            .join("encoder.int8.onnx"),
+        b"cache",
+    );
+
+    let store = Store::with_models_dir(dir.clone(), models.clone());
+    assert_eq!(fs::read(store.path(asr)).unwrap(), b"sv");
+    assert!(store.marker(asr).is_file());
+    assert_eq!(fs::read(store.path(vad)).unwrap(), b"vad");
+    assert_eq!(fs::read(store.path(qwen)).unwrap(), b"qw");
+    assert_eq!(
+        fs::read(store.qwen3_tokenizer_dir().join("vocab.json")).unwrap(),
+        b"vocab"
+    );
+    assert_eq!(
+        fs::read(store.qwen3_tokenizer_dir().join("tokenizer_config.json")).unwrap(),
+        b"cfg"
+    );
+    assert_eq!(fs::read(store.bpe_vocab_path()).unwrap(), b"bpe");
+    assert!(models
+        .join("cache")
+        .join("x-asr")
+        .join("sherpa-onnx-x-asr-dir")
+        .join("encoder.int8.onnx")
+        .is_file());
+    assert_eq!(fs::read(store.path(stream)).unwrap(), b"stream");
+    assert!(!models.join("asr").exists());
+    assert!(!models.join("asr").join("qwen3-tokenizer").exists());
+    // A second Store open (migration runs again) must keep the new x-asr folder.
+    let again = Store::with_models_dir(dir.clone(), models.clone());
+    assert_eq!(fs::read(again.path(stream)).unwrap(), b"stream");
+    assert_eq!(fs::read(again.path(asr)).unwrap(), b"sv");
     let _ = fs::remove_dir_all(&dir);
 }

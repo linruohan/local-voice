@@ -202,7 +202,9 @@ local-voice mic --hold-key F8 --trigger toggle   # 按一下开关
 %APPDATA%\local-voice\models
 ```
 
-（即 `C:\Users\<你>\AppData\Roaming\local-voice\models`；若在应用「模型」页改过「模型目录」，解压到那个目录。保留 `asr\...` 子目录结构，不要改哈希文件名。每个 zip 根目录都带一份 `README.txt`，写明同样的路径、文件清单和依赖。）
+（即 `C:\Users\<你>\AppData\Roaming\local-voice\models`；若在应用「模型」页改过「模型目录」，解压到那个目录。保留压缩包内的子目录结构，不要改哈希文件名。每个 zip 根目录都带一份 `README.txt`，写明同样的路径、文件清单和依赖。）
+
+当前模型目录按模型分文件夹：`sensevoice/`、`qwen3/`（含 `qwen3/tokenizer/` 规范名文件）、`x-asr/`（含 `bpe.vocab`）、`vad/`、`speaker/`，缓存与临时下载放在 `cache/`。旧版扁平的 `asr/`、根目录散放与 `asr/qwen3-tokenizer/` 布局会在启动时自动迁移过来（旧 zip 解压后也会被自动整理），无需手工挪文件。
 
 | Release 资源（v0.6.0） | 包含内容 | 大小 |
 | --- | --- | --- |

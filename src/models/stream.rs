@@ -26,7 +26,7 @@ impl Store {
             return Ok(Vec::new());
         }
 
-        let cache = self.models_dir().join("x-asr");
+        let cache = self.models_dir().join("cache").join("x-asr");
         fs::create_dir_all(&cache)?;
         let archive = cache.join(XASR_ARCHIVE_FILE);
         if !(archive.is_file()

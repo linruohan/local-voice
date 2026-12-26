@@ -17,7 +17,7 @@ impl Store {
         if !self.ready_for_streaming() {
             return;
         }
-        let cache = self.models_dir().join("x-asr");
+        let cache = self.models_dir().join("cache").join("x-asr");
         let archive = cache.join(XASR_ARCHIVE_FILE);
         let extracted = cache.join(XASR_DIR_NAME);
         let _ = fs::remove_file(&archive);
@@ -28,7 +28,7 @@ impl Store {
     }
 
     fn prune_unused_hf_cache(&self) {
-        let hf = self.models_dir().join("hf");
+        let hf = self.models_dir().join("cache").join("hf");
         for repo in UNUSED_HF_REPOS {
             let dir = hf.join(repo);
             if dir.is_dir() {
