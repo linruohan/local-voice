@@ -10,6 +10,7 @@ impl Engine {
     pub(in crate::pipeline) fn recognize_clip(
         &self,
         samples: &[f32],
+        gate: &[f32],
         start: f32,
         end: f32,
         sample_rate: u32,
@@ -23,12 +24,10 @@ impl Engine {
         let mut rejected = false;
 
         if let (Some(print), Some(extractor)) = (voiceprint, &self.extractor) {
-            if let Some(embedding) = extractor.embed(samples) {
+            if let Some(embedding) = extractor.embed(gate) {
                 let value = print.score(&embedding);
                 score = Some(value);
-                if value < thresholds.threshold
-                    && gate::enough_speech_for_gate(samples, sample_rate)
-                {
+                if value < thresholds.threshold && gate::enough_speech_for_gate(gate, sample_rate) {
                     rejected = true;
                 }
             }

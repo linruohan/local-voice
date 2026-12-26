@@ -42,6 +42,14 @@ pub fn padded_for_asr(samples: &[f32], sample_rate: u32) -> Cow<'_, [f32]> {
 /// ([`crate::dsp::process_file`]). `None` when the switch is off: the audio
 /// is recognized as it came (the voiceprint gate always scores the original
 /// audio, never this copy).
+/// The raw audio under a speech clip (start in samples, length in samples),
+/// when it lies inside `raw`: the voiceprint gate reads this slice so it
+/// always scores the audio as it was recorded, not the cleaned copy.
+pub(in crate::pipeline) fn raw_under(raw: &[f32], start: i32, len: usize) -> Option<&[f32]> {
+    let start = usize::try_from(start).ok()?;
+    raw.get(start..start.checked_add(len)?)
+}
+
 pub fn cleaned_for_asr(samples: &[f32], sample_rate: u32, clean: bool) -> Option<Vec<f32>> {
     if !clean {
         return None;

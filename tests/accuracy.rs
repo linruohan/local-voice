@@ -138,3 +138,54 @@ fn default_settings_transcribe_the_sample() {
     let text = transcribe(&home, &samples, settings.engine.sound_clean);
     assert_eq!(text, EXPECTED);
 }
+
+/// The voiceprint gate always reads the raw audio: cleaning the copy sent to
+/// the recognizer must not change the speaker scores (and so near the
+/// threshold, who is accepted).
+#[test]
+#[ignore = "needs models: set LV_TEST_HOME"]
+fn voiceprint_scores_do_not_depend_on_sound_cleaning() {
+    let Some(home) = test_home() else {
+        return;
+    };
+    let path = home.join("voiceprint.json");
+    if !path.is_file() {
+        eprintln!("skipped: no voiceprint.json in LV_TEST_HOME");
+        return;
+    }
+    let samples = sample(&home);
+    let scores = |clean: bool| -> Vec<f32> {
+        let store = Store::with_models_dir(home.clone(), home.join("models"));
+        let mut engine = Engine::new(EngineOptions {
+            lib_dir: None,
+            store: &store,
+            language: Some("zh"),
+            threads: 4,
+            need_vad: true,
+            need_speaker: true,
+            need_asr: true,
+            clean,
+        })
+        .expect("engine loads the installed models");
+        let print = local_voice::gate::Voiceprint::load(&path).expect("voiceprint.json");
+        let limits = thresholds("standard").expect("standard thresholds");
+        engine
+            .transcribe(&samples, TARGET_RATE, true, Some(&print), limits)
+            .expect("transcription")
+            .segments
+            .iter()
+            .map(|segment| segment.speaker_score.unwrap_or(0.0))
+            .collect()
+    };
+    let cleaned = scores(true);
+    let raw = scores(false);
+    println!("scores clean={cleaned:?} raw={raw:?}");
+    assert_eq!(cleaned.len(), raw.len());
+    assert!(!cleaned.is_empty());
+    for (a, b) in cleaned.iter().zip(raw.iter()) {
+        assert!(
+            (a - b).abs() < 1e-4,
+            "gate must hear the raw audio: {a} vs {b}"
+        );
+    }
+}

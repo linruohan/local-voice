@@ -29,9 +29,10 @@ impl Engine {
         }
 
         // Sound processing before the voice activity detection and the
-        // recognizer: high-pass, one gain from the speech, the limiter.
+        // recognizer: high-pass, one gain from the speech, the limiter. The
+        // voiceprint gate keeps the raw audio.
         let cleaned = cleaned_for_asr(samples, sample_rate, self.clean);
-        let samples: &[f32] = cleaned.as_deref().unwrap_or(samples);
+        let asr: &[f32] = cleaned.as_deref().unwrap_or(samples);
 
         let mut pieces: Vec<String> = Vec::new();
         let split_with_vad = use_vad && self.vad.is_some() && duration >= SHORT_UTTERANCE_SECONDS;
@@ -41,13 +42,15 @@ impl Engine {
                 bail!("VAD 未加载");
             };
             vad.reset();
-            let speech =
-                gate::merge_short_neighbors(gate::extract_speech(vad, samples), sample_rate);
+            let speech = gate::merge_short_neighbors(gate::extract_speech(vad, asr), sample_rate);
             for clip in speech {
                 let clip_seconds = clip.samples.len() as f32 / sample_rate as f32;
                 let start = clip.start.max(0) as f32 / sample_rate as f32;
+                let gate_samples = super::raw_under(samples, clip.start, clip.samples.len())
+                    .unwrap_or(&clip.samples);
                 self.recognize_clip(
                     &clip.samples,
+                    gate_samples,
                     start,
                     start + clip_seconds,
                     sample_rate,
@@ -59,6 +62,7 @@ impl Engine {
             }
         } else {
             self.recognize_clip(
+                asr,
                 samples,
                 0.0,
                 duration,

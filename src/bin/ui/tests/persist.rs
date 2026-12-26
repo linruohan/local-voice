@@ -54,6 +54,21 @@ fn recognition_page_shows_device_and_preview_controls() {
 }
 
 #[test]
+fn sound_cleaning_switch_is_present_and_persists_off() {
+    let mut harness = harness("sound-clean");
+    assert!(harness.find(Role::Switch, "启用声音优化").is_some());
+    assert!(harness.app.settings.engine.sound_clean, "default is on");
+    harness.click(Role::Switch, "启用声音优化");
+    harness.frame();
+    assert!(!harness.app.settings.engine.sound_clean);
+    let text = std::fs::read_to_string(settings_path(&harness.app.home)).unwrap_or_default();
+    assert!(
+        text.contains("\"sound_clean\": false"),
+        "sound cleaning switch was not saved: {text}"
+    );
+}
+
+#[test]
 fn adding_a_dictionary_term_persists_it() {
     let home = temp_home("dict");
     let mut harness = Harness::with(

@@ -81,3 +81,20 @@ fn clean_gate_on_keeps_a_normal_clip_the_same_length_and_range() {
     assert!(cleaned.iter().all(|value| value.is_finite()));
     assert!(cleaned.iter().all(|value| value.abs() <= 1.0));
 }
+
+#[test]
+fn raw_under_slices_the_recorded_audio_only_inside_bounds() {
+    let raw: Vec<f32> = (0..100).map(|i| i as f32).collect();
+    assert_eq!(raw_under(&raw, 10, 20), Some(&raw[10..30]));
+    assert_eq!(raw_under(&raw, 0, 100), Some(&raw[..]));
+    assert_eq!(raw_under(&raw, 90, 10), Some(&raw[90..]));
+    assert_eq!(raw_under(&raw, 90, 11), None, "past the end");
+    assert_eq!(raw_under(&raw, -1, 5), None, "negative start");
+    assert_eq!(
+        raw_under(&raw, i32::MAX, 1),
+        None,
+        "start overflows the sum"
+    );
+    assert_eq!(raw_under(&raw, 0, usize::MAX), None);
+    assert_eq!(raw_under(&[], 0, 0), Some(&[][..]));
+}
