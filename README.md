@@ -39,11 +39,11 @@ WAV / 麦克风 → 重采样到 16 kHz、单声道 → 声音优化（整段一
 | 声纹录入 | 3 段、每段 ≥2s、≤30s、自一致度 ≥0.6 | `src/gate/speech.rs::build_enrollment` |
 | 模型文件 | `%APPDATA%\Cindy\voice-models\`，按 sha256 命名 + `.verified` 标记 | `src/models/`，按模型分目录（`sensevoice/`、`qwen3/`、`qwen3/tokenizer/`、`x-asr/`、`vad/`、`speaker/`，缓存放 `cache/`），同名同 sha256 |
 
-Cindy 用 Electron utility process 跑推理以避免阻塞 UI。本项目把识别放进独立线程：采集线程做重采样和 VAD，识别线程跑 SenseVoice 定稿（流式模式下流式草稿也在同一线程），CLI 与桌面共用 `Session`。
+Cindy 用 Electron utility process 跑推理以避免阻塞 UI。本项目把识别放进独立线程：采集线程做重采样和 VAD，识别线程跑定稿模型识别（`sensevoice` 或 `qwen3-0.6b`，流式模式下流式草稿也在同一线程），CLI 与桌面共用 `Session`。
 
 ## 与 Voxt 本地链路的对齐
 
-对照 `D:\codehub\sglang-omni\Voxt`（SGLang-Omni 团队的 macOS 语音输入应用）的本地识别链路：用户实际跑的是 Voxt + SenseVoice small、关掉语言模型整理，所以对齐的是这一档——定稿模型保持 SenseVoice，流程和声音前级照 Voxt 来，不引入 LLM 整理层，全部本地离线。
+对照 `D:\codehub\sglang-omni\Voxt`（SGLang-Omni 团队的 macOS 语音输入应用）的本地识别链路：用户实际跑的是 Voxt + SenseVoice small、关掉语言模型整理，所以默认对齐的是这一档——定稿默认 SenseVoice，也可切到 Qwen3-ASR 0.6B；流程和声音前级照 Voxt 来，不引入 LLM 整理层，全部本地离线。
 
 | 环节 | Voxt（本地、关掉整理） | 本项目 | 说明 |
 | --- | --- | --- | --- |
@@ -206,13 +206,13 @@ local-voice mic --hold-key F8 --trigger toggle   # 按一下开关
 
 当前模型目录按模型分文件夹：`sensevoice/`、`qwen3/`（含 `qwen3/tokenizer/` 规范名文件）、`x-asr/`（含 `bpe.vocab`）、`vad/`、`speaker/`，缓存与临时下载放在 `cache/`。旧版扁平的 `asr/`、根目录散放与 `asr/qwen3-tokenizer/` 布局会在启动时自动迁移过来（旧 zip 解压后也会被自动整理），无需手工挪文件。
 
-| Release 资源（v0.6.0） | 包含内容 | 大小 |
+| Release 资源（v0.6.0） | 包含内容（zip 内旧布局，解压后自动整理） | 大小 |
 | --- | --- | --- |
-| `local-voice-models-sensevoice.zip` | `asr\c71f0ce00bec95b0-sensevoice-small-int8.onnx`、`asr\f449eb28dc567533-sensevoice-small-tokens.txt`（各含 `.verified`） | 约 157 MB |
-| `local-voice-models-qwen3-0.6b.zip` | `asr\qwen3\` 下 `d22dc4423e0940e4-conv_frontend.onnx`、`60748d3e6744a57c-encoder.int8.onnx`、`4f6885be5959ae26-decoder.int8.onnx`、`ca10d7e9fb3ed185-vocab.json`、`8831e4f1a0444713-merges.txt`、`4942d00560426680-tokenizer_config.json`（各含 `.verified`），以及运行时副本 `asr\qwen3-tokenizer\{vocab.json,merges.txt,tokenizer_config.json}` | 约 815 MB |
-| `local-voice-models-x-asr.zip` | `asr\908596dcc137a73b-x-asr-encoder.int8.onnx`、`asr\a1cbc9eac2d5e3fb-x-asr-decoder.onnx`、`asr\aedb7fa697b2ab43-x-asr-joiner.int8.onnx`、`asr\b818a60878b9aae9-x-asr-tokens.txt`、`asr\f87a38025a5fdd1e-x-asr-bpe.model`（各含 `.verified`），以及派生热词词表 `asr\x-asr-bpe.vocab` | 约 126 MB |
-| `local-voice-models-silero-vad.zip` | `9e2449e1087496d8-silero_vad.onnx`（含 `.verified`） | 约 0.5 MB |
-| `local-voice-models-speaker.zip` | `aa3cfc16963a1058-3dspeaker_campplus_zh_en_16k_advanced.onnx`（含 `.verified`） | 约 25 MB |
+| `local-voice-models-sensevoice.zip` | `asr\c71f0ce00bec95b0-sensevoice-small-int8.onnx`、`asr\f449eb28dc567533-sensevoice-small-tokens.txt`（各含 `.verified`）→ 迁移到 `sensevoice\` | 约 157 MB |
+| `local-voice-models-qwen3-0.6b.zip` | `asr\qwen3\` 下 `d22dc4423e0940e4-conv_frontend.onnx`、`60748d3e6744a57c-encoder.int8.onnx`、`4f6885be5959ae26-decoder.int8.onnx`、`ca10d7e9fb3ed185-vocab.json`、`8831e4f1a0444713-merges.txt`、`4942d00560426680-tokenizer_config.json`（各含 `.verified`），以及 `asr\qwen3-tokenizer\{vocab.json,merges.txt,tokenizer_config.json}` → 迁移到 `qwen3\` 与 `qwen3\tokenizer\` | 约 815 MB |
+| `local-voice-models-x-asr.zip` | `asr\908596dcc137a73b-x-asr-encoder.int8.onnx`、`asr\a1cbc9eac2d5e3fb-x-asr-decoder.onnx`、`asr\aedb7fa697b2ab43-x-asr-joiner.int8.onnx`、`asr\b818a60878b9aae9-x-asr-tokens.txt`、`asr\f87a38025a5fdd1e-x-asr-bpe.model`（各含 `.verified`），以及 `asr\x-asr-bpe.vocab` → 迁移到 `x-asr\` | 约 126 MB |
+| `local-voice-models-silero-vad.zip` | `9e2449e1087496d8-silero_vad.onnx`（含 `.verified`）→ 迁移到 `vad\` | 约 0.5 MB |
+| `local-voice-models-speaker.zip` | `aa3cfc16963a1058-3dspeaker_campplus_zh_en_16k_advanced.onnx`（含 `.verified`）→ 迁移到 `speaker\` | 约 25 MB |
 
 依赖：任一 ASR 包（sensevoice / qwen3-0.6b）都要配 `silero-vad`；声纹门控另需 `speaker`（也可从 `%APPDATA%\Cindy\voice-models` 用「从目录导入」）；`x-asr` 只是流式草稿，可不装或关闭。解压后重启应用，模型页应显示「已安装/当前使用」；若显示未校验，点「校验」按 sha256 重新校验即可。删除模型文件前如有录音，会等录完再卸载并回退到可用模型。
 
@@ -595,19 +595,26 @@ cargo test --test accuracy -- --ignored --nocapture
 
 ## 模型清单
 
-| 角色 | 文件 | 大小 | sha256 |
-| --- | --- | --- | --- |
-| ASR | `sensevoice-small-int8.onnx` | 239,233,841 | `c71f0ce0…cd51` |
-| 词表 | `sensevoice-small-tokens.txt` | 315,894 | `f449eb28…a1dc` |
-| VAD | `silero_vad.onnx` | 643,854 | `9e2449e1…1fd6` |
-| 声纹 | `3dspeaker_campplus_zh_en_16k_advanced.onnx` | 28,281,164 | `aa3cfc16…ceba2` |
-| 流式编码器 | `x-asr-encoder.int8.onnx` | 155,278,641 | `908596dc…eb1e` |
-| 流式解码器 | `x-asr-decoder.onnx` | 11,309,084 | `a1cbc9ea…c257` |
-| 流式 joiner | `x-asr-joiner.int8.onnx` | 2,581,422 | `aedb7fa6…63b3` |
-| 流式词表 | `x-asr-tokens.txt` | 58,806 | `b818a608…a27c` |
-| 流式 BPE | `x-asr-bpe.model` | 119,265 | `f87a3802…ca5f` |
+| 角色 | 分模型目录 | 文件 | 大小 | sha256 |
+| --- | --- | --- | --- | --- |
+| ASR（sensevoice） | `sensevoice/` | `sensevoice-small-int8.onnx` | 239,233,841 | `c71f0ce0…cd51` |
+| 词表（sensevoice） | `sensevoice/` | `sensevoice-small-tokens.txt` | 315,894 | `f449eb28…a1dc` |
+| Qwen3 conv frontend | `qwen3/` | `conv_frontend.onnx` | 44,148,281 | `d22dc442…ef9e` |
+| Qwen3 encoder | `qwen3/` | `encoder.int8.onnx` | 182,491,662 | `60748d3e…a9d9` |
+| Qwen3 decoder | `qwen3/` | `decoder.int8.onnx` | 755,914,231 | `4f6885be…5771` |
+| Qwen3 tokenizer | `qwen3/tokenizer/` | `vocab.json`（规范名） | 2,776,833 | `ca10d7e9…0910` |
+| Qwen3 tokenizer | `qwen3/tokenizer/` | `merges.txt`（规范名） | 1,671,853 | `8831e4f1…d04d5` |
+| Qwen3 tokenizer | `qwen3/tokenizer/` | `tokenizer_config.json`（规范名） | 12,487 | `4942d005…c4c` |
+| VAD | `vad/` | `silero_vad.onnx` | 643,854 | `9e2449e1…1fd6` |
+| 声纹 | `speaker/` | `3dspeaker_campplus_zh_en_16k_advanced.onnx` | 28,281,164 | `aa3cfc16…ceba2` |
+| 流式编码器 | `x-asr/` | `x-asr-encoder.int8.onnx` | 155,278,641 | `908596dc…eb1e` |
+| 流式解码器 | `x-asr/` | `x-asr-decoder.onnx` | 11,309,084 | `a1cbc9ea…c257` |
+| 流式 joiner | `x-asr/` | `x-asr-joiner.int8.onnx` | 2,581,422 | `aedb7fa6…63b3` |
+| 流式词表 | `x-asr/` | `x-asr-tokens.txt` | 58,806 | `b818a608…a27c` |
+| 流式 BPE | `x-asr/` | `x-asr-bpe.model` | 119,265 | `f87a3802…ca5f` |
+| 流式派生词表 | `x-asr/` | `bpe.vocab` | — | 运行时从 bpe.model 生成 |
 
-本地文件名是 `<sha256 前 16 位>-<原文件名>`，与 Cindy 的命名一致，所以 `models import` 可以直接按校验和命中。导入/下载后写 `.verified` 标记，`models verify` 会重新算一遍 sha256。
+除 `qwen3/tokenizer/` 下三个运行时要求规范名的文件外，本地文件名是 `<sha256 前 16 位>-<原文件名>`，与 Cindy 的命名一致，所以 `models import` 可以直接按校验和命中。导入/下载后写 `.verified` 标记，`models verify` 会重新算一遍 sha256。
 
 ## 实现要点
 
@@ -619,9 +626,9 @@ cargo test --test accuracy -- --ignored --nocapture
 
 **重采样**：文件输入和麦克风输入在降采样前都会先做抗混叠低通，再做立方插值。麦克风路径用带相位的流式重采样，并复用输出缓冲。
 
-**声音优化只碰送识别的那份副本**：按住说话时每段音频在 `RecognitionParts::transcribe_buffer` 里经 `dsp::process_file`（高通 → 整段增益 → 限制器）后再送 SenseVoice，文件转写同样在 `Engine::transcribe` 里先处理整段（VAD 也听处理后的，句首句尾更稳）。声纹门控始终拿原始音频：按住说话的 `gate_allows` 用 VAD 切出来的原始段，文件转写用 `raw_under` 按同一时间段从原始波形切回来再打分。长度不变是这层的前提（滤波和增益都逐样本），切回来的片段才能和识别片段一一对应。
+**声音优化只碰送识别的那份副本**：按住说话时每段音频在 `RecognitionParts::transcribe_buffer` 里经 `dsp::process_file`（高通 → 整段增益 → 限制器）后再送定稿模型（SenseVoice 或 Qwen3-ASR 0.6B），文件转写同样在 `Engine::transcribe` 里先处理整段（VAD 也听处理后的，句首句尾更稳）。声纹门控始终拿原始音频：按住说话的 `gate_allows` 用 VAD 切出来的原始段，文件转写用 `raw_under` 按同一时间段从原始波形切回来再打分。长度不变是这层的前提（滤波和增益都逐样本），切回来的片段才能和识别片段一一对应。
 
-**流式草稿和定稿分开**：X-ASR 只接预览队列里的音频（`PreviewBus`），刷新草稿文字，不再产出 Final；VAD 断句或松键时 SenseVoice 对这段音频重识别，`RecognitionParts::transcribe_buffer` 出定稿。原来 X-ASR 那套补解码静音、文本稳定判定、整段兜底都删了：定稿不再依赖流式解码器的状态，松键后的延迟从「补 1.2–1.6 秒解码静音」变成一次 SenseVoice 推理（7 秒话约 0.3–0.6 秒）。X-ASR 没装或加载失败时草稿也改用 SenseVoice，定稿路径不变。
+**流式草稿和定稿分开**：X-ASR 只接预览队列里的音频（`PreviewBus`），刷新草稿文字，不再产出 Final；VAD 断句或松键时由所选定稿模型（sensevoice / qwen3-0.6b）对这段音频重识别，`RecognitionParts::transcribe_buffer` 出定稿。原来 X-ASR 那套补解码静音、文本稳定判定、整段兜底都删了：定稿不再依赖流式解码器的状态，松键后的延迟从「补 1.2–1.6 秒解码静音」变成一次定稿模型推理（SenseVoice 7 秒话约 0.3–0.6 秒）。X-ASR 没装或加载失败时草稿改用定稿模型预览，定稿路径不变。
 
 ## 已验证
 
@@ -637,7 +644,7 @@ cargo test --test accuracy -- --ignored --nocapture
   - 叠 −35 dBFS 的 50 Hz 嗡声（含 100 Hz 二次谐波）：开着仍认出 `今天天气不错`、`我们下午3点开会` 两句；这一档下关掉也能认出前两句，差别只在第三句的顿号（开着 `笔记本电脑`，关掉 `笔记本、电脑`）。
   - `long.wav`（210s、57 段）开、关只有 3 段不同：段 5 和 36 是同一句的逗号有无互换，段 47 的「长音频」两种都没认对、错法不同；其余 54 段逐字一致。
   - 开、关声音优化，逐段声纹分完全相同（0.1233 / 0.0741 / 0.1099）：门控读的是原始音频。
-- 流式模式定稿：`mic::flow_tests` 里 VAD 段交给识别线程，Final 只有 SenseVoice 出的那一条；长篇听写两段只出一个 Final，中途不出字。
+- 流式模式定稿：`mic::flow_tests` 里 VAD 段交给识别线程，Final 由定稿模型（SenseVoice / Qwen3-ASR 0.6B）重新识别出那一条；长篇听写两段只出一个 Final，中途不出字。
 - 桌面版：启动后只有托盘，再次启动会单实例转发并弹出设置页；左侧 6 项导航；设置改动自动写入 `settings.json`。
 - 后台按键：无窗口状态下按配置键开始/停止采集；`toggle` 模式下第二次按下变成停止。
 - 连续两段：先说长句、松开后再说短句，两条都能出结果。
@@ -646,7 +653,7 @@ cargo test --test accuracy -- --ignored --nocapture
 - 光标话筒：按住按键时在光标右下方出现暖橙色话筒指示，松开即消失。
 - 自动保存：改线程数后直接读 `settings.json` 即可看到新值。
 - 光标输出：识别完成默认把文字输入到当前光标（`type_at_cursor` 开关控制）。
-- HuggingFace：`models search` / `models files` 可用；`models download --source hf` 会下载并校验 SenseVoice、词表、VAD 和 X-ASR 流式模型（含 `bpe.model`），声纹模型需 `models import` 或 `models pull`。
+- HuggingFace：`models search` / `models files` 可用；`models download --source hf`（或 `models download --model qwen3-0.6b` 等单模型）会下载并校验 SenseVoice、Qwen3-ASR 0.6B、VAD 和 X-ASR 流式模型（含 `bpe.model`），自动回退 `hf-mirror.com`；声纹模型需 `models import` 或 `models pull`。
 
 ## 限制
 
@@ -656,7 +663,7 @@ cargo test --test accuracy -- --ignored --nocapture
 - 声纹模型没有 HuggingFace 同 sha256 镜像，`models download --source hf` 会跳过它，需要 `models import` 或 `models pull`。
 - 按住说话的全局钩子只在 Windows 实现；其它平台 `HoldListener::start` 直接返回错误。
 - 光标输入用 `SendInput`（`KEYEVENTF_UNICODE`）。提权窗口（管理员终端、管理员 IDE 等）只有同等级进程才能注入输入，所以 UI 启动时若未提权会自动用 `runas` 以管理员身份重启；UAC 被拒时继续以普通权限运行，托盘菜单也提供「以管理员身份重启」，输入到提权窗口时会提示。
-- 模型需要自己提供下载地址：`models download` 按 `<base>/voice-models/<sha256>.<ext>` 取文件，仓库不附带 240MB 权重。
-- 定稿仍是 SenseVoice-small：没有引入 Qwen3-ASR 0.6B / 1.7B 这类更大的定稿模型，口音、人名、中英混说的上限还在小型模型那一档（`sherpa-onnx` 1.13.8 已带 Qwen3-ASR 离线模型，要加可以直接接）。
+- 模型需要自己提供下载地址：`models download` 按 `<base>/voice-models/<sha256>.<ext>` 取文件（也支持 `--model` 单模型；应用模型页从 HuggingFace / hf-mirror 下载），仓库不附带模型权重（SenseVoice + Qwen3-ASR 0.6B + X-ASR 合计约 1.3 GB）。
+- 定稿模型可选 SenseVoice-small（默认）或 Qwen3-ASR 0.6B；更大的 Qwen3-ASR 1.7B 未引入，口音/人名/中英混说的上限取决于所选模型，可在两者之间切换并自动回退。
 - 按「保持本地识别」的原则没有做 Voxt 的 LLM 整理层（口头语、改口、语义级标点的清理）：只有确定性规则（数字、拼读、词库纠偏、显式改口修复）。
 - 声音优化没有照搬 Voxt 那套「原始 + 滤波取并集」给 VAD：silero VAD 本身抗噪，直接听原始音频。
