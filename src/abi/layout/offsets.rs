@@ -7,6 +7,17 @@ pub(in crate::abi) const SENSE_VOICE_MODEL_OFFSET: usize = 160;
 pub(in crate::abi) const SENSE_VOICE_LANGUAGE_OFFSET: usize = 168;
 pub(in crate::abi) const SENSE_VOICE_ITN_OFFSET: usize = 176;
 pub(in crate::abi) const DECODING_METHOD_OFFSET: usize = 528;
+pub(in crate::abi) const MODEL_TYPE_OFFSET: usize = 128;
+pub(in crate::abi) const QWEN3_CONV_FRONTEND_OFFSET: usize = 416;
+pub(in crate::abi) const QWEN3_ENCODER_OFFSET: usize = 424;
+pub(in crate::abi) const QWEN3_DECODER_OFFSET: usize = 432;
+pub(in crate::abi) const QWEN3_TOKENIZER_OFFSET: usize = 440;
+pub(in crate::abi) const QWEN3_MAX_TOTAL_LEN_OFFSET: usize = 448;
+pub(in crate::abi) const QWEN3_MAX_NEW_TOKENS_OFFSET: usize = 452;
+pub(in crate::abi) const QWEN3_TEMPERATURE_OFFSET: usize = 456;
+pub(in crate::abi) const QWEN3_TOP_P_OFFSET: usize = 460;
+pub(in crate::abi) const QWEN3_SEED_OFFSET: usize = 464;
+pub(in crate::abi) const QWEN3_HOTWORDS_OFFSET: usize = 472;
 
 pub(in crate::abi) const VAD_CONFIG_SIZE: usize = 88;
 pub(in crate::abi) const VAD_MODEL_OFFSET: usize = 0;

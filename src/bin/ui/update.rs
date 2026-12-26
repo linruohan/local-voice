@@ -10,6 +10,7 @@ impl VoiceApp {
         self.refresh_heartbeat_pace();
         self.poll_events();
         self.poll_background();
+        self.flush_pending_model_deletes();
         self.poll_auto_learn();
         self.sync_correction_window(app);
 

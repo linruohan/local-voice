@@ -38,9 +38,18 @@ impl VoiceApp {
     }
 
     pub(super) fn model_required(&self, file: &str) -> bool {
-        local_voice::models::Store::required_for_dictation(
+        let effective = local_voice::models::AsrModel::effective(
+            &self.jobs.store,
+            &self.settings.engine.asr_model,
+            &self.settings.models.disabled_models,
+        );
+        let model = effective
+            .map(|item| item.id().to_string())
+            .unwrap_or_else(|| self.settings.engine.asr_model.clone());
+        local_voice::models::Store::required_for_dictation_with(
             self.settings.engine.use_voiceprint,
             self.settings.streaming(),
+            &model,
         )
         .any(|asset| asset.file == file)
     }

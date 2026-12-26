@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 use crate::abi::{OnlineRecognizer, Vad};
 use crate::capture::MicInput;
 use crate::gate::Voiceprint;
-use crate::models::Store;
+use crate::models::{AsrModel, Store};
 use crate::pipeline::{Engine, EngineOptions, RecognitionParts};
 
 use super::preview::{PreviewBus, PreviewTx};
@@ -58,7 +58,20 @@ pub(in crate::mic) fn spawn_engine(
         None
     };
     let streaming_on = streaming.is_some();
-    let (parts, vad, voiceprint, version) = load_engine(config, need_speaker, true)?;
+    let (parts, vad, voiceprint, version, loaded_asr) = load_engine(config, need_speaker, true)?;
+    let requested = AsrModel::from_id(&config.asr_model);
+    if let Some(model) = loaded_asr {
+        if model != requested {
+            emit_event(
+                emit,
+                Event::Status(format!(
+                    "定稿模型 {} 已关闭或不可用，自动回退到 {}",
+                    requested.label(),
+                    model.label()
+                )),
+            );
+        }
+    }
     let (seg_tx, seg_rx) = mpsc::channel::<RecogMsg>();
     let (partial_tx, partial_rx) = PreviewBus::pair();
     let dictionary = Arc::clone(&config.dictionary);
@@ -173,7 +186,13 @@ pub(in crate::mic) fn load_engine(
     config: &SessionConfig,
     need_speaker: bool,
     need_asr: bool,
-) -> Result<(RecognitionParts, Vad, Option<Voiceprint>, Option<String>)> {
+) -> Result<(
+    RecognitionParts,
+    Vad,
+    Option<Voiceprint>,
+    Option<String>,
+    Option<AsrModel>,
+)> {
     let store = Store::with_models_dir(config.home.clone(), config.models_dir.clone());
     let voiceprint = match &config.voiceprint {
         Some(path) => Some(Voiceprint::load(path)?),
@@ -187,10 +206,13 @@ pub(in crate::mic) fn load_engine(
         need_vad: true,
         need_speaker: need_speaker || voiceprint.is_some(),
         need_asr,
+        asr_model: config.asr_model.as_str(),
+        disabled_asr_models: &config.disabled_asr_models,
         clean: config.clean_sound,
     })?;
     let version = engine.sherpa_version();
+    let chosen = engine.asr_model();
     let (parts, vad) = engine.into_parts();
     let vad = vad.context("microphone mode needs the VAD model")?;
-    Ok((parts, vad, voiceprint, version))
+    Ok((parts, vad, voiceprint, version, chosen))
 }

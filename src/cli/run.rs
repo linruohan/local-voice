@@ -22,6 +22,7 @@ pub(super) fn run() -> Result<()> {
         Command::Transcribe {
             wav,
             language,
+            asr_model,
             json,
             no_vad,
             no_dict,
@@ -40,11 +41,13 @@ pub(super) fn run() -> Result<()> {
             } else {
                 settings.engine.use_vad
             };
+            let asr_model = asr_model.unwrap_or_else(|| settings.engine.asr_model.clone());
             speech::transcribe(
                 &store,
                 cli.lib_dir.as_deref(),
                 &wav,
                 &language,
+                &asr_model,
                 json,
                 use_vad,
                 no_dict,

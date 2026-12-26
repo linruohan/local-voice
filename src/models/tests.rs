@@ -16,7 +16,7 @@ fn local_names_are_short_hashes() {
 
 #[test]
 fn asset_sizes_match_manifest() {
-    assert_eq!(ASSETS.len(), 9);
+    assert_eq!(ASSETS.len(), 15);
     assert_eq!(asset(Role::AsrModel).bytes, 239_233_841);
     assert_eq!(asset(Role::StreamEncoder).bytes, 155_278_641);
     assert_eq!(asset(Role::StreamBpe).bytes, 119_265);
@@ -107,10 +107,15 @@ fn dictation_does_not_require_speaker_when_gate_is_off() {
     assert!(!store.ready_for_dictation(false, true));
     assert_eq!(store.missing_for_dictation(false, false), 3);
     assert_eq!(store.missing_for_dictation(true, false), 4);
-    assert_eq!(store.missing_for_dictation(false, true), 5);
+    assert_eq!(store.missing_for_dictation(false, true), 7);
+    assert_eq!(store.missing_for_dictation(true, true), 8);
     assert_eq!(Store::required_for_dictation(false, false).count(), 3);
     assert_eq!(Store::required_for_dictation(true, false).count(), 4);
-    assert_eq!(Store::required_for_dictation(false, true).count(), 5);
+    assert_eq!(Store::required_for_dictation(false, true).count(), 7);
+    assert_eq!(
+        Store::required_for_dictation_with(false, true, "qwen3-0.6b").count(),
+        11
+    );
 }
 
 #[test]
@@ -141,4 +146,178 @@ fn checkpointed_hasher_matches_sha2() {
         hex::encode(Sha256::digest(&payload))
     );
     assert!(Sha256State::load(&sidecar, split as u64).is_none());
+}
+
+#[test]
+fn catalog_lists_qwen3_and_others() {
+    use super::selection::{catalog_model, entry_assets, AsrModel, CATALOG};
+    assert!(CATALOG.len() >= 5);
+    let qwen = catalog_model("qwen3-0.6b").expect("qwen3 entry");
+    assert!(qwen.download);
+    assert_eq!(qwen.assets().count(), 6);
+    assert!(entry_assets(qwen).iter().any(|a| a.role == Role::Vad));
+    assert_eq!(AsrModel::from_id("qwen3-0.6b"), AsrModel::Qwen3);
+    assert_eq!(AsrModel::Qwen3.id(), "qwen3-0.6b");
+    assert!(AsrModel::Qwen3.bytes() > 900_000_000);
+    assert_eq!(catalog_model("sensevoice").unwrap().assets().count(), 2);
+}
+
+#[test]
+fn hf_mirror_urls_fall_back() {
+    let urls = crate::hf::resolve_urls("owner/repo", "tokenizer/vocab.json");
+    assert!(urls.len() >= 2);
+    assert!(urls[0].contains("/owner/repo/resolve/main/tokenizer/vocab.json"));
+    assert!(urls.iter().any(|u| u.contains("hf-mirror.com")));
+}
+
+#[test]
+fn qwen3_layout_copies_tokenizer_files() {
+    let dir = std::env::temp_dir().join(format!("local-voice-qwen-layout-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let store = Store::new(&dir);
+    for role in [
+        Role::Qwen3Conv,
+        Role::Qwen3Encoder,
+        Role::Qwen3Decoder,
+        Role::Qwen3Vocab,
+        Role::Qwen3Merges,
+        Role::Qwen3TokenizerConfig,
+    ] {
+        let item = asset(role);
+        let path = store.path(item);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let file = fs::File::create(&path).unwrap();
+        file.set_len(item.bytes).unwrap();
+        fs::write(store.marker(item), b"ok").unwrap();
+    }
+    assert!(store.ready_for_qwen3());
+    assert!(store.ensure_qwen3_layout().unwrap());
+    let tok = store.qwen3_tokenizer_dir();
+    assert_eq!(
+        fs::metadata(tok.join("vocab.json")).unwrap().len(),
+        asset(Role::Qwen3Vocab).bytes
+    );
+    assert_eq!(
+        fs::metadata(tok.join("merges.txt")).unwrap().len(),
+        asset(Role::Qwen3Merges).bytes
+    );
+    assert_eq!(
+        fs::metadata(tok.join("tokenizer_config.json"))
+            .unwrap()
+            .len(),
+        asset(Role::Qwen3TokenizerConfig).bytes
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn effective_model_falls_back_when_one_is_closed_or_missing() {
+    let dir = std::env::temp_dir().join(format!("local-voice-fallback-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let store = Store::new(&dir);
+    for role in [
+        Role::AsrModel,
+        Role::AsrTokens,
+        Role::Qwen3Conv,
+        Role::Qwen3Encoder,
+        Role::Qwen3Decoder,
+        Role::Qwen3Vocab,
+        Role::Qwen3Merges,
+        Role::Qwen3TokenizerConfig,
+    ] {
+        let item = asset(role);
+        let path = store.path(item);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let file = fs::File::create(&path).unwrap();
+        file.set_len(item.bytes).unwrap();
+        fs::write(store.marker(item), b"ok").unwrap();
+    }
+    let none: Vec<String> = Vec::new();
+    assert_eq!(
+        AsrModel::effective(&store, "sensevoice", &none),
+        Some(AsrModel::SenseVoice)
+    );
+    assert_eq!(
+        AsrModel::effective(&store, "qwen3-0.6b", &none),
+        Some(AsrModel::Qwen3)
+    );
+    let off_qwen = vec!["qwen3-0.6b".to_string()];
+    assert_eq!(
+        AsrModel::effective(&store, "qwen3-0.6b", &off_qwen),
+        Some(AsrModel::SenseVoice)
+    );
+    let off_sense = vec!["sensevoice".to_string()];
+    assert_eq!(
+        AsrModel::effective(&store, "sensevoice", &off_sense),
+        Some(AsrModel::Qwen3)
+    );
+    let both = vec!["sensevoice".to_string(), "qwen3-0.6b".to_string()];
+    assert_eq!(AsrModel::effective(&store, "sensevoice", &both), None);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn three_model_ids_and_labels_match_config() {
+    use super::selection::{catalog_model, CATALOG};
+    let ids: Vec<&str> = CATALOG
+        .iter()
+        .filter(|entry| matches!(entry.id, "sensevoice" | "qwen3-0.6b" | "x-asr"))
+        .map(|entry| entry.id)
+        .collect();
+    assert_eq!(ids, vec!["sensevoice", "qwen3-0.6b", "x-asr"]);
+    for id in &ids {
+        let entry = catalog_model(id).unwrap();
+        assert_eq!(entry.id, *id);
+        assert_eq!(entry.label, *id);
+    }
+    assert_eq!(AsrModel::SenseVoice.id(), "sensevoice");
+    assert_eq!(AsrModel::Qwen3.id(), "qwen3-0.6b");
+    assert_eq!(AsrModel::Qwen3.label(), "qwen3-0.6b");
+}
+
+#[test]
+fn canonical_model_ids_accept_legacy_names() {
+    assert_eq!(AsrModel::canonical("sensevoice"), Some("sensevoice"));
+    assert_eq!(
+        AsrModel::canonical("SenseVoice-small (int8)"),
+        Some("sensevoice")
+    );
+    assert_eq!(AsrModel::canonical("qwen3"), Some("qwen3-0.6b"));
+    assert_eq!(AsrModel::canonical("qwen3-0.6b"), Some("qwen3-0.6b"));
+    assert_eq!(
+        AsrModel::canonical("Qwen3-ASR 0.6B (int8)"),
+        Some("qwen3-0.6b")
+    );
+    assert_eq!(AsrModel::canonical("x-asr"), Some("x-asr"));
+    assert_eq!(
+        AsrModel::canonical("X-ASR 480ms 流式草稿 (int8)"),
+        Some("x-asr")
+    );
+    assert_eq!(AsrModel::canonical("unknown-model"), None);
+    assert_eq!(AsrModel::from_id("Qwen3-ASR 0.6B (int8)"), AsrModel::Qwen3);
+}
+
+#[test]
+fn remove_model_deletes_only_its_files() {
+    let dir = std::env::temp_dir().join(format!("local-voice-remove-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let store = Store::new(&dir);
+    for role in [Role::AsrModel, Role::AsrTokens, Role::Vad] {
+        let item = asset(role);
+        let path = store.path(item);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let file = fs::File::create(&path).unwrap();
+        file.set_len(item.bytes).unwrap();
+        fs::write(store.marker(item), b"ok").unwrap();
+    }
+    assert!(store.is_installed(asset(Role::AsrModel)));
+    let removed = store.remove_model("sensevoice").unwrap();
+    assert_eq!(removed.len(), 2);
+    assert!(!store.path(asset(Role::AsrModel)).exists());
+    assert!(!store.marker(asset(Role::AsrModel)).exists());
+    assert!(!store.is_installed(asset(Role::AsrModel)));
+    // VAD is shared and stays.
+    assert!(store.is_installed(asset(Role::Vad)));
+    assert!(store.remove_model("sensevoice").is_err());
+    let _ = fs::remove_dir_all(&dir);
 }

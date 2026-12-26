@@ -47,19 +47,31 @@ impl Store {
         need_speaker: bool,
         streaming: bool,
     ) -> impl Iterator<Item = &'static Asset> {
+        Self::required_for_dictation_with(need_speaker, streaming, "sensevoice")
+    }
+
+    /// Assets needed for dictation with the selected final ASR model.
+    /// `streaming` adds the X-ASR draft model; the final model is always the
+    /// selected one (SenseVoice by default, Qwen3-ASR 0.6B optionally).
+    pub fn required_for_dictation_with(
+        need_speaker: bool,
+        streaming: bool,
+        asr_model: &str,
+    ) -> impl Iterator<Item = &'static Asset> {
+        let roles = super::AsrModel::from_id(asr_model).roles();
         ASSETS.iter().filter(move |asset| {
-            let asr = if streaming {
-                matches!(
+            let draft = streaming
+                && matches!(
                     asset.role,
                     Role::StreamEncoder
                         | Role::StreamDecoder
                         | Role::StreamJoiner
                         | Role::StreamTokens
-                )
-            } else {
-                matches!(asset.role, Role::AsrModel | Role::AsrTokens)
-            };
-            asr || asset.role == Role::Vad || (need_speaker && asset.role == Role::Speaker)
+                );
+            roles.contains(&asset.role)
+                || draft
+                || asset.role == Role::Vad
+                || (need_speaker && asset.role == Role::Speaker)
         })
     }
 }

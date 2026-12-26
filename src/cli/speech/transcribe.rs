@@ -16,6 +16,7 @@ pub(crate) fn transcribe(
     lib_dir: Option<&Path>,
     wav: &Path,
     language: &str,
+    asr_model: &str,
     json: bool,
     use_vad: bool,
     no_dict: bool,
@@ -47,6 +48,8 @@ pub(crate) fn transcribe(
         need_vad: use_vad,
         need_speaker: print.is_some(),
         need_asr: true,
+        asr_model,
+        disabled_asr_models: &settings.models.disabled_models,
         clean: settings.engine.sound_clean,
     })?;
 

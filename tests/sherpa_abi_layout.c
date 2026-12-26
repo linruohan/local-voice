@@ -1,4 +1,4 @@
-#include <stddef.h>
+﻿#include <stddef.h>
 #include <stdio.h>
 
 #include "c-api.h"
@@ -94,5 +94,16 @@ int main(void) {
            offsetof(SherpaOnnxOnlineRecognizerConfig, rule3_min_utterance_length));
     printf("online_hotwords_score %zu\n",
            offsetof(SherpaOnnxOnlineRecognizerConfig, hotwords_score));
-    return 0;
+    printf("qwen_model_type %zu\n", offsetof(SherpaOnnxOfflineRecognizerConfig, model_config.model_type));
+    printf("qwen_conv %zu\n", offsetof(SherpaOnnxOfflineRecognizerConfig, model_config.qwen3_asr.conv_frontend));
+    printf("qwen_encoder %zu\n", offsetof(SherpaOnnxOfflineRecognizerConfig, model_config.qwen3_asr.encoder));
+    printf("qwen_decoder %zu\n", offsetof(SherpaOnnxOfflineRecognizerConfig, model_config.qwen3_asr.decoder));
+    printf("qwen_tokenizer %zu\n", offsetof(SherpaOnnxOfflineRecognizerConfig, model_config.qwen3_asr.tokenizer));
+    printf("qwen_max_total_len %zu\n", offsetof(SherpaOnnxOfflineRecognizerConfig, model_config.qwen3_asr.max_total_len));
+    printf("qwen_max_new_tokens %zu\n", offsetof(SherpaOnnxOfflineRecognizerConfig, model_config.qwen3_asr.max_new_tokens));
+    printf("qwen_temperature %zu\n", offsetof(SherpaOnnxOfflineRecognizerConfig, model_config.qwen3_asr.temperature));
+    printf("qwen_top_p %zu\n", offsetof(SherpaOnnxOfflineRecognizerConfig, model_config.qwen3_asr.top_p));
+    printf("qwen_seed %zu\n", offsetof(SherpaOnnxOfflineRecognizerConfig, model_config.qwen3_asr.seed));
+    printf("qwen_hotwords %zu\n", offsetof(SherpaOnnxOfflineRecognizerConfig, model_config.qwen3_asr.hotwords));    return 0;
 }
+

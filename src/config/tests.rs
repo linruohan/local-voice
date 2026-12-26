@@ -224,3 +224,75 @@ fn sound_clean_defaults_on_for_old_settings() {
     assert!(saved.contains("\"sound_clean\":true"));
     assert!(!saved.contains("conservative_tail"));
 }
+
+#[test]
+fn model_ids_are_consistent_with_settings() {
+    let mut settings = Settings::default();
+    assert_eq!(settings.engine.asr_model, "sensevoice");
+    assert!(settings.streaming());
+    settings.engine.asr_model = "qwen3-0.6b".to_string();
+    settings.models.disabled_models = vec!["qwen3-0.8b".to_string(), "x-asr".to_string()];
+    settings.clamp();
+    assert_eq!(settings.engine.asr_model, "qwen3-0.6b");
+    assert_eq!(settings.models.disabled_models, vec!["x-asr".to_string()]);
+    assert_eq!(settings.engine.asr_mode, "offline");
+    assert!(!settings.streaming());
+    settings.models.disabled_models.clear();
+    settings.engine.asr_mode = "streaming".to_string();
+    assert!(settings.streaming());
+}
+
+#[test]
+fn clamp_normalizes_legacy_model_names_and_xasr_state() {
+    let mut settings = Settings::default();
+    settings.engine.asr_model = "Qwen3-ASR 0.6B (int8)".to_string();
+    settings.models.disabled_models = vec![
+        "X-ASR".to_string(),
+        "SenseVoice-small (int8)".to_string(),
+        "bogus".to_string(),
+    ];
+    settings.clamp();
+    assert_eq!(settings.engine.asr_model, "qwen3-0.6b");
+    assert_eq!(
+        settings.models.disabled_models,
+        vec!["sensevoice".to_string(), "x-asr".to_string()]
+    );
+    assert_eq!(settings.engine.asr_mode, "offline");
+    assert!(!settings.streaming());
+
+    let mut restored = Settings::default();
+    restored.engine.asr_mode = "offline".to_string();
+    restored.clamp();
+    assert!(restored
+        .models
+        .disabled_models
+        .contains(&"x-asr".to_string()));
+    assert!(!restored.streaming());
+}
+
+#[test]
+fn pending_deletes_are_normalized_and_survive_save_load() {
+    let mut settings = Settings::default();
+    settings.models.pending_deletes = vec![
+        "Qwen3-ASR 0.6B (int8)".to_string(),
+        "x-asr".to_string(),
+        "x-asr".to_string(),
+        "bogus".to_string(),
+    ];
+    settings.clamp();
+    assert_eq!(
+        settings.models.pending_deletes,
+        vec!["qwen3-0.6b".to_string(), "x-asr".to_string()]
+    );
+    let dir = std::env::temp_dir().join(format!("local-voice-pending-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("settings.json");
+    settings.save(&path).unwrap();
+    let loaded = Settings::load(&path);
+    assert_eq!(
+        loaded.models.pending_deletes,
+        vec!["qwen3-0.6b".to_string(), "x-asr".to_string()]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

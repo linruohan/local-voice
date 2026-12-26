@@ -16,6 +16,8 @@ pub(crate) struct ModelJobs {
     pub(crate) job: BackgroundJob,
     pub(crate) enroll_rx: Option<Receiver<EnrollMsg>>,
     pub(crate) download_rx: Option<Receiver<String>>,
+    pub(crate) download_target: Option<String>,
+    pub(crate) pending_deletes: Vec<String>,
     pub(crate) import_rx: Option<Receiver<Result<Vec<String>, String>>>,
     pub(crate) import_dir: String,
     pub(crate) verify_rx: Option<Receiver<Result<Vec<(String, bool)>, String>>>,

@@ -1,6 +1,6 @@
 use super::catalog::{Asset, Role};
 
-pub const ASSETS: [Asset; 9] = [
+pub const ASSETS: [Asset; 15] = [
     Asset {
         role: Role::AsrModel,
         file: "sensevoice-small-int8.onnx",
@@ -90,5 +90,65 @@ pub const ASSETS: [Asset; 9] = [
         subdir: "asr",
         hf_repo: None,
         hf_file: None,
+    },
+    Asset {
+        role: Role::Qwen3Conv,
+        file: "conv_frontend.onnx",
+        sha256: "d22dc4423e0940e49884e903d2ea2f7e5567c14fc1aed97e4e26d6b8f208ef9e",
+        bytes: 44_148_281,
+        ext: "onnx",
+        subdir: "asr/qwen3",
+        hf_repo: Some(crate::models::QWEN3_HF_REPO),
+        hf_file: Some("conv_frontend.onnx"),
+    },
+    Asset {
+        role: Role::Qwen3Encoder,
+        file: "encoder.int8.onnx",
+        sha256: "60748d3e6744a57c9c91e1b17424a6c2990567e8adceb0783940c03ed98fa9d9",
+        bytes: 182_491_662,
+        ext: "onnx",
+        subdir: "asr/qwen3",
+        hf_repo: Some(crate::models::QWEN3_HF_REPO),
+        hf_file: Some("encoder.int8.onnx"),
+    },
+    Asset {
+        role: Role::Qwen3Decoder,
+        file: "decoder.int8.onnx",
+        sha256: "4f6885be5959ae26af3089d38ee7972c5fafbeeb1cf8d5e76eab6d8b61ca5771",
+        bytes: 755_914_231,
+        ext: "onnx",
+        subdir: "asr/qwen3",
+        hf_repo: Some(crate::models::QWEN3_HF_REPO),
+        hf_file: Some("decoder.int8.onnx"),
+    },
+    Asset {
+        role: Role::Qwen3Vocab,
+        file: "vocab.json",
+        sha256: "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910",
+        bytes: 2_776_833,
+        ext: "json",
+        subdir: "asr/qwen3",
+        hf_repo: Some(crate::models::QWEN3_HF_REPO),
+        hf_file: Some("tokenizer/vocab.json"),
+    },
+    Asset {
+        role: Role::Qwen3Merges,
+        file: "merges.txt",
+        sha256: "8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5",
+        bytes: 1_671_853,
+        ext: "txt",
+        subdir: "asr/qwen3",
+        hf_repo: Some(crate::models::QWEN3_HF_REPO),
+        hf_file: Some("tokenizer/merges.txt"),
+    },
+    Asset {
+        role: Role::Qwen3TokenizerConfig,
+        file: "tokenizer_config.json",
+        sha256: "4942d005604266809309cabc9f4e9cb89ce855d59b14681fdc0e1cc62ea26c4c",
+        bytes: 12_487,
+        ext: "json",
+        subdir: "asr/qwen3",
+        hf_repo: Some(crate::models::QWEN3_HF_REPO),
+        hf_file: Some("tokenizer/tokenizer_config.json"),
     },
 ];

@@ -13,6 +13,7 @@ impl VoiceApp {
                 if line == "done" {
                     self.clear_job(BackgroundJob::Download);
                     self.jobs.download_rx = None;
+                    self.jobs.download_target = None;
                     self.refresh_models();
                     self.mark_engine_stale();
                     self.jobs.model_problem = None;
@@ -26,6 +27,7 @@ impl VoiceApp {
                 } else if let Some(message) = line.strip_prefix("error: ") {
                     self.clear_job(BackgroundJob::Download);
                     self.jobs.download_rx = None;
+                    self.jobs.download_target = None;
                     self.jobs.model_problem = Some(format!("模型下载失败：{message}"));
                     self.status = "模型下载失败".to_string();
                 } else {

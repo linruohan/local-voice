@@ -68,7 +68,45 @@ impl VoiceApp {
                                     group.item("offline".to_string(), "非流式");
                                 });
                         if changed {
+                            if self.settings.engine.asr_mode == "offline" {
+                                if !self
+                                    .settings
+                                    .models
+                                    .disabled_models
+                                    .iter()
+                                    .any(|item| item == "x-asr")
+                                {
+                                    self.settings
+                                        .models
+                                        .disabled_models
+                                        .push("x-asr".to_string());
+                                }
+                            } else {
+                                self.settings
+                                    .models
+                                    .disabled_models
+                                    .retain(|item| item != "x-asr");
+                            }
                             self.mark_settings_dirty();
+                        }
+                    });
+                ui.field("定稿模型")
+                    .description("SenseVoice：默认，轻快；Qwen3-ASR 0.6B：可选，准确率更高但更慢，需先在「模型」页下载约 940 MB")
+                    .children(|ui| {
+                        let changed = ui.segmented(&mut self.settings.engine.asr_model)
+                            .children(|group| {
+                                group.item("sensevoice".to_string(), "sensevoice");
+                                group.item("qwen3-0.6b".to_string(), "qwen3-0.6b");
+                            });
+                        if changed {
+                            let chosen = self.settings.engine.asr_model.clone();
+                            self.settings
+                                .models
+                                .disabled_models
+                                .retain(|id| id != &chosen);
+                            self.mark_settings_dirty();
+                            self.mark_engine_stale();
+                            self.status = "定稿模型已切换，正在重新加载模型".to_string();
                         }
                     });
                 ui.field("线程数")

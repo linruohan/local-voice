@@ -26,6 +26,8 @@ pub struct EngineKey {
     pub(crate) short_hold_ms: u32,
     pub(crate) tail_grace_ms: u32,
     pub(crate) asr_mode: String,
+    pub(crate) asr_model: String,
+    pub(crate) disabled_models: String,
     pub(crate) long_dictation: bool,
     pub(crate) pause_precompute: bool,
     pub(crate) sound_clean: bool,

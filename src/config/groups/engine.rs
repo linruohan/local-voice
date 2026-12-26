@@ -25,8 +25,10 @@ pub struct EngineSettings {
     /// `offline` uses SenseVoice only.
     pub asr_mode: String,
     /// Sound processing before recognition: an 80 Hz high-pass filter, a speech
-    /// level stage toward −23 dBFS and a −1 dBFS peak limiter.
+    /// level stage toward 鈭?3 dBFS and a 鈭? dBFS peak limiter.
     pub sound_clean: bool,
+    /// Final offline ASR model: "sensevoice" (default) or "qwen3-0.6b".
+    pub asr_model: String,
 }
 
 impl Default for EngineSettings {
@@ -46,6 +48,7 @@ impl Default for EngineSettings {
             letter_hotwords: true,
             asr_mode: "streaming".to_string(),
             sound_clean: true,
+            asr_model: "sensevoice".to_string(),
         }
     }
 }

@@ -112,7 +112,8 @@ fn start(long_dictation: bool) -> Option<(Harness, Vec<f32>)> {
         let _ = tx.send(event);
     })));
     let streaming = load_streaming(&config, &emit).expect("X-ASR streaming model");
-    let (parts, _vad, _vp, _ver) = load_engine(&config, false, true).expect("SenseVoice model");
+    let (parts, _vad, _vp, _ver, _model) =
+        load_engine(&config, false, true).expect("SenseVoice model");
     let dictionary = Arc::new(RwLock::new(Default::default()));
     let context_terms = Arc::new(RwLock::new(Vec::new()));
     let polish = Arc::new(RwLock::new(Default::default()));

@@ -170,3 +170,78 @@ fn trigger_mode_and_cursor_output_are_configured() {
     assert!(text.contains("\"trigger_mode\": \"toggle\""));
     assert!(text.contains("\"type_at_cursor\": true"));
 }
+
+#[test]
+fn deleting_a_model_while_recording_waits_until_capture_ends() {
+    use local_voice::models::{asset, Role};
+    let mut harness = harness("defer-delete");
+    for role in [Role::AsrModel, Role::AsrTokens] {
+        let path = harness.app.jobs.store.path(asset(role));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"x").unwrap();
+    }
+    let model_path = harness.app.jobs.store.path(asset(Role::AsrModel));
+    assert!(model_path.is_file());
+
+    harness.app.runtime.recording = true;
+    harness.app.delete_catalog_model("sensevoice");
+    harness.frame();
+    assert!(model_path.is_file(), "model stays while recording");
+    assert_eq!(
+        harness.app.jobs.pending_deletes,
+        vec!["sensevoice".to_string()]
+    );
+
+    harness.app.runtime.recording = false;
+    harness.app.flush_pending_model_deletes();
+    harness.frame();
+    assert!(!model_path.exists(), "model is removed after recording");
+    assert!(harness.app.jobs.pending_deletes.is_empty());
+    assert!(harness
+        .app
+        .jobs
+        .models
+        .iter()
+        .any(|(file, installed, _)| *file == "sensevoice-small-int8.onnx" && !*installed));
+}
+
+#[test]
+fn pending_model_delete_survives_restart_and_finishes() {
+    use local_voice::config::{settings_path, Settings};
+    use local_voice::models::{asset, Role};
+    let home = temp_home("pending-restart");
+    let mut harness = Harness::with(
+        Setup::new().size(920, 700),
+        VoiceApp::new(home.clone(), None),
+    );
+    let model_path = harness.app.jobs.store.path(asset(Role::AsrModel));
+    std::fs::create_dir_all(model_path.parent().unwrap()).unwrap();
+    std::fs::write(&model_path, b"x").unwrap();
+
+    harness.app.runtime.recording = true;
+    harness.app.delete_catalog_model("sensevoice");
+    harness.app.saved = false;
+    harness.frame();
+    assert!(
+        settings_path(&home).is_file(),
+        "settings.json saved while recording"
+    );
+    let saved = Settings::load(&settings_path(&home));
+    assert_eq!(saved.models.pending_deletes, vec!["sensevoice".to_string()]);
+    assert!(model_path.is_file());
+
+    // Restart: the new app picks the queue up from settings and finishes it.
+    let mut restarted = Harness::with(
+        Setup::new().size(920, 700),
+        VoiceApp::new(home.clone(), None),
+    );
+    assert_eq!(
+        restarted.app.jobs.pending_deletes,
+        vec!["sensevoice".to_string()]
+    );
+    restarted.app.flush_pending_model_deletes();
+    restarted.frame();
+    assert!(!model_path.exists());
+    let saved = Settings::load(&settings_path(&home));
+    assert!(saved.models.pending_deletes.is_empty());
+}

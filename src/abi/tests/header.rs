@@ -56,6 +56,17 @@ fn handwritten_offsets_match_vendored_header() {
         ("online_rule2", ONLINE_RULE2_OFFSET),
         ("online_rule3", ONLINE_RULE3_OFFSET),
         ("online_hotwords_score", ONLINE_HOTWORDS_SCORE_OFFSET),
+        ("qwen_model_type", 128),
+        ("qwen_conv", 416),
+        ("qwen_encoder", 424),
+        ("qwen_decoder", 432),
+        ("qwen_tokenizer", 440),
+        ("qwen_max_total_len", 448),
+        ("qwen_max_new_tokens", 452),
+        ("qwen_temperature", 456),
+        ("qwen_top_p", 460),
+        ("qwen_seed", 464),
+        ("qwen_hotwords", 472),
     ];
     for (name, value) in expected {
         let got = measured

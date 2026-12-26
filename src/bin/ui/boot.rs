@@ -65,6 +65,7 @@ impl VoiceApp {
             learn: LearnSession::fresh(snippets, literals, dict_path),
             jobs: ModelJobs::fresh(store, lib_dir, models, default_import_dir()),
         };
+        app.jobs.pending_deletes = app.settings.models.pending_deletes.clone();
         app.rebuild_device_options();
         app.rebuild_dictionary_rows();
         app.settings.clamp();

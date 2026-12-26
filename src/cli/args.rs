@@ -43,6 +43,9 @@ pub(crate) enum Command {
         wav: PathBuf,
         #[arg(long)]
         language: Option<String>,
+        /// Final ASR model: sensevoice (default) or qwen3-0.6b
+        #[arg(long)]
+        asr_model: Option<String>,
         #[arg(long)]
         json: bool,
         #[arg(long)]

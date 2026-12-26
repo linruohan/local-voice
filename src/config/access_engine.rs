@@ -29,6 +29,8 @@ impl Settings {
             short_hold_ms: self.keys.short_hold_ms,
             tail_grace_ms: self.keys.tail_grace_ms,
             asr_mode: self.engine.asr_mode.clone(),
+            asr_model: self.engine.asr_model.clone(),
+            disabled_models: self.models.disabled_models.join(","),
             long_dictation: self.keys.long_dictation,
             pause_precompute: self.polish.pause_precompute,
             sound_clean: self.engine.sound_clean,
@@ -39,6 +41,7 @@ impl Settings {
     /// comes from SenseVoice, in either mode.
     pub fn streaming(&self) -> bool {
         self.engine.asr_mode != "offline"
+            && !self.models.disabled_models.iter().any(|id| id == "x-asr")
     }
 
     /// Long dictation uses the same press-to-start, press-to-stop rhythm.

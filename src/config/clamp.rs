@@ -33,6 +33,42 @@ impl Settings {
         if !matches!(self.engine.asr_mode.as_str(), "streaming" | "offline") {
             self.engine.asr_mode = "streaming".to_string();
         }
+        self.engine.asr_model = crate::models::AsrModel::canonical(&self.engine.asr_model)
+            .unwrap_or("sensevoice")
+            .to_string();
+        if self.engine.asr_model == "x-asr" {
+            self.engine.asr_model = "sensevoice".to_string();
+        }
+        self.models.disabled_models = self
+            .models
+            .disabled_models
+            .iter()
+            .filter_map(|id| crate::models::AsrModel::canonical(id))
+            .map(str::to_string)
+            .collect();
+        self.models.disabled_models.sort();
+        self.models.disabled_models.dedup();
+        self.models.pending_deletes = self
+            .models
+            .pending_deletes
+            .iter()
+            .filter_map(|id| crate::models::AsrModel::canonical(id))
+            .filter(|id| matches!(*id, "sensevoice" | "qwen3-0.6b" | "x-asr"))
+            .map(str::to_string)
+            .collect();
+        self.models.pending_deletes.sort();
+        self.models.pending_deletes.dedup();
+        // Keep the long-standing asr_mode switch and the disabled list in step
+        // so an old settings file cannot show X-ASR as both on and off.
+        let x_asr_off = self.models.disabled_models.iter().any(|id| id == "x-asr");
+        if self.engine.asr_mode == "offline" {
+            if !x_asr_off {
+                self.models.disabled_models.push("x-asr".to_string());
+                self.models.disabled_models.sort();
+            }
+        } else if x_asr_off {
+            self.engine.asr_mode = "offline".to_string();
+        }
     }
 
     fn clamp_keys(&mut self) {

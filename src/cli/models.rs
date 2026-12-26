@@ -75,9 +75,14 @@ pub(super) fn models(store: &Store, command: ModelsCommand) -> Result<()> {
             }
             Ok(())
         }
-        ModelsCommand::Download { base_url, source } => {
-            super::models_download::download_models(store, base_url, source)
-        }
+        ModelsCommand::Download {
+            base_url,
+            source,
+            model,
+        } => match model {
+            Some(entry) => super::models_download::download_catalog(store, &entry),
+            None => super::models_download::download_models(store, base_url, source),
+        },
         other => super::browse::browse(store, other),
     }
 }

@@ -35,6 +35,13 @@ impl RecognizerConfig {
             ptr::write_unaligned(slot, value);
         }
     }
+
+    pub fn set_f32(&mut self, offset: usize, value: f32) {
+        unsafe {
+            let slot = self.0.as_mut_ptr().add(offset) as *mut f32;
+            ptr::write_unaligned(slot, value);
+        }
+    }
 }
 
 impl VadConfig {

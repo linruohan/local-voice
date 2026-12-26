@@ -50,6 +50,8 @@ fn transcribe(home: &Path, samples: &[f32], clean: bool) -> String {
         need_vad: true,
         need_speaker: false,
         need_asr: true,
+        asr_model: "sensevoice",
+        disabled_asr_models: &[],
         clean,
     })
     .expect("engine loads the installed models");
@@ -164,6 +166,8 @@ fn voiceprint_scores_do_not_depend_on_sound_cleaning() {
             need_vad: true,
             need_speaker: true,
             need_asr: true,
+            asr_model: "sensevoice",
+            disabled_asr_models: &[],
             clean,
         })
         .expect("engine loads the installed models");

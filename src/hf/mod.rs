@@ -25,12 +25,29 @@ pub fn endpoint() -> String {
 pub use search::{files, search};
 
 pub fn resolve_url(repo: &str, file: &str) -> String {
+    resolve_at(&endpoint(), repo, file)
+}
+
+fn resolve_at(base: &str, repo: &str, file: &str) -> String {
     format!(
         "{}/{}/resolve/main/{}",
-        endpoint(),
+        base.trim_end_matches('/'),
         repo,
         file.split('/').map(encode).collect::<Vec<_>>().join("/")
     )
+}
+
+/// Primary URL plus mirrors to try in order when the Hub is unreachable
+/// (Voxt walks its proxy then mirrors the same way). HF_ENDPOINT names a
+/// mirror; https://hf-mirror.com is always added last unless it is primary.
+pub fn resolve_urls(repo: &str, file: &str) -> Vec<String> {
+    let primary = endpoint();
+    let mut urls = vec![resolve_at(&primary, repo, file)];
+    let mirror = "https://hf-mirror.com";
+    if primary != mirror {
+        urls.push(resolve_at(mirror, repo, file));
+    }
+    urls
 }
 
 pub fn check_repo(repo: &str) -> Result<()> {

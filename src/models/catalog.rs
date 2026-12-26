@@ -9,6 +9,12 @@ pub enum Role {
     StreamJoiner,
     StreamTokens,
     StreamBpe,
+    Qwen3Conv,
+    Qwen3Encoder,
+    Qwen3Decoder,
+    Qwen3Vocab,
+    Qwen3Merges,
+    Qwen3TokenizerConfig,
 }
 
 impl Role {
@@ -23,7 +29,25 @@ impl Role {
             Role::StreamJoiner => "stream-join",
             Role::StreamTokens => "stream-tok",
             Role::StreamBpe => "stream-bpe",
+            Role::Qwen3Conv => "qwen3-conv",
+            Role::Qwen3Encoder => "qwen3-enc",
+            Role::Qwen3Decoder => "qwen3-dec",
+            Role::Qwen3Vocab => "qwen3-vocab",
+            Role::Qwen3Merges => "qwen3-merges",
+            Role::Qwen3TokenizerConfig => "qwen3-tokcfg",
         }
+    }
+
+    pub fn is_qwen3(self) -> bool {
+        matches!(
+            self,
+            Role::Qwen3Conv
+                | Role::Qwen3Encoder
+                | Role::Qwen3Decoder
+                | Role::Qwen3Vocab
+                | Role::Qwen3Merges
+                | Role::Qwen3TokenizerConfig
+        )
     }
 
     pub fn is_streaming(self) -> bool {
@@ -55,6 +79,7 @@ pub const XASR_ARCHIVE_FILE: &str =
 pub const XASR_ARCHIVE_SHA256: &str =
     "fa5f63d618e5a01526e275a358bb7772e403f84808a4769fba52cffd8160bf74";
 pub const XASR_ARCHIVE_BYTES: u64 = 133_895_136;
+pub const QWEN3_HF_REPO: &str = "csukuangfj2/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25";
 pub const XASR_DIR_NAME: &str =
     "sherpa-onnx-x-asr-480ms-streaming-zipformer-transducer-zh-en-punct-int8-2026-06-05";
 /// Earlier streaming zipformer pull. Dictation now uses the X-ASR files.

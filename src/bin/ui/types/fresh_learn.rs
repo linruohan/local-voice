@@ -53,6 +53,8 @@ impl ModelJobs {
             job: BackgroundJob::Idle,
             enroll_rx: None,
             download_rx: None,
+            download_target: None,
+            pending_deletes: Vec::new(),
             import_rx: None,
             import_dir,
             verify_rx: None,

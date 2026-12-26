@@ -40,6 +40,10 @@ pub struct SessionConfig {
     pub pause_precompute: bool,
     /// Sound processing before recognition: high-pass, level, limiter.
     pub clean_sound: bool,
+    /// Final offline ASR model: "sensevoice" (default) or "qwen3-0.6b".
+    pub asr_model: String,
+    /// Models turned off in settings; the engine skips them and falls back.
+    pub disabled_asr_models: Vec<String>,
 }
 
 impl SessionConfig {
@@ -71,6 +75,8 @@ impl SessionConfig {
             long_dictation: false,
             pause_precompute: false,
             clean_sound: true,
+            asr_model: "sensevoice".to_string(),
+            disabled_asr_models: Vec::new(),
         }
     }
 
@@ -84,6 +90,8 @@ impl SessionConfig {
         self.long_dictation = settings.keys.long_dictation;
         self.pause_precompute = settings.polish.pause_precompute;
         self.clean_sound = settings.engine.sound_clean;
+        self.asr_model = settings.engine.asr_model.clone();
+        self.disabled_asr_models = settings.models.disabled_models.clone();
         self.auto_stop_silence_ms = if settings.keys.long_dictation {
             0
         } else if settings.keys.trigger_mode == "toggle" {

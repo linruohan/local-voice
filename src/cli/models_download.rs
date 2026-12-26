@@ -4,6 +4,26 @@ use local_voice::models::Store;
 use super::download_progress;
 use super::models::report_unready_models;
 
+pub(super) fn download_catalog(store: &Store, model: &str) -> Result<()> {
+    let mut current = String::new();
+    let downloaded = store.download_model(model, |file, done, total| {
+        if current != file {
+            current = file.to_string();
+            eprintln!();
+        }
+        eprint!("\r{}", download_progress(file, done, total));
+    })?;
+    eprintln!();
+    if downloaded.is_empty() {
+        println!("{model}: nothing to download (already installed)");
+    } else {
+        for file in downloaded {
+            println!("downloaded {file}");
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn download_models(
     store: &Store,
     base_url: Option<String>,

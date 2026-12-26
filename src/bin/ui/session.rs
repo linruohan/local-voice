@@ -20,9 +20,13 @@ impl VoiceApp {
     }
 
     pub(super) fn mark_engine_stale(&mut self) {
+        // Take the key from the current settings (canonical ids), never from
+        // the previous loaded model, so the next reload cannot keep an old name.
+        self.runtime.engine_key = self.settings.engine_key();
         if self.runtime.recording || self.jobs.recorder.is_some() {
             self.runtime.engine_stale = true;
         } else {
+            self.runtime.engine_stale = false;
             self.reset_session();
         }
     }
@@ -52,9 +56,19 @@ impl VoiceApp {
                     .to_string();
             return false;
         }
-        if !self.jobs.store.ready_for_dictation(
+        let effective = local_voice::models::AsrModel::effective(
+            &self.jobs.store,
+            &self.settings.engine.asr_model,
+            &self.settings.models.disabled_models,
+        );
+        let Some(model) = effective else {
+            self.status = "定稿模型都已关闭或文件不可用，去「模型」里启用或下载".to_string();
+            return false;
+        };
+        if !self.jobs.store.ready_for_dictation_with(
             self.settings.engine.use_voiceprint,
             self.settings.streaming(),
+            model.id(),
         ) {
             self.status = self
                 .jobs
@@ -123,9 +137,18 @@ impl VoiceApp {
                 _ => return,
             }
         }
-        if !self.jobs.store.ready_for_dictation(
+        let effective = local_voice::models::AsrModel::effective(
+            &self.jobs.store,
+            &self.settings.engine.asr_model,
+            &self.settings.models.disabled_models,
+        );
+        let Some(model) = effective else {
+            return;
+        };
+        if !self.jobs.store.ready_for_dictation_with(
             self.settings.engine.use_voiceprint,
             self.settings.streaming(),
+            model.id(),
         ) {
             return;
         }

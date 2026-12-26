@@ -33,6 +33,8 @@ impl VoiceApp {
             long_dictation: self.settings.keys.long_dictation,
             pause_precompute: self.settings.polish.pause_precompute,
             clean_sound: self.settings.engine.sound_clean,
+            asr_model: self.settings.engine.asr_model.clone(),
+            disabled_asr_models: self.settings.models.disabled_models.clone(),
         }
     }
 }
