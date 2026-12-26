@@ -1,0 +1,190 @@
+use std::sync::atomic::AtomicU64;
+use std::sync::mpsc::{self, Sender};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+
+use anyhow::{bail, Context, Result};
+
+use crate::abi::{OnlineRecognizer, Vad};
+use crate::capture::MicInput;
+use crate::gate::Voiceprint;
+use crate::models::Store;
+use crate::pipeline::{Engine, EngineOptions, RecognitionParts};
+
+use super::preview::{PreviewBus, PreviewTx};
+use super::recognize::{recognition_worker, RecogMsg};
+use super::{emit_event, Event, SessionConfig, SharedEmit, SharedPolish};
+
+pub(in crate::mic) struct LoadedEngine {
+    pub(in crate::mic) vad: Vad,
+    pub(in crate::mic) seg_tx: Sender<RecogMsg>,
+    pub(in crate::mic) partial_tx: PreviewTx,
+    recog: Option<JoinHandle<()>>,
+    pub(in crate::mic) has_speaker: bool,
+    pub(in crate::mic) streaming: bool,
+}
+
+impl LoadedEngine {
+    pub(in crate::mic) fn shutdown(mut self) {
+        drop(self.seg_tx);
+        self.partial_tx.close();
+        if let Some(handle) = self.recog.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+pub(in crate::mic) fn spawn_engine(
+    config: &SessionConfig,
+    polish: SharedPolish,
+    emit: &SharedEmit,
+    need_speaker: bool,
+    result_gen: Arc<AtomicU64>,
+) -> Result<LoadedEngine> {
+    emit_event(emit, Event::Status("正在加载模型…".to_string()));
+    let streaming = if config.streaming {
+        match load_streaming(config, emit) {
+            Some(recognizer) => Some(recognizer),
+            None => bail!("流式模式需要 X-ASR 模型，请先下载或改用非流式"),
+        }
+    } else {
+        None
+    };
+    let streaming_on = streaming.is_some();
+    let (parts, vad, voiceprint, version) = load_engine(config, need_speaker, !config.streaming)?;
+    let (seg_tx, seg_rx) = mpsc::channel::<RecogMsg>();
+    let (partial_tx, partial_rx) = PreviewBus::pair();
+    let dictionary = Arc::clone(&config.dictionary);
+    let context_terms = Arc::clone(&config.context_terms);
+    let live_preview = config.live_preview;
+    let long_dictation = config.long_dictation;
+    let pause_precompute = config.pause_precompute;
+    let conservative_tail = config.conservative_tail;
+    let emit_thread = Arc::clone(emit);
+    let recog = std::thread::Builder::new()
+        .name("local-voice-recognize".to_string())
+        .spawn(move || {
+            recognition_worker(
+                parts,
+                streaming,
+                dictionary,
+                context_terms,
+                polish,
+                live_preview,
+                long_dictation,
+                pause_precompute,
+                conservative_tail,
+                voiceprint,
+                emit_thread,
+                seg_rx,
+                partial_rx,
+                result_gen,
+            );
+        })
+        .context("无法启动识别线程")?;
+    emit_event(emit, Event::Ready);
+    if let Some(version) = version {
+        emit_event(emit, Event::Version(version));
+    }
+    Ok(LoadedEngine {
+        vad,
+        seg_tx,
+        partial_tx,
+        recog: Some(recog),
+        has_speaker: need_speaker,
+        streaming: streaming_on,
+    })
+}
+
+pub(in crate::mic) fn load_streaming(
+    config: &SessionConfig,
+    emit: &SharedEmit,
+) -> Option<OnlineRecognizer> {
+    let store = Store::with_models_dir(config.home.clone(), config.models_dir.clone());
+    if !store.ready_for_streaming() {
+        return None;
+    }
+    let loaded = (|| -> Result<OnlineRecognizer> {
+        let lib_dir = crate::abi::resolve_lib_dir(config.lib_dir.as_deref())?;
+        let sherpa = crate::abi::Sherpa::shared(&lib_dir)?;
+        let vocab = store.ensure_bpe_vocab().ok().flatten();
+        let encoder = store.require(crate::models::Role::StreamEncoder)?;
+        let decoder = store.require(crate::models::Role::StreamDecoder)?;
+        let joiner = store.require(crate::models::Role::StreamJoiner)?;
+        let tokens = store.require(crate::models::Role::StreamTokens)?;
+        let threads = config.threads.max(1);
+        match OnlineRecognizer::with_hotwords(
+            &sherpa,
+            &encoder,
+            &decoder,
+            &joiner,
+            &tokens,
+            threads,
+            vocab.as_deref(),
+            config.hotword_score,
+        ) {
+            Ok(recognizer) => Ok(recognizer),
+            Err(error) if vocab.is_some() => {
+                emit_event(
+                    emit,
+                    Event::Status(format!("热词解码不可用，改用普通流式识别：{error:#}")),
+                );
+                OnlineRecognizer::new(&sherpa, &encoder, &decoder, &joiner, &tokens, threads)
+            }
+            Err(error) => Err(error),
+        }
+    })();
+    match loaded {
+        Ok(recognizer) => Some(recognizer),
+        Err(error) => {
+            emit_event(
+                emit,
+                Event::Status(format!("X-ASR 流式模型加载失败：{error:#}")),
+            );
+            None
+        }
+    }
+}
+
+pub(in crate::mic) fn refresh_preroll(mic: &MicInput, preroll: &mut Vec<f32>, preroll_ms: u32) {
+    if mic.take_dropped() > 0 {
+        preroll.clear();
+        return;
+    }
+    let mut chunk = Vec::new();
+    mic.drain_into(&mut chunk);
+    preroll.extend(chunk);
+    trim_preroll(preroll, mic.sample_rate, preroll_ms);
+}
+
+pub(in crate::mic) fn trim_preroll(preroll: &mut Vec<f32>, sample_rate: u32, preroll_ms: u32) {
+    let keep = (sample_rate as u64 * preroll_ms as u64 / 1_000) as usize;
+    if preroll.len() > keep {
+        preroll.drain(..preroll.len() - keep);
+    }
+}
+
+pub(in crate::mic) fn load_engine(
+    config: &SessionConfig,
+    need_speaker: bool,
+    need_asr: bool,
+) -> Result<(RecognitionParts, Vad, Option<Voiceprint>, Option<String>)> {
+    let store = Store::with_models_dir(config.home.clone(), config.models_dir.clone());
+    let voiceprint = match &config.voiceprint {
+        Some(path) => Some(Voiceprint::load(path)?),
+        None => None,
+    };
+    let engine = Engine::new(EngineOptions {
+        lib_dir: config.lib_dir.as_deref(),
+        store: &store,
+        language: config.language.as_deref(),
+        threads: config.threads.max(1),
+        need_vad: true,
+        need_speaker: need_speaker || voiceprint.is_some(),
+        need_asr,
+    })?;
+    let version = engine.sherpa_version();
+    let (parts, vad) = engine.into_parts();
+    let vad = vad.context("microphone mode needs the VAD model")?;
+    Ok((parts, vad, voiceprint, version))
+}

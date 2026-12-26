@@ -1,0 +1,53 @@
+pub(in crate::abi) const RECOGNIZER_CONFIG_SIZE: usize = 608;
+pub(in crate::abi) const MODEL_TOKENS_OFFSET: usize = 104;
+pub(in crate::abi) const MODEL_NUM_THREADS_OFFSET: usize = 112;
+pub(in crate::abi) const MODEL_DEBUG_OFFSET: usize = 116;
+pub(in crate::abi) const MODEL_PROVIDER_OFFSET: usize = 120;
+pub(in crate::abi) const SENSE_VOICE_MODEL_OFFSET: usize = 160;
+pub(in crate::abi) const SENSE_VOICE_LANGUAGE_OFFSET: usize = 168;
+pub(in crate::abi) const SENSE_VOICE_ITN_OFFSET: usize = 176;
+pub(in crate::abi) const DECODING_METHOD_OFFSET: usize = 528;
+
+pub(in crate::abi) const VAD_CONFIG_SIZE: usize = 88;
+pub(in crate::abi) const VAD_MODEL_OFFSET: usize = 0;
+pub(in crate::abi) const VAD_THRESHOLD_OFFSET: usize = 8;
+pub(in crate::abi) const VAD_MIN_SILENCE_OFFSET: usize = 12;
+pub(in crate::abi) const VAD_MIN_SPEECH_OFFSET: usize = 16;
+pub(in crate::abi) const VAD_WINDOW_SIZE_OFFSET: usize = 20;
+pub(in crate::abi) const VAD_MAX_SPEECH_OFFSET: usize = 24;
+pub(in crate::abi) const VAD_SAMPLE_RATE_OFFSET: usize = 32;
+pub(in crate::abi) const VAD_NUM_THREADS_OFFSET: usize = 36;
+pub(in crate::abi) const VAD_PROVIDER_OFFSET: usize = 40;
+pub(in crate::abi) const VAD_DEBUG_OFFSET: usize = 48;
+
+pub(in crate::abi) const SPEAKER_CONFIG_SIZE: usize = 24;
+pub(in crate::abi) const SPEAKER_MODEL_OFFSET: usize = 0;
+pub(in crate::abi) const SPEAKER_NUM_THREADS_OFFSET: usize = 8;
+pub(in crate::abi) const SPEAKER_DEBUG_OFFSET: usize = 12;
+pub(in crate::abi) const SPEAKER_PROVIDER_OFFSET: usize = 16;
+
+pub(in crate::abi) const ONLINE_CONFIG_SIZE: usize = 272;
+pub(in crate::abi) const ONLINE_ENCODER_OFFSET: usize = 8;
+pub(in crate::abi) const ONLINE_DECODER_OFFSET: usize = 16;
+pub(in crate::abi) const ONLINE_JOINER_OFFSET: usize = 24;
+pub(in crate::abi) const ONLINE_TOKENS_OFFSET: usize = 56;
+pub(in crate::abi) const ONLINE_NUM_THREADS_OFFSET: usize = 64;
+pub(in crate::abi) const ONLINE_PROVIDER_OFFSET: usize = 72;
+pub(in crate::abi) const ONLINE_DEBUG_OFFSET: usize = 80;
+pub(in crate::abi) const ONLINE_DECODING_OFFSET: usize = 144;
+pub(in crate::abi) const ONLINE_MODELING_UNIT_OFFSET: usize = 96;
+pub(in crate::abi) const ONLINE_BPE_VOCAB_OFFSET: usize = 104;
+pub(in crate::abi) const ONLINE_MAX_ACTIVE_PATHS_OFFSET: usize = 152;
+pub(in crate::abi) const ONLINE_ENABLE_ENDPOINT_OFFSET: usize = 156;
+pub(in crate::abi) const ONLINE_RULE1_OFFSET: usize = 160;
+pub(in crate::abi) const ONLINE_RULE2_OFFSET: usize = 164;
+pub(in crate::abi) const ONLINE_RULE3_OFFSET: usize = 168;
+pub(in crate::abi) const ONLINE_HOTWORDS_SCORE_OFFSET: usize = 184;
+pub(in crate::abi) const ONLINE_RESULT_TEXT_OFFSET: usize = 0;
+
+pub(in crate::abi) const RESULT_TEXT_OFFSET: usize = 0;
+pub(in crate::abi) const RESULT_LANG_OFFSET: usize = 48;
+pub(in crate::abi) const RESULT_SIZE: usize = 128;
+pub(in crate::abi) const SEGMENT_SIZE: usize = 24;
+pub(in crate::abi) const SEGMENT_SAMPLES_OFFSET: usize = 8;
+pub(in crate::abi) const SEGMENT_N_OFFSET: usize = 16;

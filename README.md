@@ -1,22 +1,23 @@
 # local-voice
 
-把 Cindy 客户端里的「本地语音输入」离线识别链路，用 Rust 独立重写了一遍：**SenseVoice 离线 ASR + silero VAD 断句 + 3D-Speaker 声纹门控**，推理后端是 sherpa-onnx（onnxruntime，CPU）。全部本地运行，不联网、不上传音频。
+把 Cindy 客户端里的「本地语音输入」离线识别链路，用 Rust 独立重写了一遍。默认按住说话走 **X-ASR 流式识别**，松开或 VAD 断句后给出定稿；非流式才加载 **SenseVoice**。可选 silero VAD 断句和 3D-Speaker 声纹门控，推理后端是 sherpa-onnx（onnxruntime，CPU）。全部本地运行，不联网、不上传音频。
 
 ```
-WAV / 麦克风
-   │  重采样到 16 kHz、单声道
-   ▼
-silero VAD 断句 (threshold 0.5 / 0.25s 静音 / 0.25s 最短语音 / 最长 20s)
-   ▼
-3D-Speaker campplus 声纹比对（可选，低于阈值整段丢弃）
-   ▼
-长音频切窗：28s 窗口，在窗尾 10s 内取 0.2s 能量最低处切开，前后段首尾相接
-   ▼
-SenseVoice-small (int8) 离线识别，CPU 多线程
-   ▼
-清理 <|zh|><|NEUTRAL|> 之类标签 → 中英混排拼接 → 输出
+按住说话（默认）
+麦克风 → 重采样到 16 kHz、单声道 → X-ASR 480ms 流式草稿
+                              → VAD 断句或松开 → 补解码静音（endpoint 最多 1.2s，否则最多 1.6s；尾音已安静且出现 endpoint 时可直接定稿）→ 定稿
 
-按住说话时走 X-ASR 480ms 流式模型：麦克风音频按块送入 online recognizer，草稿边说边刷新；一句结束时再补 1.2 秒解码静音，用同一条流给出最终文本。模型仍驻留时默认保持麦克风，并留下按下前约 400 毫秒音频，减少句首被设备打开延迟吃掉。X-ASR 未安装时，最终文本仍由 SenseVoice 识别。
+文件转写 / 非流式
+WAV / 麦克风 → 重采样到 16 kHz、单声道
+            → silero VAD 断句 (threshold 0.5 / 0.25s 静音 / 0.25s 最短语音 / 最长 20s)
+            → 3D-Speaker campplus 声纹比对（可选，低于阈值整段丢弃）
+            → 长音频切窗：28s 窗口，在窗尾 10s 内取 0.2s 能量最低处切开
+            → SenseVoice-small (int8) 离线识别，CPU 多线程
+
+两条路径之后
+清理 <|zh|><|NEUTRAL|> 之类标签 → 中英混排拼接 → 确定性后处理 → 输出
+
+按住说话时，麦克风音频按块送入 online recognizer，草稿边说边刷新。模型仍驻留时默认保持麦克风，并留下按下前约 400 毫秒音频，减少句首被设备打开延迟吃掉。X-ASR 未安装时，最终文本仍由 SenseVoice 识别。
 装好 `bpe.model` 后，流式解码改走 modified beam search，并把术语表、个人词库、候选别名和额外缩写作为本场热词送进当前这条流。热词加分可在识别页调整。若当前是原生 Edit / Rich Edit，还会把光标附近已经出现的词库词、以及「秦海洋老师」这类称呼提前，离光标更近的词排在前面；代码编辑器里再补上词库中的英文术语。每场最多 24 个热词。密码框不会读取。
 识别之后还有一层确定性后处理：合并拆开的字母、把口语数字收成阿拉伯数字、按个人词库纠偏、收紧中文标点旁的空格。可额外合并未知的大写拼读。实时草稿若以拆开的字母结尾，会先保持原样，等后面还有字或定稿后再合并，避免 `M A` 还没说完就被收成 `MA`。把 `H T M L` 改成 `HTML` 这类拼读修正不会写进词库。带空格的分隔错法（如 ` 杠 ` → `-`）只在英文字母或数字之间生效。中文定稿若结尾没有标点，会补上句号。
 ```
@@ -26,19 +27,19 @@ SenseVoice-small (int8) 离线识别，CPU 多线程
 | 环节 | Cindy 里的实现 | 本项目 |
 | --- | --- | --- |
 | 推理后端 | `resources/app.asar.unpacked/.../sherpa-onnx-win-x64`（sherpa-onnx 1.13.8 + onnxruntime） | 运行时用 `libloading` 加载同一套 C API DLL |
-| ASR 配置 | `.vite/build/localAsrWorker.js`：`OfflineRecognizer` + `senseVoice`、16 kHz/80 维、`use_itn=1`、CPU、线程 `min(4, 核数)` | `src/abi.rs` + `src/pipeline.rs`，参数逐项对齐 |
-| 长音频切分 | worker 里 28s 窗口、窗尾 10s 内找能量最低切点 | `src/chunker.rs` |
-| 文本拼接 | 中日韩字符之间不补空格，其余补空格 | `src/chunker.rs::join_pieces` |
-| 标签清理 | `/\<\|[^|>]+\|>/g` + 压缩空白 | `src/chunker.rs::clean_text` |
-| VAD / 声纹 | `speakerGateWorker.js`：silero VAD + `SpeakerEmbeddingExtractor`(campplus)，阈值 0.5/0.4，严格度 relaxed 0.42/0.32、strict 0.55/0.45 | `src/gate.rs` |
-| 声纹录入 | 3 段、每段 ≥2s、≤30s、自一致度 ≥0.6 | `src/gate.rs::build_enrollment` |
-| 模型文件 | `%APPDATA%\Cindy\voice-models\`，按 sha256 命名 + `.verified` 标记 | `src/models.rs`，同名同 sha256 |
+| ASR 配置 | `.vite/build/localAsrWorker.js`：`OfflineRecognizer` + `senseVoice`、16 kHz/80 维、`use_itn=1`、CPU、线程 `min(4, 核数)` | `src/abi/` + `src/pipeline/`，参数逐项对齐 |
+| 长音频切分 | worker 里 28s 窗口、窗尾 10s 内找能量最低切点 | `src/chunker/mod.rs` |
+| 文本拼接 | 中日韩字符之间不补空格，其余补空格 | `src/chunker/join.rs::join_pieces` |
+| 标签清理 | `/\<\|[^|>]+\|>/g` + 压缩空白 | `src/chunker/join.rs::clean_text` |
+| VAD / 声纹 | `speakerGateWorker.js`：silero VAD + `SpeakerEmbeddingExtractor`(campplus)，阈值 0.5/0.4，严格度 relaxed 0.42/0.32、strict 0.55/0.45 | `src/abi/vad/` + `src/gate/` |
+| 声纹录入 | 3 段、每段 ≥2s、≤30s、自一致度 ≥0.6 | `src/gate/speech.rs::build_enrollment` |
+| 模型文件 | `%APPDATA%\Cindy\voice-models\`，按 sha256 命名 + `.verified` 标记 | `src/models/mod.rs`，同名同 sha256 |
 
-Cindy 用 Electron utility process 跑推理以避免阻塞 UI；这里是 CLI，ASR 在主线程，但接口按「可复用的库」组织（`src/lib.rs`），可以放进任意线程或工作进程。
+Cindy 用 Electron utility process 跑推理以避免阻塞 UI。本项目把识别放进独立线程：采集线程做重采样和 VAD，识别线程跑 X-ASR 或 SenseVoice，CLI 与桌面共用 `Session`。
 
 ## 快速开始
 
-需要 Rust 1.75+ 和 Windows x64（其它平台换对应 sherpa-onnx 动态库即可）。
+需要 Rust 1.89+ 和 Windows x64（其它平台换对应 sherpa-onnx 动态库即可）。
 
 ```powershell
 # 1. 取 sherpa-onnx 1.13.8 官方 Windows 动态库到 .\libs
@@ -97,7 +98,7 @@ local-voice chunk <wav>
 }
 ```
 
-`mic` 是按住说话：X-ASR 边说边出草稿，VAD 断句或松开按键后补 1.2 秒解码静音，再用同一条流给出最终文本。X-ASR 未安装时，草稿和最终文本都退回 SenseVoice。可用设置关掉草稿；关掉后若 X-ASR 仍在，最终文本继续走流式模型。CLI 的 `mic` 会读取 `settings.json` 里的语言、设备、声纹、严格度、线程数、VAD、草稿开关和空闲卸载秒数，命令行参数再覆盖。空闲超过设定时间后卸载模型，下次按键再加载。文件转写默认不启用声纹，需要时显式传 `--voiceprint`。
+`mic` 是按住说话：X-ASR 边说边出草稿，VAD 断句或松开按键后补解码静音（有 endpoint 最多 1.2 秒，否则最多 1.6 秒；松手后已喂进解码器的尾静音会抵扣，尾音已安静且出现 endpoint 时可直接定稿），再用同一条流给出最终文本。X-ASR 未安装时，草稿和最终文本都退回 SenseVoice。可用设置关掉草稿；关掉后若 X-ASR 仍在，最终文本继续走流式模型。CLI 的 `mic` 会读取 `settings.json` 里的语言、设备、声纹、严格度、线程数、VAD、草稿开关和空闲卸载秒数，命令行参数再覆盖。空闲超过设定时间后卸载模型，下次按键再加载。文件转写默认不启用声纹，需要时显式传 `--voiceprint`。
 
 ## 个人词库与错词纠偏
 
@@ -107,7 +108,7 @@ local-voice chunk <wav>
 - 词库存在 `%APPDATA%\local-voice\dictionary.json`，`enabled` 关掉后原样透传。
 - 学习分两级：第一次改动只记成候选，同样的改法再出现一次才写入替换；如果后来把已生效的替换改回原词，这条规则会撤销。单字和「的 / 了 / the」这类虚词即使改了两次也只停在候选，避免把口头禅学成全局替换。带数字或「不 / 没」的改动不进入学习；以「的 / 了」等语气字开头或结尾的片段也不会自动生效。字母被拆开后再拼回去的改动也不学习，交给字母拼读处理。`dict add` 手动添加仍然立刻生效。
 - 候选别名只进入热词和纠错建议，不会自动改写正文。`dict alias`、界面「添加候选」都可以写入。
-- 定稿打进原生输入框后，接下来约 12 秒内如果只改了刚打上的那一段，会先记成改字候选，保留一分钟。确认后才写入词库；改动前后文、或整段删掉，都不会提议。托盘会出现「查看这次改字候选」。
+- 定稿打进原生输入框后，接下来约 12 秒内如果只改了刚打上的那一段，会先记成改字候选，保留一分钟。确认后才写入词库；改动前后文、或整段删掉，都不会提议。候选出现在词库页，确认或丢掉即可。
 - 定稿末尾若出现词库里已有的错法，词库页会提示改这次或记住。
 - 词库可用 `dict export` / `dict import` 或界面按钮合并到另一份 JSON。导入后若还没有新的词库改动，可以撤销这次导入。
 - 第一次改动记下的候选也会进入本场热词，但不会自动改字。30 天内没有再见到的候选会清掉。词库页列出待确认候选，可立刻确认或丢掉；`dict forget` 可删掉一条错法。
@@ -122,7 +123,7 @@ local-voice dict correct "再把这个杰森拿来"                        # 再
 local-voice dict list
 ```
 
-界面里还能看到词条列表、编辑错法、逐条删除、开关「启用纠偏 / 自动学习」，以及「按词库重写」把当前结果重新过一遍词库。选中错词按 **F9** 会打开个人词库，并列出词库里已有的候选写法；附近词条按使用次数排序。原生输入框可以「仅改这次」或「改这次并记住」，其它控件至少能把纠错记住。读不到选区时，默认可临时复制文字；剪贴板里若有图片、文件或未知格式，会保留原内容。临时复制前若组合键仍按着、或焦点已经离开目标窗口，会放弃这次读取。复制结果最多取 1024 字，随后把原来的文字、HTML 和 RTF 一并写回，并且只接受来自当前目标窗口的复制结果。词库页也可以先试一句，看定稿、命中次数，或导入导出词库。设置、词库和模板文件在空闲时若被外部改过，会自动重新载入。
+界面里还能看到词条列表、编辑错法、逐条删除、开关「启用纠偏 / 自动学习」，以及「按词库重写」把当前结果重新过一遍词库。选中错词按 **F9** 会打开独立的纠错小窗，并列出词库里已有的候选写法；附近词条按使用次数排序。设置窗保持在原来的页面，不会被拉到前台。原生输入框可以「仅改这次」或「改这次并记住」，其它控件至少能把纠错记住。读不到选区时，默认可临时复制文字；剪贴板里若有图片、文件或未知格式，会保留原内容。临时复制前若组合键仍按着、或焦点已经离开目标窗口，会放弃这次读取。复制结果最多取 1024 字，随后把原来的文字、HTML 和 RTF 一并写回，并且只接受来自当前目标窗口的复制结果。词库页也可以先试一句，看定稿、命中次数，或导入导出词库。设置、词库和模板文件在空闲时若被外部改过，会自动重新载入。
 
 ## 按键触发与光标输出
 
@@ -133,9 +134,9 @@ local-voice dict list
 
 听写只由按键或鼠标侧键触发，设置页和托盘都没有「开始听写」按钮。按键在「按键设置」里改：听写键、纠错键和模板键都可以点「按下新按键」后直接按一个新键或侧键（10 秒内捕获），或从「常用按键」下拉里选 `F1`–`F12`、`RightCtrl`、`Mouse4` / `Mouse5`；全局生效，不用切窗口。触发键会被吞掉，避免 F8 之类写进当前窗口，侧键也不会再触发浏览器前进后退。
 
-开始录音时，光标右下方默认会出现一个 45×45 的暖橙色话筒图标，并轻微脉动，录音期间跟着鼠标移动；松开按键（或再按一次）立刻消失。可在按键设置里关掉这个提示，并把透明度调到 30%–100%，默认 70%。Windows 上用的是 `WH_KEYBOARD_LL` 全局低级键盘钩子（`src/hotkey.rs`），能同时拿到按下和抬起；注册式热键只有按下，做不了「按住说话」。
+开始录音时，光标右下方默认会出现一个 45×45 的暖橙色话筒图标，并轻微脉动，录音期间跟着鼠标移动；松开按键（或再按一次）立刻消失。可在按键设置里关掉这个提示，并把透明度调到 30%–100%，默认 70%。Windows 上用的是 `WH_KEYBOARD_LL` 全局低级键盘钩子（`src/hotkey/mod.rs`），能同时拿到按下和抬起；注册式热键只有按下，做不了「按住说话」。
 
-默认识别过程中就把草稿**差分写到当前光标位置**：保留相同前缀，退格删掉旧尾巴，再补上新尾巴。草稿只往后追加时立刻上屏；末尾改写会等 550ms 稳住再改。最终文本跳过这段等待，再对齐一次。上屏前会把控制字符收成空格。若修订会碰到表情或组合字符，就保留已经打出的文字。`SendInput` 必须整批送出，少送就停。焦点窗口变了，或听写过程中用户自己按键/点击，就停止改写，避免误删别处文字。Shift、Ctrl、Alt 或 Win 仍按着时也会停，避免把上屏变成快捷键。自己注入的 `SendInput` 不算用户操作。实现见 `src/insert.rs`（`SendInput` + `KEYEVENTF_UNICODE`）。可以在设置里关掉上屏。
+默认识别过程中就把草稿**差分写到当前光标位置**：保留相同前缀，退格删掉旧尾巴，再补上新尾巴。草稿只往后追加时立刻上屏；末尾改写会等 550ms 稳住再改。最终文本跳过这段等待，再对齐一次。上屏前会把控制字符收成空格。若修订会碰到表情或组合字符，就保留已经打出的文字。`SendInput` 必须整批送出，少送就停。焦点窗口变了，或听写过程中用户自己按键/点击，就停止改写，避免误删别处文字。Shift、Ctrl、Alt 或 Win 仍按着时也会停，避免把上屏变成快捷键。自己注入的 `SendInput` 不算用户操作。实现见 `src/insert/mod.rs`（`SendInput` + `KEYEVENTF_UNICODE`）。可以在设置里关掉上屏。
 
 定稿后若焦点仍在原处，按住 **Shift + 听写键** 可以重说上一段；松手后用新定稿替换。重说只在原生 Edit / Rich Edit 里进行，并且要能核对上一段原文。重说期间原稿留在原处。焦点变了、用户又动了键盘鼠标，或原生输入框里已经找不到上一段，就保留原稿。
 
@@ -143,11 +144,11 @@ local-voice dict list
 
 流式草稿还要过一道能量门：按 40ms 窗口看最近 3 段，至少 2 段超过语音能量才刷新预览。音频仍送进解码器，最终文本不受这道门影响。
 
-模型按需加载：按下按键先打开麦克风，再加载 SenseVoice + VAD，避免空闲卸载后丢掉句首。默认空闲 180 秒后卸载模型，下次按键再加载；把空闲卸载设为 0 则一直常驻。松开立即关流。快速再按时复用已经打开的麦克风，避免重开设备丢掉下一句的句首。
+模型按需加载：按下按键先打开麦克风，再按当前识别方式加载 X-ASR 或 SenseVoice，并带上 VAD，避免空闲卸载后丢掉句首。桌面启动后会在后台预热一次模型；默认空闲 180 秒后卸载，下次按键再加载。把空闲卸载设为 0 则一直常驻。松开立即关流。快速再按时复用已经打开的麦克风，避免重开设备丢掉下一句的句首。
 
 VAD 每次只喂 512 个采样（silero 的窗长）。不足一窗的尾部留到下次，结束时补零成整窗再 `flush()`，避免 sherpa-onnx 1.13.8 把多窗合成一次状态跳变，也避免尾窗被丢掉。
 
-松开按键后会先收尾再识别：短按最多再收尾音，默认 800ms，可调到 5000ms；长按再收约 160ms 取回设备里尚未交出的帧。短句补录时状态栏和托盘都会提示正在补录尾音。安静按本场最大音量的比例判断，连续约 300ms 安静就提前结束。随后给 X-ASR 补 1.2 秒解码静音（不是墙上时钟空等），再取最终文本。调用 `vad.flush()` 关掉还开着的语音段；如果整段话太短、VAD 一个完整句子都没凑出来，就用这一段全部音频兜底。若收尾过程中已经再次按下，立刻停止收尾，把还在环形缓冲里的音频留给下一轮。
+松开按键后会先收尾再识别：短按最多再收尾音，默认 800ms，可调到 5000ms；长按再收约 160ms 取回设备里尚未交出的帧。若松手前已经连续约 300ms 安静，只再排空约 80ms 设备缓冲；这期间若又听到声音，仍按原来的尾音窗口收。短句补录时状态栏和托盘都会提示正在补录尾音。安静按本场最大音量的比例判断，连续约 300ms 安静就提前结束。随后给 X-ASR 补解码静音（不是墙上时钟空等）：有 endpoint 时最多 1.2 秒，否则最多 1.6 秒；文本稳定约 0.6 秒可提前结束。松手后已经送进解码器的尾静音会从这段预算里扣除，但至少再补 0.2 秒。若此时已经出现 endpoint、文本非空，并且尾静音不少于 0.2 秒，就直接定稿。然后再取最终文本。调用 `vad.flush()` 关掉还开着的语音段；如果整段话太短、VAD 一个完整句子都没凑出来，就用这一段全部音频兜底。若收尾过程中已经再次按下，立刻停止收尾，把还在环形缓冲里的音频留给下一轮。
 
 「按一下开关」模式可以打开静音自动停止：先确认有说话，再按本场最大音量的比例判断安静，静音达到设定毫秒就结束本轮，可设 800–10000 毫秒。自动停止后只再排空约 160ms 设备缓冲。默认关闭。
 
@@ -195,23 +196,301 @@ cargo run --bin local-voice-ui
 - **声纹录入**：和 Cindy 一样给出 3 段朗读文字（「今天上午我先整理一下这周的工作安排…」等），每段最多 30 秒、≥2 秒，可重录；点「生成并保存声纹」后复用会话里已加载的 VAD / 声纹模型，抽语音 → campplus 提特征 → 自一致校验 → 写 `voiceprint.json`，成功后自动打开声纹门控并把路径填好。严格度也在这一页。
 - **设备列表**：识别页用 `cpal` 枚举出来的输入设备下拉框，默认「系统默认」，可刷新。声纹录音共用当前麦克风设置。
 - **模型目录**：可在界面里改成任意路径；启动时先在配置的目录（默认 `%APPDATA%\local-voice\models`）找，缺哪个就点「下载缺失模型」从 HuggingFace 拉，下载过程显示百分比，失败会重试并从 `.part` 续传，边下边做 sha256 校验。声纹模型没有同校验和镜像，可填导入目录（本机若有 Cindy 的 `voice-models` 会自动填上）再点「从目录导入」。「检测模型」在后台重新算哈希，不卡住设置页。
-- 托盘菜单：打开设置 / 暂停听写 / 退出。有未确认的改字候选时，还会出现「查看这次改字候选」。暂停后听写键暂时放行，再点「继续听写」恢复。听写、重说、听取模板口令和补录尾音时，托盘图标改成暖橙色并带声波，提示文字同步变化。普通权限下若前台是管理员窗口，状态栏会提示从托盘以管理员身份重启。关掉窗口只收起界面，程序继续留在托盘。
+- 托盘菜单：打开设置 / 暂停听写 / 退出。暂停后听写键暂时放行，再点「继续听写」恢复。听写、重说、听取模板口令和补录尾音时，托盘图标改成暖橙色并带声波，提示文字同步变化。普通权限下若前台是管理员窗口，状态栏会提示从托盘以管理员身份重启。关掉窗口只收起界面，程序继续留在托盘。选中文字后按纠错键会打开置顶的纠错小窗，不打开设置页。状态栏会留下最近几条提示。
 - 设置改动即时写盘（`settings.json`）。
 - 没有控制台可看，诊断写进 `%APPDATA%\local-voice\app.log`：托盘就绪、按键注册、按键按下/抬起、录音开始/结束、错误。
 
-听写在后台线程里跑：按下先开麦克风，再按需加载模型；麦克风采集（cpal）、X-ASR 流式草稿、VAD 断句、句子结束后按声纹门控决定是否采纳，结果通过 channel + `Waker` 回到 UI 线程，界面不阻塞。空闲超时后卸载模型。
+听写在后台线程里跑：按下先开麦克风，再按需加载模型；麦克风采集（cpal）、X-ASR 流式草稿、VAD 断句、句子结束后按声纹门控决定是否采纳，结果通过 channel + `Waker` 回到 UI 线程，界面不阻塞。托盘空闲时会定期唤醒：模型仍驻留或正在录音时每 400 毫秒一次，完全空闲后改为 2 秒一次，用来卸载模型、重载外部改过的设置，并在改字停顿后自动学习。
 
 界面结构：
 
 ```text
-src/bin/ui/main.rs     App 状态、自动保存、测试
-src/bin/ui/view.rs     左导航 + 右主视图
-src/bin/ui/session.rs  会话启停、空闲卸载
+src/bin/ui/main.rs     App 状态（runtime / typing / learn / jobs）
+src/bin/ui/shell.rs    主窗口绘制和关闭
+src/bin/ui/types/mod.rs 界面枚举和提示状态
+src/bin/ui/types/menu.rs 托盘菜单和朗读段落
+src/bin/ui/types/section.rs 侧栏分区
+src/bin/ui/types/fresh.rs 听写和输入的默认状态
+src/bin/ui/types/fresh_learn.rs 学习和任务的默认状态
+src/bin/ui/types/state.rs 听写和输入状态
+src/bin/ui/types/state_learn.rs 学习状态
+src/bin/ui/types/state_jobs.rs 任务状态
+src/bin/ui/boot.rs     启动装配
+src/bin/ui/counts.rs   设备选项和模型计数
+src/bin/ui/hotkeys.rs  热键注册和重试
+src/bin/ui/files.rs    自动保存和运行时设置
+src/bin/ui/files_poll.rs 外部设置和词库重载
+src/bin/ui/runtime.rs  暂停、取消和改键捕获
+src/bin/ui/poll.rs     桌面、草稿稳住和用户操作轮询
+src/bin/ui/heartbeat.rs 心跳、指示灯和改字观察脉冲
+src/bin/ui/support/mod.rs 日志、历史截断和图标入口
+src/bin/ui/support/history.rs 历史截断和文件时间戳
+src/bin/ui/support/log.rs 应用日志
+src/bin/ui/support/icon.rs 话筒图标着色
+src/bin/ui/update.rs   空闲唤醒和界面刷新
+src/bin/ui/update_hotkeys.rs 热键按下、松开和快捷键
+src/bin/ui/update_tray.rs 托盘菜单动作
+src/bin/ui/events.rs   识别事件和草稿上屏
+src/bin/ui/finale.rs   定稿上屏、重说和模板
+src/bin/ui/finale_history.rs 定稿后的历史和最近用词
+src/bin/ui/view.rs     状态栏
+src/bin/ui/correction_ui.rs 选区纠错窗
+src/bin/ui/recognition.rs 识别设置页
+src/bin/ui/recognition_polish.rs 数字、拼读和热词设置
+src/bin/ui/recognition_preview.rs 识别页草稿和最近结果
+src/bin/ui/snippets.rs 模板页
+src/bin/ui/voiceprint.rs 声纹页开关和文件
+src/bin/ui/voiceprint_record.rs 声纹朗读录音
+src/bin/ui/models.rs   模型页
+src/dictionary/mod.rs  词库结构
+src/dictionary/types.rs 词条、候选和学习结果
+src/dictionary/compile.rs 纠偏索引和词条规范化
+src/dictionary/alias.rs 候选别名和错法迁移
+src/dictionary/helpers.rs 词库文本辅助和时限
+src/dictionary/index.rs 编译后的纠偏索引
+src/dictionary/merge.rs 词库合并、替换和删除
+src/dictionary/persist.rs 词库读写
+src/dictionary/api.rs  词库增删
+src/dictionary/api_variant.rs 词库错法写入和替换
+src/dictionary/pending.rs 候选确认、遗忘和用词计数
+src/dictionary/pending_stale.rs 过期规则和候选清理
+src/dictionary/query.rs 词库查询
+src/dictionary/suggest.rs 选词建议
+src/dictionary/suggest_tail.rs 句尾错法和错法归属
+src/dictionary/hotwords.rs 热词和近音对照
+src/dictionary/correct.rs 词库纠偏
+src/dictionary/learn.rs 从改字学习错法、候选
+src/dictionary/learn_undo.rs 撤销已确认的错法
+src/dictionary/names.rs 汉字英名证据和热词别名
+src/dictionary/rules.rs 学习判定
+src/dictionary/rules_name.rs 汉字英名判定
+src/dictionary/words.rs 虚词、助词和功能词
+src/dictionary/diff.rs 改字差异比较
+src/dictionary/expand.rs 短汉字改动扩词
+src/dictionary/boundary.rs 学习扩词的边界字
+src/dictionary/tests/mod.rs 词库单元测试
+src/mic/tests.rs       采集、预览队列和定稿边界测试
+src/bin/ui/hold.rs     按键设置页
+src/bin/ui/hold_keys.rs 按键卡片
+src/bin/ui/hold_extra.rs 常用按键、纠错键和模板键
+src/bin/ui/hold_talk.rs 听写行为卡片
+src/bin/ui/hold_timing.rs 预卷、短句补录和静音停止
+src/bin/ui/hold_type.rs 输入与提示卡片
+src/bin/ui/dict.rs     个人词库页
+src/bin/ui/dict_manage.rs 词库开关和学习设置
+src/bin/ui/dict_edit.rs 词条添加和候选别名
+src/bin/ui/dict_io.rs  词库导入导出
+src/bin/ui/dict_learn.rs 学习与纠错卡片
+src/bin/ui/dict_trial.rs 试句卡片
+src/bin/ui/dict_literal.rs 文本替换卡片
+src/bin/ui/dict_terms.rs 词条和待确认候选
+src/bin/ui/session.rs  会话启停
+src/bin/ui/session_idle.rs 空闲卸载模型
+src/bin/ui/session_config.rs 听写会话配置
+src/bin/ui/press.rs    按下听写
+src/bin/ui/press_focus.rs 按下时的焦点和原文
+src/bin/ui/press_terms.rs 按下时的热词和附近词
+src/bin/ui/release.rs  松开、重说和模板口令
+src/bin/ui/typing.rs   草稿上屏
+src/bin/ui/typing_thread.rs 输入线程
+src/bin/ui/typewrite.rs 焦点核对和原生改写
+src/bin/ui/typewrite_native.rs 原生输入框观察
+src/bin/ui/learn.rs    最近用词和学习开关
+src/bin/ui/learn_save.rs 词库、模板和字面替换保存
+src/bin/ui/watch.rs    改字观察
+src/bin/ui/watch_learn.rs 停顿后自动学习
+src/bin/ui/correct.rs  选区纠错和选词快捷键
+src/bin/ui/last.rs     上一句纠正
+src/bin/ui/jobs.rs     模型导入和改键捕获
+src/bin/ui/jobs_download.rs 模型下载任务
+src/bin/ui/verify.rs   模型检测和结果汇总
+src/bin/ui/jobpoll.rs  导入、改键、上屏和检测轮询
+src/bin/ui/job_download.rs 模型下载结果
+src/bin/ui/job_enroll.rs 声纹生成结果
+src/bin/ui/enroll.rs   声纹录音收尾
+src/bin/ui/enroll_build.rs 声纹生成
 src/bin/ui/tray.rs     托盘菜单
-src/enroll.rs          输入设备枚举、录制到 16k PCM、生成声纹
-src/config.rs          Settings（serde），settings.json 读写
-src/mic.rs             Session::start(config, emit) 后台听写会话，CLI 与 UI 共用
-src/capture.rs         麦克风 SPSC 环形缓冲
+src/bin/ui/indicator/mod.rs 光标旁话筒提示
+src/bin/ui/indicator/pixels.rs 话筒像素
+src/bin/ui/indicator/overlay.rs 透明提示窗
+src/bin/ui/tests/mod.rs 界面无窗口测试
+src/cli/main.rs        命令行入口
+src/cli/run.rs         命令行分发
+src/cli/args.rs        命令行参数
+src/cli/commands.rs    模型、词库和字面替换子命令
+src/cli/support.rs     设置、词库加载和下载进度
+src/cli/doctor.rs      环境检查
+src/cli/doctor_text.rs 环境检查的文字报告
+src/cli/models.rs      模型状态、导入和检测
+src/cli/models_download.rs 模型下载命令
+src/cli/browse.rs      模型搜索、文件列表和单文件拉取
+src/cli/dict.rs        词库列出、添加和删除
+src/cli/dict_more.rs   词库学习、导入导出和别名
+src/cli/literal.rs     字面替换命令
+src/cli/speech/mod.rs  转写、声纹录入和麦克风听写
+src/cli/speech/mic.rs  命令行麦克风听写
+src/cli/speech/mic_listen.rs 命令行按键监听
+src/cli/speech/mic_event.rs 命令行识别事件
+src/cli/speech/mic_idle.rs 命令行空闲卸载
+src/cli/eval/mod.rs    润色对照
+src/cli/eval/hotwords.rs 热词回放
+src/cli/eval/chunk.rs  长音频切分报告
+src/hf/mod.rs          HuggingFace 入口和仓库检查
+src/hf/search.rs       HuggingFace 搜索和文件列表
+src/hf/http.rs         HuggingFace 请求和代理
+src/hf/retry.rs        HuggingFace 重试间隔
+src/chunker/mod.rs     长音频切窗
+src/chunker/join.rs    文本拼接、清理和语言规范化
+src/enroll/mod.rs      输入设备枚举和生成声纹
+src/enroll/record.rs   朗读录音控制
+src/enroll/capture.rs  录音采集和重采样
+src/bpe/mod.rs         BPE 词表写出
+src/bpe/parse.rs       SentencePiece 解析
+src/literal/mod.rs     字面替换
+src/long/mod.rs        长听写原文拼接
+src/pause/mod.rs       停顿预计算草稿
+src/phonetic/mod.rs    近音召回
+src/phonetic/reading.rs 拼音表和音节
+src/phonetic/glossary.rs 内置术语和热词
+src/snippets/mod.rs    语音模板
+src/stability/mod.rs   草稿稳定上屏
+src/words/mod.rs       临时词
+src/fsutil/mod.rs      原子写盘
+src/eval/mod.rs        润色对照
+src/eval/hits.rs       热词命中计数
+src/eval/cases/mod.rs  润色对照例句入口
+src/eval/cases/builtin.rs 内置例句
+src/eval/cases/jsonl.rs eval_cases.jsonl 读取
+src/eval/cases/jsonl_write.rs eval_cases.jsonl 追加
+src/gate/mod.rs        声纹阈值和有效语音时长
+src/gate/voiceprint.rs 声纹文件和相似度
+src/gate/speech.rs     语音切段和短片段合并
+src/gate/enroll.rs     声纹录入和自一致度
+src/letters/mod.rs     拼读字母合并
+src/letters/case.rs    大写拼读和拼读判定
+src/letters/glossary.rs 字母词表和热词
+src/repair/mod.rs      口述更正修复
+src/repair/cues.rs     更正口令和重复主语
+src/repair/overlay.rs  更正对齐
+src/repair/text.rs     分句、前后缀和编辑距离
+src/rewrite/mod.rs     识别后润色
+src/rewrite/options.rs 润色选项
+src/rewrite/tidy.rs    标点整理、语气词和句末句号
+src/capture/mod.rs     麦克风采集
+src/capture/stream.rs  采集回调混音
+src/capture/ring.rs    SPSC 环形缓冲
+src/config/mod.rs      Settings（serde），settings.json 读写
+src/config/groups/mod.rs 设置分组入口
+src/config/groups/engine.rs 引擎设置
+src/config/groups/keys.rs 按键设置
+src/config/groups/polish.rs 润色设置
+src/config/groups/typing.rs 输入设置
+src/config/groups/learn.rs 学习设置
+src/config/groups/models.rs 模型目录设置
+src/config/engine_key.rs 需要重建会话的引擎键
+src/config/access.rs   设置查询
+src/config/access_engine.rs 引擎键和听写模式
+src/config/clamp.rs    设置范围夹取
+src/field/mod.rs       焦点文本读取、选区和附近上下文
+src/field/snapshot.rs  焦点快照
+src/field/select.rs    选词确认
+src/field/code.rs      代码编辑器进程名
+src/field/write.rs     原生选区改写核对
+src/field/windows/mod.rs Windows 消息和控件判定
+src/field/windows/read.rs 原生控件读取
+src/field/windows/write.rs 原生选区改写
+src/field/windows/clipboard.rs 选区复制和剪贴板还原
+src/field/span.rs      改字指纹
+src/field/text.rs      改字稳定观察
+src/field/utf16.rs     UTF-16 切片和附近文字
+src/field/names.rs     称呼、附近词和英文术语
+src/models/mod.rs      模型仓库入口
+src/models/store.rs    模型仓库路径和文件检查
+src/models/ready.rs    听写就绪和热词模型
+src/models/catalog.rs  模型角色和本地文件名
+src/models/assets.rs   模型清单
+src/models/files.rs    旧目录迁移、解压和文件收集
+src/models/install.rs  导入和 BPE 词表
+src/models/verify.rs   模型校验和听写所需文件
+src/models/fetch.rs    模型下载
+src/models/stream.rs   X-ASR 压缩包安装
+src/models/pull.rs     HuggingFace 单文件拉取
+src/models/prune.rs    安装缓存清理
+src/models/download/mod.rs 断点下载重试
+src/models/download/body.rs 下载读写
+src/models/download/body_resume.rs 下载哈希续传
+src/models/download/http.rs 下载跳转、长度和响应
+src/models/download/retry.rs 下载重试、跳转和长度
+src/models/hash.rs     文件 SHA-256
+src/models/state.rs    下载哈希更新
+src/models/state_checkpoint.rs 下载哈希检查点读写
+src/models/sha256.rs   SHA-256 分块压缩
+src/abi/mod.rs         sherpa-onnx 辅助函数
+src/abi/libdir.rs      sherpa 动态库路径
+src/abi/runtime/mod.rs 动态库运行时和共享缓存
+src/abi/runtime/load.rs 动态库符号绑定
+src/abi/symbols.rs     C API 函数类型
+src/abi/layout/mod.rs  C API 结构尺寸核对
+src/abi/layout/offsets.rs C API 字段偏移
+src/abi/layout/config.rs C API 配置缓冲
+src/abi/offline.rs     SenseVoice 离线识别
+src/abi/online/mod.rs  X-ASR 流式识别器
+src/abi/online/create.rs 流式识别流创建
+src/abi/online/stream.rs X-ASR 流解码
+src/abi/vad/mod.rs     语音活动检测
+src/abi/vad/types.rs   VAD 参数和语音段
+src/abi/vad/window.rs  VAD 整窗投喂
+src/abi/speaker.rs     声纹特征提取
+src/hotkey/mod.rs      按住说话和全局快捷键
+src/hotkey/listener.rs 按键监听线程
+src/hotkey/keys.rs     按键名称解析
+src/hotkey/keys_code.rs 按键码还原名称
+src/hotkey/windows.rs  Windows 低级键盘和鼠标钩子
+src/audio/mod.rs       WAV 读写
+src/audio/resample.rs  文件重采样和低通
+src/audio/stream.rs    流式重采样
+src/insert/mod.rs      光标上屏
+src/insert/refuse.rs   上屏前的安全和长度检查
+src/insert/focus.rs    焦点核对和重试
+src/insert/plan.rs     上屏文本清理和修订计划
+src/insert/windows/mod.rs Windows 上屏入口
+src/insert/windows/typing.rs SendInput 上屏和退格
+src/insert/windows/elevate.rs 管理员权限和 UAC
+src/insert/windows/focus.rs 前台窗口和焦点控件
+src/numbers/mod.rs     口语数字入口
+src/numbers/chars.rs   数字用字和保留说法
+src/numbers/parse.rs   数字读音和渲染
+src/numbers/numeral.rs 口语句式和量词
+src/numbers/numeral_rewrite.rs 数字改写和小数
+src/numbers/math.rs    加减乘除口算
+src/numbers/rewrite.rs 空格数字和读音别名
+src/numbers/forms.rs   百分数
+src/numbers/forms_more.rs 年份和门牌
+src/numbers/digits.rs  连续数字、时刻、小数和口语句式
+src/mic/mod.rs         Session::start(config, emit) 后台听写会话，CLI 与 UI 共用
+src/mic/consts.rs      采集、草稿和定稿时限
+src/mic/config.rs      会话配置
+src/mic/polish.rs      识别后润色和定稿收尾
+src/mic/worker.rs      会话工作线程
+src/mic/engine.rs      模型加载、识别线程启动和预卷
+src/mic/session.rs     Session 启停
+src/mic/listen.rs      按键期间的采集和 VAD 切段
+src/mic/tail/mod.rs    松手尾音和切段转发
+src/mic/tail/buffer.rs 滑动窗口、能量和会话录音
+src/mic/stream/mod.rs  流式分块、草稿门控和解码静音
+src/mic/stream/hotwords.rs 本场热词和开流
+src/mic/stream/chunk.rs 启动分块和草稿能量门
+src/mic/stream/decode.rs 解码静音和定稿
+src/mic/recognize.rs   识别线程循环
+src/mic/handle.rs      识别请求处理和定稿
+src/mic/decode.rs      流式草稿解码和流重开
+src/mic/voicegate.rs   声纹门控判定
+src/mic/preview.rs     有界预览队列
+src/pipeline/mod.rs    识别引擎参数、短音频填充和线程数
+src/pipeline/engine.rs 模型加载和引擎拆分
+src/pipeline/transcribe.rs 整段转写和 VAD 切段
+src/pipeline/clip.rs   单段识别和声纹过滤
+src/pipeline/parts.rs  识别线程可搬走的模型和声纹
 ```
 
 CPUI 是即时模式：`ui()` 每帧重新声明界面，控件直接写状态。布局上有个容易踩的点——`ui.scroll()` 在滚动方向上的尺寸不由内容决定，必须配 `.fill()`（只写 `.w_fill()` 会得到一个 0 高的滚动区，窗口里只剩标题）。
@@ -222,7 +501,7 @@ CPUI 是即时模式：`ui()` 每帧重新声明界面，控件直接写状态�
 cargo test --bin local-voice-ui
 ```
 
-覆盖：左侧 6 个导航项（没有「测试 / 关于」）、识别页没有「识别结果」、没有「开始听写」和「保存设置」按钮、识别页有设备和草稿开关、声纹朗读文字、词条用逗号分隔的列表、模型「检测模型」与错误态、切分区后的控件、添加词条落盘、改动自动落盘、声纹开关落盘。
+覆盖：左侧 6 个导航项（没有「测试 / 关于」）、识别页没有「识别结果」、没有「开始听写」和「保存设置」按钮、识别页有设备和草稿开关、声纹朗读文字、词条用逗号分隔的列表、模型「检测模型」与错误态、切分区后的控件、添加词条落盘、改动自动落盘、声纹开关落盘、选区纠错停在当前页、状态栏留下上一条提示。
 
 ## 模型清单
 
@@ -263,7 +542,7 @@ cargo test --bin local-voice-ui
 - 连续两段：先说长句、松开后再说短句，两条都能出结果。
 - 按键捕获：界面里点「按下新按键」后按下目标键即可改全局热键。
 - 数据目录：默认 `%APPDATA%\local-voice`；首次启动时若发现旧的 `%LOCALAPPDATA%\local-voice`，会整体搬过去。
-- 光标话筒：按住按键时在光标右下方出现绿色话筒指示，松开即消失。
+- 光标话筒：按住按键时在光标右下方出现暖橙色话筒指示，松开即消失。
 - 自动保存：改线程数后直接读 `settings.json` 即可看到新值。
 - 光标输出：识别完成默认把文字输入到当前光标（`type_at_cursor` 开关控制）。
 - HuggingFace：`models search` / `models files` 可用；`models download --source hf` 会下载并校验 SenseVoice、词表、VAD 和 X-ASR 流式模型（含 `bpe.model`），声纹模型需 `models import` 或 `models pull`。
@@ -271,7 +550,7 @@ cargo test --bin local-voice-ui
 ## 限制
 
 - 只做了 Windows x64 的动态库加载；macOS 上 Cindy 用的是系统 `SFSpeechRecognizer`，本项目不涉及。
-- 没有做 Cindy 里的 LLM 润色（`refinementEnabled`）和个人词库学习——那两步依赖云端模型和会话状态，属于识别之后的产品逻辑。
+- 没有做 Cindy 里的 LLM 润色（`refinementEnabled`）。本地已实现个人词库、自动学习和选区纠错。
 - 声纹是「打分 + 阈值」的粗门控，不做真正的说话人分离/聚类（Cindy 也是同一套 campplus embedding）。
 - 声纹模型没有 HuggingFace 同 sha256 镜像，`models download --source hf` 会跳过它，需要 `models import` 或 `models pull`。
 - 按住说话的全局钩子只在 Windows 实现；其它平台 `HoldListener::start` 直接返回错误。

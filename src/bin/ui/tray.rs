@@ -8,14 +8,24 @@ use super::{
 };
 
 impl VoiceApp {
+    pub(super) fn tray_tooltip_text(&self) -> &str {
+        if self.status.is_empty() {
+            "本地语音输入"
+        } else {
+            self.status.as_str()
+        }
+    }
+
     pub(super) fn menu(&self) -> TrayMenu {
-        let pause_label = if self.paused {
+        let pause_label = if self.runtime.paused {
             "继续听写"
         } else {
             "暂停听写"
         };
-        let listening = self.recording || self.status.contains("补录尾音") || self.discard_result;
-        let mode_label = if self.settings.trigger_mode == "toggle" {
+        let listening = self.runtime.recording
+            || self.status.contains("补录尾音")
+            || self.runtime.discard_result;
+        let mode_label = if self.settings.keys.trigger_mode == "toggle" {
             "改为按住说话"
         } else {
             "改为按一下开关"
@@ -41,34 +51,24 @@ impl VoiceApp {
         let Some(tray) = &self.tray else {
             return;
         };
-        let listening = self.recording || self.status.contains("补录尾音") || self.discard_result;
-        let mode = self.settings.trigger_mode.clone();
-        let tooltip = if self.paused {
-            "本地语音输入（已暂停）"
-        } else if self.status.contains("补录尾音") {
-            "松手太快，正在补录尾音"
-        } else if self.recording && self.redo_mode {
-            "正在重说"
-        } else if self.recording && self.snippet_mode {
-            "正在听取模板口令"
-        } else if self.recording {
-            "正在听写"
-        } else {
-            "本地语音输入"
-        };
+        let listening = self.runtime.recording
+            || self.status.contains("补录尾音")
+            || self.runtime.discard_result;
+        let mode = self.settings.keys.trigger_mode.clone();
+        let tooltip = self.tray_tooltip_text().to_string();
         if self.tray_recording == Some(listening)
-            && self.tray_paused == Some(self.paused)
-            && self.tray_tooltip.as_deref() == Some(tooltip)
+            && self.tray_paused == Some(self.runtime.paused)
+            && self.tray_tooltip.as_deref() == Some(tooltip.as_str())
             && self.tray_mode.as_deref() == Some(mode.as_str())
         {
             return;
         }
         tray.set_menu(&self.menu());
         tray.set_icon(&super::mic_icon(listening));
-        tray.set_tooltip(tooltip);
+        tray.set_tooltip(&tooltip);
         self.tray_recording = Some(listening);
-        self.tray_paused = Some(self.paused);
-        self.tray_tooltip = Some(tooltip.to_string());
+        self.tray_paused = Some(self.runtime.paused);
+        self.tray_tooltip = Some(tooltip);
         self.tray_mode = Some(mode);
     }
 
@@ -87,5 +87,29 @@ impl VoiceApp {
                 .min_size(760, 520)
                 .icon(super::mic_icon(false)),
         );
+    }
+
+    pub(super) fn open_correction(&self, app: &mut AppControl<'_>) {
+        app.open_window(
+            super::correction_id(),
+            Options::new("选区纠错")
+                .size(440, 280)
+                .resizable(false)
+                .always_on_top(true)
+                .focused(true)
+                .skip_taskbar(true)
+                .icon(super::mic_icon(false)),
+        );
+    }
+
+    pub(super) fn sync_correction_window(&self, app: &mut AppControl<'_>) {
+        let open = app.windows().contains(&super::correction_id());
+        if self.learn.correction.is_some() {
+            if !open {
+                self.open_correction(app);
+            }
+        } else if open {
+            app.close_window(super::correction_id());
+        }
     }
 }

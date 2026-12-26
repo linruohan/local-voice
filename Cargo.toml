@@ -3,12 +3,12 @@ name = "local-voice"
 version = "0.5.0"
 edition = "2021"
 rust-version = "1.89"
-description = "Offline voice input pipeline: SenseVoice ASR + silero VAD + speaker gate, on sherpa-onnx"
+description = "Offline voice input pipeline: X-ASR streaming or SenseVoice ASR + silero VAD + speaker gate, on sherpa-onnx"
 license = "MIT"
 
 [[bin]]
 name = "local-voice"
-path = "src/main.rs"
+path = "src/cli/main.rs"
 
 [[bin]]
 name = "local-voice-ui"

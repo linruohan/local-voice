@@ -1,0 +1,27 @@
+use std::path::PathBuf;
+use std::sync::mpsc::Receiver;
+
+use local_voice::enroll::Recorder;
+use local_voice::models::Store;
+
+use super::super::{BackgroundJob, CaptureTarget, EnrollMsg};
+
+pub(crate) struct ModelJobs {
+    pub(crate) store: Store,
+    pub(crate) lib_dir: Option<PathBuf>,
+    pub(crate) sherpa_version: Option<String>,
+    pub(crate) models: Vec<(&'static str, bool, bool)>,
+    pub(crate) clips: [Option<Vec<f32>>; 3],
+    pub(crate) recorder: Option<Recorder>,
+    pub(crate) job: BackgroundJob,
+    pub(crate) enroll_rx: Option<Receiver<EnrollMsg>>,
+    pub(crate) download_rx: Option<Receiver<String>>,
+    pub(crate) import_rx: Option<Receiver<Result<Vec<String>, String>>>,
+    pub(crate) import_dir: String,
+    pub(crate) verify_rx: Option<Receiver<Result<Vec<(String, bool)>, String>>>,
+    pub(crate) auto_verified: bool,
+    pub(crate) enroll_slot: Option<usize>,
+    pub(crate) capture_target: CaptureTarget,
+    pub(crate) capture_rx: Option<Receiver<std::result::Result<String, String>>>,
+    pub(crate) model_problem: Option<String>,
+}
