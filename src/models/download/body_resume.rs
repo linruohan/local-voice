@@ -23,14 +23,14 @@ where
     let mut done = 0u64;
     let mut last_report = 0u64;
     if resume {
-        if let Some(saved) = Sha256State::load(&sidecar, existing) {
+        if let Some(saved) = Sha256State::load(sidecar, existing) {
             hasher = saved;
             done = existing;
         } else {
             let mut prior = fs::File::open(target)
                 .with_context(|| format!("cannot reopen {}", target.display()))?;
             loop {
-                let read = prior.read(&mut buffer)?;
+                let read = prior.read(buffer)?;
                 if read == 0 {
                     break;
                 }
@@ -41,7 +41,7 @@ where
                     last_report = done;
                 }
             }
-            let _ = hasher.save(&sidecar);
+            let _ = hasher.save(sidecar);
         }
     } else {
         remove_hasher_sidecar(target);

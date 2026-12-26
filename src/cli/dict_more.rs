@@ -22,7 +22,7 @@ pub(super) fn dict_more(
                 println!("nothing to learn from these two strings");
                 return Ok(());
             }
-            dictionary.save(&path)?;
+            dictionary.save(path)?;
             for change in &outcome.pending {
                 println!(
                     "candidate {} -> {} (repeat once to confirm)",
@@ -48,7 +48,7 @@ pub(super) fn dict_more(
         }
         DictCommand::Clear => {
             dictionary.clear();
-            dictionary.save(&path)?;
+            dictionary.save(path)?;
             println!("dictionary cleared");
             Ok(())
         }
@@ -64,7 +64,7 @@ pub(super) fn dict_more(
             } else {
                 dictionary.merge_from(&incoming)
             };
-            dictionary.save(&path)?;
+            dictionary.save(path)?;
             if replace {
                 println!("replaced dictionary with {added} term(s) from {src}");
             } else {
@@ -74,7 +74,7 @@ pub(super) fn dict_more(
         }
         DictCommand::Alias { term, alias } => {
             if dictionary.add_alias(&term, &alias) {
-                dictionary.save(&path)?;
+                dictionary.save(path)?;
                 println!("alias {alias} -> {term}");
             } else {
                 println!("alias not added");
@@ -83,7 +83,7 @@ pub(super) fn dict_more(
         }
         DictCommand::Forget { wrong } => {
             if dictionary.forget_variant(&wrong) {
-                dictionary.save(&path)?;
+                dictionary.save(path)?;
                 println!("forgot {wrong}");
             } else {
                 println!("no rule for {wrong}");

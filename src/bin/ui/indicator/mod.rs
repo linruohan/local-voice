@@ -25,7 +25,7 @@ mod overlay;
 mod pixels;
 #[cfg(all(test, windows))]
 pub(crate) use overlay::CLASS;
-pub(super) use pixels::{mic_pixels, pulse_opacity};
+pub(super) use pixels::pulse_opacity;
 
 #[cfg(test)]
 mod tests;

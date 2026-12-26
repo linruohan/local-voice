@@ -11,7 +11,7 @@ pub(super) fn start_listener(
     match spec {
         Some(spec) => {
             let label = spec.label().to_string();
-            let pressed = std::sync::Arc::clone(&session);
+            let pressed = std::sync::Arc::clone(session);
             listener = Some(HoldListener::start(spec, move |event| match event {
                 HoldEvent::Down => {
                     if toggling {

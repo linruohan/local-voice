@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
+#[derive(Default)]
 pub struct LearnSettings {
     /// Ctrl+Alt+F5/F6/F7 act on the selected short word.
     pub word_shortcuts: bool,
@@ -13,13 +14,3 @@ pub struct LearnSettings {
     pub learn_skip_apps: String,
 }
 
-impl Default for LearnSettings {
-    fn default() -> Self {
-        Self {
-            word_shortcuts: false,
-            correction_shortcut: false,
-            save_eval_cases: false,
-            learn_skip_apps: String::new(),
-        }
-    }
-}
