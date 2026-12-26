@@ -206,7 +206,7 @@ local-voice mic --hold-key F8 --trigger toggle   # 按一下开关
 
 当前模型目录按模型分文件夹：`sensevoice/`、`qwen3/`（含 `qwen3/tokenizer/` 规范名文件）、`x-asr/`（含 `bpe.vocab`）、`vad/`、`speaker/`，缓存与临时下载放在 `cache/`。旧版扁平的 `asr/`、根目录散放与 `asr/qwen3-tokenizer/` 布局会在启动时自动迁移过来（旧 zip 解压后也会被自动整理），无需手工挪文件。
 
-| Release 资源（v0.6.0） | 包含内容（zip 内旧布局，解压后自动整理） | 大小 |
+| Release 资源（v0.7.0） | 包含内容（zip 内旧布局，解压后自动整理） | 大小 |
 | --- | --- | --- |
 | `local-voice-models-sensevoice.zip` | `asr\c71f0ce00bec95b0-sensevoice-small-int8.onnx`、`asr\f449eb28dc567533-sensevoice-small-tokens.txt`（各含 `.verified`）→ 迁移到 `sensevoice\` | 约 157 MB |
 | `local-voice-models-qwen3-0.6b.zip` | `asr\qwen3\` 下 `d22dc4423e0940e4-conv_frontend.onnx`、`60748d3e6744a57c-encoder.int8.onnx`、`4f6885be5959ae26-decoder.int8.onnx`、`ca10d7e9fb3ed185-vocab.json`、`8831e4f1a0444713-merges.txt`、`4942d00560426680-tokenizer_config.json`（各含 `.verified`），以及 `asr\qwen3-tokenizer\{vocab.json,merges.txt,tokenizer_config.json}` → 迁移到 `qwen3\` 与 `qwen3\tokenizer\` | 约 815 MB |
