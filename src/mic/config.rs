@@ -38,8 +38,8 @@ pub struct SessionConfig {
     pub long_dictation: bool,
     /// Format the current draft during a mid-utterance pause.
     pub pause_precompute: bool,
-    /// Use a longer decoder silence after release.
-    pub conservative_tail: bool,
+    /// Sound processing before recognition: high-pass, level, limiter.
+    pub clean_sound: bool,
 }
 
 impl SessionConfig {
@@ -70,7 +70,7 @@ impl SessionConfig {
             streaming: true,
             long_dictation: false,
             pause_precompute: false,
-            conservative_tail: false,
+            clean_sound: true,
         }
     }
 
@@ -83,7 +83,7 @@ impl SessionConfig {
         self.streaming = settings.streaming();
         self.long_dictation = settings.keys.long_dictation;
         self.pause_precompute = settings.polish.pause_precompute;
-        self.conservative_tail = settings.polish.conservative_tail;
+        self.clean_sound = settings.engine.sound_clean;
         self.auto_stop_silence_ms = if settings.keys.long_dictation {
             0
         } else if settings.keys.trigger_mode == "toggle" {

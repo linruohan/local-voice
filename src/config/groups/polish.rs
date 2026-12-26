@@ -21,8 +21,6 @@ pub struct PolishSettings {
     pub speech_repair: bool,
     /// Format the current draft during a mid-utterance pause. Off by default.
     pub pause_precompute: bool,
-    /// Feed a longer decoder silence after release when the last syllable is unstable.
-    pub conservative_tail: bool,
 }
 
 impl Default for PolishSettings {
@@ -37,7 +35,6 @@ impl Default for PolishSettings {
             remove_fillers: false,
             speech_repair: false,
             pause_precompute: false,
-            conservative_tail: false,
         }
     }
 }

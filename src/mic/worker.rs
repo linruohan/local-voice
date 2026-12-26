@@ -162,7 +162,6 @@ pub(super) fn worker(
                         auto_stop_silence_ms: config.auto_stop_silence_ms,
                         short_hold_ms: config.short_hold_ms,
                         tail_grace_ms: config.tail_grace_ms,
-                        long_dictation: config.long_dictation,
                     });
                     if press_id.load(Ordering::Relaxed) == started_id {
                         recording.store(false, Ordering::Relaxed);

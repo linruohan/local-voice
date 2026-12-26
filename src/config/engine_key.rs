@@ -28,7 +28,7 @@ pub struct EngineKey {
     pub(crate) asr_mode: String,
     pub(crate) long_dictation: bool,
     pub(crate) pause_precompute: bool,
-    pub(crate) conservative_tail: bool,
+    pub(crate) sound_clean: bool,
 }
 
 impl Default for EngineKey {

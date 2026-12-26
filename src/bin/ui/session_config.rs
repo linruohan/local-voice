@@ -32,7 +32,7 @@ impl VoiceApp {
             streaming: self.settings.streaming(),
             long_dictation: self.settings.keys.long_dictation,
             pause_precompute: self.settings.polish.pause_precompute,
-            conservative_tail: self.settings.polish.conservative_tail,
+            clean_sound: self.settings.engine.sound_clean,
         }
     }
 }

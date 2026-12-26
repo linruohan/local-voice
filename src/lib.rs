@@ -5,6 +5,7 @@ pub mod capture;
 pub mod chunker;
 pub mod config;
 pub mod dictionary;
+pub mod dsp;
 pub mod enroll;
 pub mod eval;
 pub mod field;

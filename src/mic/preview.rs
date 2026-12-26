@@ -1,8 +1,7 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
-use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::mpsc::TryRecvError;
+use std::sync::{Arc, Mutex};
 
 use super::PREVIEW_AUDIO_CAP;
 
@@ -14,7 +13,6 @@ pub(super) enum PreviewMsg {
 
 pub(super) struct PreviewBus {
     pub(super) queue: Mutex<VecDeque<PreviewMsg>>,
-    ready: Condvar,
     pub(super) closed: AtomicBool,
     pub(super) dropped: AtomicUsize,
     audio_queued: AtomicUsize,
@@ -34,7 +32,6 @@ impl PreviewBus {
     pub(super) fn pair() -> (PreviewTx, PreviewRx) {
         let bus = Arc::new(Self {
             queue: Mutex::new(VecDeque::new()),
-            ready: Condvar::new(),
             closed: AtomicBool::new(false),
             dropped: AtomicUsize::new(0),
             audio_queued: AtomicUsize::new(0),
@@ -71,7 +68,6 @@ impl PreviewBus {
             self.audio_queued.fetch_add(1, Ordering::Relaxed);
         }
         queue.push_back(msg);
-        self.ready.notify_one();
     }
 
     fn note_popped(&self, msg: &PreviewMsg) {
@@ -95,35 +91,8 @@ impl PreviewBus {
         }
     }
 
-    pub(super) fn recv_timeout(&self, timeout: Duration) -> Result<PreviewMsg, RecvTimeoutError> {
-        let deadline = Instant::now() + timeout;
-        let mut queue = self
-            .queue
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        loop {
-            if let Some(msg) = queue.pop_front() {
-                self.note_popped(&msg);
-                return Ok(msg);
-            }
-            if self.closed.load(Ordering::Acquire) {
-                return Err(RecvTimeoutError::Disconnected);
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                return Err(RecvTimeoutError::Timeout);
-            }
-            let waited = self
-                .ready
-                .wait_timeout(queue, deadline.saturating_duration_since(now))
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            queue = waited.0;
-        }
-    }
-
     pub(super) fn close(&self) {
         self.closed.store(true, Ordering::Release);
-        self.ready.notify_all();
     }
 
     fn take_buf(&self, capacity: usize) -> Vec<f32> {
@@ -177,10 +146,6 @@ impl PreviewRx {
         self.bus.try_recv()
     }
 
-    pub(super) fn recv_timeout(&self, timeout: Duration) -> Result<PreviewMsg, RecvTimeoutError> {
-        self.bus.recv_timeout(timeout)
-    }
-
     pub(super) fn push_front(&self, msg: PreviewMsg) {
         let mut queue = self
             .bus
@@ -191,7 +156,6 @@ impl PreviewRx {
             self.bus.audio_queued.fetch_add(1, Ordering::Relaxed);
         }
         queue.push_front(msg);
-        self.bus.ready.notify_one();
     }
 
     pub(super) fn take_reset(&self) -> bool {

@@ -21,8 +21,12 @@ pub struct EngineSettings {
     pub hotword_score: f32,
     /// Offer glossary abbreviations to the streaming decoder.
     pub letter_hotwords: bool,
-    /// `streaming` uses X-ASR only. `offline` uses SenseVoice only.
+    /// `streaming` draws live drafts with X-ASR and finalizes with SenseVoice.
+    /// `offline` uses SenseVoice only.
     pub asr_mode: String,
+    /// Sound processing before recognition: an 80 Hz high-pass filter, a speech
+    /// level stage toward −23 dBFS and a −1 dBFS peak limiter.
+    pub sound_clean: bool,
 }
 
 impl Default for EngineSettings {
@@ -41,6 +45,7 @@ impl Default for EngineSettings {
             hotword_score: 1.5,
             letter_hotwords: true,
             asr_mode: "streaming".to_string(),
+            sound_clean: true,
         }
     }
 }

@@ -11,6 +11,9 @@ use super::padded_for_asr;
 pub struct RecognitionParts {
     pub recognizer: Option<Recognizer>,
     pub extractor: Option<SpeakerExtractor>,
+    /// Sound processing before recognition: 80 Hz high-pass, one gain from
+    /// the speech, and the limiter ([`crate::dsp::process_file`]).
+    pub clean: bool,
 }
 
 impl RecognitionParts {
@@ -22,6 +25,12 @@ impl RecognitionParts {
             .recognizer
             .as_ref()
             .context("SenseVoice is not loaded")?;
+        let cleaned = if self.clean {
+            Some(crate::dsp::process_file(samples, sample_rate, &Default::default()).0)
+        } else {
+            None
+        };
+        let samples: &[f32] = cleaned.as_deref().unwrap_or(samples);
         let input = padded_for_asr(samples, sample_rate);
         let mut pieces = Vec::new();
         for span in chunker::split(&input, sample_rate as usize) {

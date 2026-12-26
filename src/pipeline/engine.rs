@@ -14,6 +14,7 @@ pub struct Engine {
     pub(in crate::pipeline) recognizer: Option<Recognizer>,
     pub(in crate::pipeline) vad: Option<Vad>,
     pub(in crate::pipeline) extractor: Option<SpeakerExtractor>,
+    pub(in crate::pipeline) clean: bool,
 }
 
 pub struct EngineOptions<'a> {
@@ -23,9 +24,11 @@ pub struct EngineOptions<'a> {
     pub threads: i32,
     pub need_vad: bool,
     pub need_speaker: bool,
-    /// File transcription needs SenseVoice. Live dictation can skip it when
-    /// the streaming model is already doing the recognition.
+    /// SenseVoice, the model every final text is recognized with (file
+    /// transcription and dictation alike).
     pub need_asr: bool,
+    /// Sound processing before recognition (high-pass, level, limiter).
+    pub clean: bool,
 }
 
 impl Engine {
@@ -66,6 +69,7 @@ impl Engine {
             recognizer,
             vad,
             extractor,
+            clean: options.clean,
         })
     }
 
@@ -103,6 +107,7 @@ impl Engine {
             RecognitionParts {
                 recognizer: self.recognizer,
                 extractor: self.extractor,
+                clean: self.clean,
             },
             self.vad,
         )

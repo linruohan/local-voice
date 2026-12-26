@@ -42,7 +42,6 @@ pub(super) struct CaptureArgs<'a> {
     pub(super) auto_stop_silence_ms: u32,
     pub(super) short_hold_ms: u32,
     pub(super) tail_grace_ms: u32,
-    pub(super) long_dictation: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,7 +111,6 @@ pub(super) fn capture(args: CaptureArgs<'_>) -> Result<CaptureFollowup> {
         auto_stop_silence_ms,
         short_hold_ms,
         tail_grace_ms,
-        long_dictation,
     } = args;
 
     let mut resampler = StreamResampler::new(mic.sample_rate, TARGET_RATE);
@@ -243,7 +241,7 @@ pub(super) fn capture(args: CaptureArgs<'_>) -> Result<CaptureFollowup> {
                 partial_buffer.push(&chunk);
             }
 
-            if use_vad && !speech_repair && !long_dictation && !short_utterance(&session_audio) {
+            if use_vad && !speech_repair && !short_utterance(&session_audio) {
                 if streaming && !vad.is_empty() {
                     if let Some(rest) = stream_chunks.flush() {
                         partial_tx.send(PreviewMsg::Audio(rest));
@@ -331,7 +329,7 @@ pub(super) fn capture(args: CaptureArgs<'_>) -> Result<CaptureFollowup> {
     // Short utterances (a single word) transcribe far better as one whole
     // clip, with their natural pauses, than as a VAD-trimmed fragment; the
     // whole-session fallback at Finish below handles those directly.
-    if use_vad && !speech_repair && !long_dictation && !short_utterance(&session_audio) {
+    if use_vad && !speech_repair && !short_utterance(&session_audio) {
         vad.flush();
         if streaming {
             if let Some(rest) = stream_chunks.flush() {

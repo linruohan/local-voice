@@ -38,6 +38,7 @@ pub(crate) fn transcribe(
     let clip = read_wav(wav)?;
     let samples = to_target_rate(clip);
 
+    let settings = load_settings(store.home());
     let mut engine = Engine::new(EngineOptions {
         lib_dir,
         store,
@@ -46,10 +47,10 @@ pub(crate) fn transcribe(
         need_vad: use_vad,
         need_speaker: print.is_some(),
         need_asr: true,
+        clean: settings.engine.sound_clean,
     })?;
 
     let mut report = engine.transcribe(&samples, TARGET_RATE, use_vad, print.as_ref(), limits)?;
-    let settings = load_settings(store.home());
     let polish = local_voice::rewrite::PolishOptions::load(store.home(), &settings);
     for segment in report.segments.iter_mut() {
         segment.text = local_voice::rewrite::polish(&segment.text, &dictionary, &polish);

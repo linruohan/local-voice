@@ -41,20 +41,24 @@ impl VoiceApp {
         ui.card().p(16).gap(12).w_fill().children(|ui| {
             ui.text("引擎设置").text_sm();
             ui.form().children(|ui| {
-                ui.field("语言").children(|ui| {
-                    if ui
-                        .select(&mut self.settings.engine.language, language_options())
-                        .changed()
-                    {
-                        self.mark_settings_dirty();
-                    }
-                });
+                ui.field("语言")
+                    .description(
+                        "识别提示语，自动=主语言（中文界面按中文提示）；说外语时选对应语言",
+                    )
+                    .children(|ui| {
+                        if ui
+                            .select(&mut self.settings.engine.language, language_options())
+                            .changed()
+                        {
+                            self.mark_settings_dirty();
+                        }
+                    });
                 ui.field("麦克风").children(|ui| {
                     self.device_picker(ui);
                 });
                 ui.field("识别方式")
                     .description(
-                        "流式只加载 X-ASR，边说边出字；非流式只加载 SenseVoice，松开后再识别",
+                        "流式：X-ASR 边说边出草稿，SenseVoice 定稿（两个模型都加载）；非流式：只用 SenseVoice，省内存，草稿也由它预览",
                     )
                     .children(|ui| {
                         let changed =
@@ -81,6 +85,16 @@ impl VoiceApp {
                     .children(|ui| {
                         if ui
                             .switch(&mut self.settings.engine.use_vad, "启用 VAD")
+                            .changed()
+                        {
+                            self.mark_settings_dirty();
+                        }
+                    });
+                ui.field("声音优化")
+                    .description("滤除 80 Hz 以下低频嗡声，小声说话自动提到正常音量，峰值不破音")
+                    .children(|ui| {
+                        if ui
+                            .switch(&mut self.settings.engine.sound_clean, "启用声音优化")
                             .changed()
                         {
                             self.mark_settings_dirty();

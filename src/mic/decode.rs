@@ -14,6 +14,9 @@ use super::{
     SharedEmit,
 };
 
+/// Feed the live X-ASR stream with draft audio and publish its text as a
+/// preview. The streaming model is a draft only: the final text is
+/// recognized again with SenseVoice from the same audio.
 pub(in crate::mic) fn drain_streaming_preview(
     partial_rx: &PreviewRx,
     stream: &mut Option<OnlineStream>,
@@ -39,8 +42,8 @@ pub(in crate::mic) fn drain_streaming_preview(
         match partial_rx.try_recv() {
             Ok(PreviewMsg::Reset) => {
                 // A VAD segment is queued before this Reset. Put the boundary
-                // back so the segment handler can finalize the current stream
-                // first; otherwise the next sentence would wipe this one.
+                // back so the segment handler can consume the queued audio
+                // first; otherwise the next sentence's audio would be lost.
                 partial_rx.push_front(PreviewMsg::Reset);
                 break;
             }
@@ -49,7 +52,6 @@ pub(in crate::mic) fn drain_streaming_preview(
                     decode.rms.observe(&chunk);
                     decode.long.observe(&chunk);
                     decode.push_pause_audio(&chunk);
-                    decode.note_audio(&chunk);
                     if let Some(stream) = stream.as_ref() {
                         stream.accept(&chunk, TARGET_RATE as i32);
                         decode.stream_fed = true;
@@ -105,9 +107,10 @@ pub(in crate::mic) fn drain_streaming_preview(
         if text != decode.last_text {
             decode.last_text = text.clone();
             if !live_preview {
-                // Keep decoding so the final still has a complete stream.
+                // Live drafts are off; the audio still feeds the stream only
+                // so the preview bookkeeping stays ready if they turn on.
             } else if !decode.rms.allows_preview() {
-                // Quiet audio still feeds the decoder; the draft waits for speech.
+                // Quiet audio still feeds the stream; the draft waits for speech.
             } else if text.is_empty() {
                 clear_partial(emit, partial_shown);
             } else if results_are_live(decode.gen, result_gen) {

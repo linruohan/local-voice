@@ -25,21 +25,7 @@ pub(in crate::mic) const TAIL_DRAIN_MS: u32 = 80;
 pub(in crate::mic) const SHORT_HOLD: Duration = Duration::from_millis(1_500);
 pub(in crate::mic) const SHORT_TAIL_LIMIT: Duration = Duration::from_millis(800);
 pub(in crate::mic) const LONG_TAIL_LIMIT: Duration = Duration::from_millis(160);
-/// Zipformer needs right-context after the last syllable. Feed decoder silence
-/// instead of waiting on the wall clock. Tail audio already decoded after
-/// release counts toward this budget, so a quiet tail shortens the pad.
-pub(in crate::mic) const DECODER_SILENCE_SECONDS: f32 = 1.6;
-pub(in crate::mic) const DECODER_SILENCE_ENDPOINT_SECONDS: f32 = 1.2;
-pub(in crate::mic) const DECODER_SILENCE_CONSERVATIVE_SECONDS: f32 = 2.4;
-pub(in crate::mic) const DECODER_SILENCE_STEP_SECONDS: f32 = 0.2;
-pub(in crate::mic) const DECODER_SILENCE_STABLE_SECONDS: f32 = 0.6;
-pub(in crate::mic) const DECODER_SILENCE_MIN_PAD_SECONDS: f32 = 0.2;
-pub(in crate::mic) const DECODER_SILENCE_CREDIT_CAP_SECONDS: f32 = 0.5;
-pub(in crate::mic) const TRAILING_QUIET_RMS: f32 = 0.02;
 pub(in crate::mic) const PREVIEW_AUDIO_CAP: usize = 64;
-/// Segment finalize waits this long for the capture thread to mark the
-/// utterance boundary. The Reset is sent immediately after the segment.
-pub(in crate::mic) const RESET_WAIT: Duration = Duration::from_millis(200);
 pub(in crate::mic) const FINISH_WAIT: Duration = Duration::from_secs(30);
 pub(in crate::mic) const DISCARD_WAIT: Duration = Duration::from_secs(5);
 pub(in crate::mic) const STARTUP_SAMPLES: usize = TARGET_RATE as usize * 1600 / 1000;

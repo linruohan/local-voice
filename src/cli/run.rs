@@ -30,7 +30,7 @@ pub(super) fn run() -> Result<()> {
             threads,
         } => {
             let settings = load_settings(&home);
-            let language = language.unwrap_or_else(|| settings.engine.language.clone());
+            let language = language.unwrap_or_else(|| settings.language_hint().unwrap_or_default());
             let strictness = strictness.unwrap_or_else(|| settings.engine.strictness.clone());
             // File transcription stays opt-in for the speaker gate: a WAV on
             // disk is often not the enrolled speaker. Live mic mode still
@@ -74,7 +74,7 @@ pub(super) fn run() -> Result<()> {
             trigger,
         } => {
             let settings = load_settings(&home);
-            let language = language.unwrap_or_else(|| settings.engine.language.clone());
+            let language = language.unwrap_or_else(|| settings.language_hint().unwrap_or_default());
             let strictness = strictness.unwrap_or_else(|| settings.engine.strictness.clone());
             let voiceprint = voiceprint.or_else(|| settings.voiceprint());
             if settings.engine.use_voiceprint && voiceprint.is_none() {

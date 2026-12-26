@@ -27,6 +27,15 @@ impl Engine {
             return Ok(report);
         }
 
+        // Sound processing before the voice activity detection and the
+        // recognizer: high-pass, one gain from the speech, the limiter.
+        let cleaned = if self.clean {
+            Some(crate::dsp::process_file(samples, sample_rate, &Default::default()).0)
+        } else {
+            None
+        };
+        let samples: &[f32] = cleaned.as_deref().unwrap_or(samples);
+
         let mut pieces: Vec<String> = Vec::new();
         let split_with_vad = use_vad && self.vad.is_some() && duration >= SHORT_UTTERANCE_SECONDS;
 

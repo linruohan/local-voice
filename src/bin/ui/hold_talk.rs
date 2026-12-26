@@ -39,16 +39,6 @@ impl VoiceApp {
                             self.mark_settings_dirty();
                         }
                     });
-                ui.field("保守尾音")
-                    .description("末字不稳时多补一段解码静音。默认关闭")
-                    .children(|ui| {
-                        if ui
-                            .switch(&mut self.settings.polish.conservative_tail, "加长解码静音")
-                            .changed()
-                        {
-                            self.mark_settings_dirty();
-                        }
-                    });
                 ui.field("定稿标点")
                     .description("中文句子结尾没有标点时补上句号")
                     .children(|ui| {

@@ -3,7 +3,7 @@ use std::sync::mpsc::{self, Sender};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 
 use crate::abi::{OnlineRecognizer, Vad};
 use crate::capture::MicInput;
@@ -42,16 +42,23 @@ pub(in crate::mic) fn spawn_engine(
     result_gen: Arc<AtomicU64>,
 ) -> Result<LoadedEngine> {
     emit_event(emit, Event::Status("正在加载模型…".to_string()));
+    // The streaming model only draws live drafts; SenseVoice always
+    // recognizes the final text, in either mode. Without X-ASR the drafts
+    // fall back to SenseVoice previews.
     let streaming = if config.streaming {
-        match load_streaming(config, emit) {
-            Some(recognizer) => Some(recognizer),
-            None => bail!("流式模式需要 X-ASR 模型，请先下载或改用非流式"),
+        let loaded = load_streaming(config, emit);
+        if loaded.is_none() {
+            emit_event(
+                emit,
+                Event::Status("X-ASR 流式模型不可用，草稿改用 SenseVoice".to_string()),
+            );
         }
+        loaded
     } else {
         None
     };
     let streaming_on = streaming.is_some();
-    let (parts, vad, voiceprint, version) = load_engine(config, need_speaker, !config.streaming)?;
+    let (parts, vad, voiceprint, version) = load_engine(config, need_speaker, true)?;
     let (seg_tx, seg_rx) = mpsc::channel::<RecogMsg>();
     let (partial_tx, partial_rx) = PreviewBus::pair();
     let dictionary = Arc::clone(&config.dictionary);
@@ -59,7 +66,6 @@ pub(in crate::mic) fn spawn_engine(
     let live_preview = config.live_preview;
     let long_dictation = config.long_dictation;
     let pause_precompute = config.pause_precompute;
-    let conservative_tail = config.conservative_tail;
     let emit_thread = Arc::clone(emit);
     let recog = std::thread::Builder::new()
         .name("local-voice-recognize".to_string())
@@ -73,7 +79,6 @@ pub(in crate::mic) fn spawn_engine(
                 live_preview,
                 long_dictation,
                 pause_precompute,
-                conservative_tail,
                 voiceprint,
                 emit_thread,
                 seg_rx,
@@ -182,6 +187,7 @@ pub(in crate::mic) fn load_engine(
         need_vad: true,
         need_speaker: need_speaker || voiceprint.is_some(),
         need_asr,
+        clean: config.clean_sound,
     })?;
     let version = engine.sherpa_version();
     let (parts, vad) = engine.into_parts();

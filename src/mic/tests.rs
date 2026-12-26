@@ -3,10 +3,7 @@ use std::sync::mpsc::{self, TryRecvError};
 use std::time::Duration;
 
 use super::preview::{PreviewBus, PreviewMsg};
-use super::stream::{
-    decoder_silence_budget, remaining_silence_budget, silence_pad_ready, silence_should_stop,
-    take_audio_until_reset, RmsGate, StreamChunker,
-};
+use super::stream::{RmsGate, StreamChunker};
 use super::voicegate::{gate_from_embedding, preview_raw_changed, GateDecision};
 use super::{
     results_are_live, silence_stop_limit, trim_preroll, wait_recog_done, PREVIEW_AUDIO_CAP,
@@ -68,27 +65,6 @@ fn silence_stop_waits_three_seconds_before_speech() {
 }
 
 #[test]
-fn decoder_silence_stops_early_once_text_is_stable() {
-    assert!(!silence_should_stop(0.4, 0.4, true, false, 0.0));
-    assert!(silence_should_stop(0.8, 0.6, true, false, 0.0));
-    assert!(!silence_should_stop(0.8, 0.6, false, false, 0.0));
-    assert!(silence_should_stop(1.2, 0.6, false, false, 0.0));
-    assert!(!silence_should_stop(1.6, 0.6, false, true, 0.0));
-    assert!(silence_should_stop(1.6, 0.6, true, true, 0.0));
-    assert!(silence_should_stop(0.8, 0.6, false, false, 0.4));
-    assert_eq!(decoder_silence_budget(false, true), 1.2);
-    assert_eq!(decoder_silence_budget(false, false), 1.6);
-    assert_eq!(decoder_silence_budget(true, false), 2.4);
-    assert_eq!(remaining_silence_budget(1.6, 0.5), 1.1);
-    assert_eq!(remaining_silence_budget(0.8, 0.5), 0.3);
-    assert!(silence_pad_ready(0.2, true, false, "开会"));
-    assert!(!silence_pad_ready(0.1, true, false, "开会"));
-    assert!(!silence_pad_ready(0.4, false, false, "开会"));
-    assert!(!silence_pad_ready(0.4, true, true, "开会"));
-    assert!(!silence_pad_ready(0.4, true, false, "  "));
-}
-
-#[test]
 fn quiet_release_only_drains_leftover_frames() {
     use super::tail::tail_capture_limit;
     use super::{LONG_TAIL_LIMIT, SHORT_TAIL_LIMIT, TAIL_DRAIN_MS};
@@ -134,39 +110,6 @@ fn preview_bus_drops_the_oldest_audio_when_full() {
     assert_eq!(rx.take_dropped(), 3);
     tx.close();
     assert!(matches!(rx.try_recv(), Err(TryRecvError::Disconnected)));
-}
-
-#[test]
-fn finalize_drain_stops_at_the_reset_boundary() {
-    let (tx, rx) = PreviewBus::pair();
-    tx.send(PreviewMsg::Audio(vec![1.0]));
-    tx.send(PreviewMsg::Audio(vec![2.0]));
-    tx.send(PreviewMsg::Reset);
-    tx.send(PreviewMsg::Audio(vec![3.0]));
-    let chunks = take_audio_until_reset(&rx);
-    assert_eq!(chunks, vec![vec![1.0], vec![2.0]]);
-    match rx.try_recv() {
-        Ok(PreviewMsg::Audio(chunk)) => assert_eq!(chunk, vec![3.0]),
-        Ok(_) => panic!("expected audio after reset"),
-        Err(_) => panic!("expected audio after reset"),
-    }
-    rx.push_front(PreviewMsg::Reset);
-    assert!(rx.take_reset());
-    assert!(!rx.take_reset());
-}
-
-#[test]
-fn finalize_drain_waits_for_a_late_reset() {
-    let (tx, rx) = PreviewBus::pair();
-    tx.send(PreviewMsg::Audio(vec![1.0]));
-    let sender = tx.clone();
-    let waiter = std::thread::spawn(move || take_audio_until_reset(&rx));
-    std::thread::sleep(Duration::from_millis(20));
-    sender.send(PreviewMsg::Audio(vec![2.0]));
-    sender.send(PreviewMsg::Reset);
-    sender.send(PreviewMsg::Audio(vec![3.0]));
-    let chunks = waiter.join().expect("drain thread");
-    assert_eq!(chunks, vec![vec![1.0], vec![2.0]]);
 }
 
 #[test]

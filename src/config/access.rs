@@ -5,8 +5,17 @@ use crate::gate::{thresholds, GateThresholds};
 use super::Settings;
 
 impl Settings {
+    /// The speech model's language hint. "自动" is the user's main language:
+    /// this app's interface is Simplified Chinese, so the hint is `zh`, the
+    /// same rule Voxt applies (a main language is always sent; without a hint
+    /// a long mixed Chinese/English dictation can be translated wholesale).
+    /// Other explicit choices pass through; anything unknown sends no hint.
     pub fn language_hint(&self) -> Option<String> {
-        crate::chunker::normalize_language(&self.engine.language)
+        let chosen = self.engine.language.trim();
+        if chosen.is_empty() || chosen.eq_ignore_ascii_case("auto") {
+            return Some("zh".to_string());
+        }
+        crate::chunker::normalize_language(chosen)
     }
 
     pub fn gate_thresholds(&self) -> GateThresholds {

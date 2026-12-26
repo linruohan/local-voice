@@ -51,7 +51,6 @@ pub(in crate::mic) fn recognition_worker(
     live_preview: bool,
     long_dictation: bool,
     pause_precompute: bool,
-    conservative_tail: bool,
     voiceprint: Option<Voiceprint>,
     emit: SharedEmit,
     seg_rx: Receiver<RecogMsg>,
@@ -76,7 +75,7 @@ pub(in crate::mic) fn recognition_worker(
         }
         None => None,
     };
-    let mut decode = StreamDecode::new(long_dictation, pause_precompute, conservative_tail);
+    let mut decode = StreamDecode::new(long_dictation, pause_precompute);
     let mut polish_now = initial_polish;
 
     loop {

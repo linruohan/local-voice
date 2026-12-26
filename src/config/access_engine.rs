@@ -31,10 +31,12 @@ impl Settings {
             asr_mode: self.engine.asr_mode.clone(),
             long_dictation: self.keys.long_dictation,
             pause_precompute: self.polish.pause_precompute,
-            conservative_tail: self.polish.conservative_tail,
+            sound_clean: self.engine.sound_clean,
         }
     }
 
+    /// Live drafts come from the streaming X-ASR model. Final text always
+    /// comes from SenseVoice, in either mode.
     pub fn streaming(&self) -> bool {
         self.engine.asr_mode != "offline"
     }

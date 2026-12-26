@@ -33,11 +33,11 @@ fn defaults_are_sane() {
     assert!(conflict.word_shortcut_conflict());
     assert_eq!(settings.engine.asr_mode, "streaming");
     assert!(settings.streaming());
+    assert!(settings.engine.sound_clean);
     assert!(!settings.keys.long_dictation);
     assert!(!settings.polish.pause_precompute);
     assert!(!settings.learn.save_eval_cases);
     assert!(settings.learn.learn_skip_apps.is_empty());
-    assert!(!settings.polish.conservative_tail);
     assert!(!settings.toggle_like());
     assert_eq!(settings.engine_key(), Settings::default().engine_key());
     let mut changed = settings.clone();
@@ -68,7 +68,7 @@ fn engine_key_tracks_session_fields() {
             settings.engine.device = "mic".to_string()
         }),
         ("language", |settings| {
-            settings.engine.language = "zh".to_string()
+            settings.engine.language = "en".to_string()
         }),
         ("threads", |settings| {
             settings.engine.threads = if settings.engine.threads == 1 { 2 } else { 1 }
@@ -126,8 +126,8 @@ fn engine_key_tracks_session_fields() {
         ("pause_precompute", |settings| {
             settings.polish.pause_precompute = true
         }),
-        ("conservative_tail", |settings| {
-            settings.polish.conservative_tail = true
+        ("sound_clean", |settings| {
+            settings.engine.sound_clean = false
         }),
     ];
     for (name, mutate) in mutators {
