@@ -3,7 +3,7 @@ use std::sync::mpsc::{self, TryRecvError};
 use std::time::Duration;
 
 use super::preview::{PreviewBus, PreviewMsg};
-use super::stream::{RmsGate, StreamChunker};
+use super::stream::{send_filtered_stream_audio, RmsGate, StreamChunker};
 use super::voicegate::{gate_from_embedding, preview_raw_changed, GateDecision};
 use super::{
     results_are_live, silence_stop_limit, trim_preroll, wait_recog_done, PREVIEW_AUDIO_CAP,
@@ -137,4 +137,30 @@ fn embed_failure_rejects_the_clip() {
 fn unchanged_preview_raw_skips_refresh() {
     assert!(!preview_raw_changed("你好", "你好"));
     assert!(preview_raw_changed("你好啊", "你好"));
+}
+
+#[test]
+fn preview_stream_audio_is_high_passed() {
+    use crate::audio::TARGET_RATE;
+    use crate::dsp::{HighPass, Params};
+
+    let (tx, rx) = PreviewBus::pair();
+    let mut chunker = StreamChunker::new();
+    let mut hp = HighPass::new(TARGET_RATE, Params::default().high_pass_hz);
+    let mut buf = Vec::new();
+    let hum: Vec<f32> = (0..STARTUP_CHUNK)
+        .map(|i| (2.0 * std::f32::consts::PI * 50.0 * i as f32 / TARGET_RATE as f32).sin() * 0.2)
+        .collect();
+    let rms = |v: &[f32]| (v.iter().map(|x| x * x).sum::<f32>() / v.len() as f32).sqrt();
+    let before = rms(&hum);
+    send_filtered_stream_audio(&tx, &mut chunker, &mut hp, &hum, &mut buf);
+    let Ok(PreviewMsg::Audio(sent)) = rx.try_recv() else {
+        panic!("expected audio");
+    };
+    assert_eq!(sent.len(), STARTUP_CHUNK);
+    let after = rms(&sent);
+    assert!(
+        after < before * 0.25,
+        "50 Hz hum should drop: {before} -> {after}"
+    );
 }

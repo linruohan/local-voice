@@ -7,12 +7,13 @@ use anyhow::{bail, Result};
 use crate::abi::Vad;
 use crate::audio::{StreamResampler, TARGET_RATE};
 use crate::capture::MicInput;
+use crate::dsp::{HighPass, Params};
 use crate::gate::GateThresholds;
 use crate::pipeline::VAD_BUFFER_SECONDS;
 
 use super::preview::{PreviewMsg, PreviewTx};
 use super::recognize::RecogMsg;
-use super::stream::{send_stream_audio, RmsGate, StreamChunker};
+use super::stream::{send_filtered_stream_audio, RmsGate, StreamChunker};
 use super::tail::{
     chunk_rms, collect_tail, forward_segments, maybe_write_session_wav, short_utterance, TrimBuffer,
 };
@@ -116,6 +117,8 @@ pub(super) fn capture(args: CaptureArgs<'_>) -> Result<CaptureFollowup> {
     let mut resampler = StreamResampler::new(mic.sample_rate, TARGET_RATE);
     vad.reset();
     let mut stream_chunks = StreamChunker::new();
+    let mut preview_hp = HighPass::new(TARGET_RATE, Params::default().high_pass_hz);
+    let mut preview_buf = Vec::new();
     let started_gen = result_gen.load(Ordering::Relaxed);
     if seg_tx.send(RecogMsg::Begin { gen: started_gen }).is_err() {
         bail!("识别线程已退出");
@@ -229,7 +232,13 @@ pub(super) fn capture(args: CaptureArgs<'_>) -> Result<CaptureFollowup> {
             }
 
             if streaming && !chunk.is_empty() {
-                send_stream_audio(partial_tx, &mut stream_chunks, &chunk);
+                send_filtered_stream_audio(
+                    partial_tx,
+                    &mut stream_chunks,
+                    &mut preview_hp,
+                    &chunk,
+                    &mut preview_buf,
+                );
             }
 
             if speaking {
@@ -308,6 +317,8 @@ pub(super) fn capture(args: CaptureArgs<'_>) -> Result<CaptureFollowup> {
         streaming,
         partial_tx,
         &mut stream_chunks,
+        &mut preview_hp,
+        &mut preview_buf,
         hold_started.elapsed(),
         short_hold_ms,
         tail_grace_ms,

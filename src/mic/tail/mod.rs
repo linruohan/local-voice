@@ -7,10 +7,11 @@ use anyhow::{bail, Result};
 use crate::abi::Vad;
 use crate::audio::{StreamResampler, TARGET_RATE};
 use crate::capture::MicInput;
+use crate::dsp::HighPass;
 
 use super::preview::{PreviewMsg, PreviewTx};
 use super::recognize::RecogMsg;
-use super::stream::{send_stream_audio, StreamChunker};
+use super::stream::{send_filtered_stream_audio, StreamChunker};
 use super::{
     emit_event, Event, SharedEmit, CONTINUE_GAP_SAMPLES, LONG_TAIL_LIMIT, SHORT_HOLD,
     SHORT_TAIL_LIMIT, TAIL_DRAIN_MS, TAIL_QUIET_MS, TAIL_STEP,
@@ -54,6 +55,8 @@ pub(super) fn collect_tail(
     streaming: bool,
     partial_tx: &PreviewTx,
     stream_chunks: &mut StreamChunker,
+    preview_hp: &mut HighPass,
+    preview_buf: &mut Vec<f32>,
     held_for: Duration,
     short_hold_ms: u32,
     tail_grace_ms: u32,
@@ -119,7 +122,7 @@ pub(super) fn collect_tail(
         partial_buffer.push(chunk);
         session_audio.push(chunk);
         if streaming && !chunk.is_empty() {
-            send_stream_audio(partial_tx, stream_chunks, chunk);
+            send_filtered_stream_audio(partial_tx, stream_chunks, preview_hp, chunk, preview_buf);
         }
         if active {
             quiet_ms = 0;
@@ -159,7 +162,7 @@ pub(super) fn collect_tail(
         partial_buffer.push(chunk);
         session_audio.push(chunk);
         if streaming {
-            send_stream_audio(partial_tx, stream_chunks, chunk);
+            send_filtered_stream_audio(partial_tx, stream_chunks, preview_hp, chunk, preview_buf);
         }
     }
     if streaming {

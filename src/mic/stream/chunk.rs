@@ -1,6 +1,7 @@
 use anyhow::Result;
 
 use crate::audio::TARGET_RATE;
+use crate::dsp::HighPass;
 
 use crate::mic::preview::{PreviewMsg, PreviewTx};
 use crate::mic::{STARTUP_CHUNK, STARTUP_SAMPLES, STREAM_CHUNK};
@@ -81,6 +82,21 @@ pub(in crate::mic) fn send_stream_audio(
             }
         }
     }
+}
+
+/// Feed the live draft model the same 80 Hz high-pass the final audio gets
+/// before SenseVoice (Voxt filters its stream before the model as well), so
+/// mains hum and DC do not colour the draft. The level/limiter stage stays
+/// on the final path, which needs a whole clip to measure one gain.
+pub(in crate::mic) fn send_filtered_stream_audio(
+    tx: &PreviewTx,
+    chunker: &mut StreamChunker,
+    high_pass: &mut HighPass,
+    samples: &[f32],
+    filtered: &mut Vec<f32>,
+) {
+    high_pass.process_into(samples, filtered);
+    send_stream_audio(tx, chunker, filtered);
 }
 
 /// Preview drafts wait until speech energy shows up in 2 of the last 3
