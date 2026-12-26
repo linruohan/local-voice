@@ -29,10 +29,10 @@ pub fn thresholds(strictness: &str) -> Result<GateThresholds> {
     }
 }
 
-/// Speaker embeddings need about a second of speech to be trustworthy: a
-/// single short word scores low even from the owner's own voice, so the
-/// voiceprint gate only applies once a clip carries this much speech.
-pub const GATE_MIN_SPEECH_SECONDS: f32 = 1.0;
+/// Only clips with (almost) no speech skip the voiceprint gate: even a short
+/// word from someone else has to be checked, otherwise other voices leak in.
+/// A tiny floor avoids running the embedding model on empty fragments.
+pub const GATE_MIN_SPEECH_SECONDS: f32 = 0.2;
 
 /// Duration of audible speech inside a clip (seconds): 20 ms energy frames
 /// above a relative floor, so silence padding does not inflate the number.

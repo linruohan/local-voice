@@ -48,6 +48,7 @@ pub(in crate::mic) fn handle_message(
             }
             if !gate_allows(parts, voiceprint, threshold, &samples, emit) {
                 emit_event(emit, Event::Status("声纹不匹配，已忽略这段".to_string()));
+                clear_partial(emit, partial_shown);
                 if recognizer.is_some() {
                     discard_preview_until_reset(partial_rx);
                 }
@@ -106,6 +107,7 @@ pub(in crate::mic) fn handle_message(
                 if !gate_allows(parts, voiceprint, gate_threshold, &audio, emit) {
                     if results_are_live(decode.gen, result_gen) {
                         emit_event(emit, Event::Status("声纹不匹配，已忽略这段".to_string()));
+                        clear_partial(emit, partial_shown);
                     }
                 } else {
                     match parts.transcribe_buffer(&audio, TARGET_RATE) {

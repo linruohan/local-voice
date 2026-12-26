@@ -39,7 +39,28 @@ impl VoiceApp {
                     self.status = message;
                 }
                 Event::Partial(text) => {
-                    if self.runtime.discard_result || !self.runtime.recording {
+                    if self.runtime.discard_result {
+                        continue;
+                    }
+                    // An empty partial is a clear (voiceprint rejection): it
+                    // must erase the live draft even after the key was released
+                    // and recording already reads false.
+                    if text.is_empty() {
+                        if self.runtime.mic_source
+                            && self.settings.typing.type_at_cursor
+                            && self.typing.live_type_ok
+                            && !self.runtime.redo_mode
+                            && !self.runtime.snippet_mode
+                        {
+                            if let Some(stable) = self.typing.live_draft.observe("", Instant::now())
+                            {
+                                self.type_live(&stable);
+                            }
+                        }
+                        self.runtime.partial.clear();
+                        continue;
+                    }
+                    if !self.runtime.recording {
                         continue;
                     }
                     if self.runtime.mic_source

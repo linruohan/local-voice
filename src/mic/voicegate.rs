@@ -31,12 +31,12 @@ pub(super) fn gate_allows(
     ) {
         GateDecision::Allow => true,
         GateDecision::Reject => false,
-        GateDecision::AllowEmbedFailed => {
+        GateDecision::RejectEmbedFailed => {
             emit_event(
                 emit,
-                Event::Status("声纹特征提取失败，本段已放行".to_string()),
+                Event::Status("声纹特征提取失败，本段已忽略".to_string()),
             );
-            true
+            false
         }
     }
 }
@@ -45,14 +45,14 @@ pub(super) fn gate_allows(
 pub(super) enum GateDecision {
     Allow,
     Reject,
-    AllowEmbedFailed,
+    RejectEmbedFailed,
 }
 
 pub(super) fn gate_from_embedding(score: Option<f32>, threshold: f32) -> GateDecision {
     match score {
         Some(score) if score >= threshold => GateDecision::Allow,
         Some(_) => GateDecision::Reject,
-        None => GateDecision::AllowEmbedFailed,
+        None => GateDecision::RejectEmbedFailed,
     }
 }
 

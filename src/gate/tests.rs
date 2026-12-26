@@ -18,13 +18,15 @@ fn threshold_table_matches_defaults() {
 #[test]
 fn short_clips_skip_the_voiceprint_gate() {
     let rate = 16_000u32;
+    let tiny = vec![0.1f32; rate as usize / 10];
+    assert!(!enough_speech_for_gate(&tiny, rate));
     let short = vec![0.1f32; rate as usize / 2];
-    assert!(!enough_speech_for_gate(&short, rate));
+    assert!(enough_speech_for_gate(&short, rate));
     let long = vec![0.1f32; rate as usize * 2];
     assert!(enough_speech_for_gate(&long, rate));
-    // Silence padding must not make a short word look like enough speech.
+    // Silence padding must not make an empty clip look like speech.
     let mut padded = vec![0.0f32; rate as usize];
-    padded[..rate as usize / 4].copy_from_slice(&vec![0.1f32; rate as usize / 4]);
+    padded[..rate as usize / 10].copy_from_slice(&vec![0.1f32; rate as usize / 10]);
     assert!(!enough_speech_for_gate(&padded, rate));
 }
 

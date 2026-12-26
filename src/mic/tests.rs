@@ -124,10 +124,10 @@ fn finish_timeout_invalidates_late_results() {
 }
 
 #[test]
-fn embed_failure_allows_the_clip() {
+fn embed_failure_rejects_the_clip() {
     assert_eq!(
         gate_from_embedding(None, 0.5),
-        GateDecision::AllowEmbedFailed
+        GateDecision::RejectEmbedFailed
     );
     assert_eq!(gate_from_embedding(Some(0.8), 0.5), GateDecision::Allow);
     assert_eq!(gate_from_embedding(Some(0.2), 0.5), GateDecision::Reject);
