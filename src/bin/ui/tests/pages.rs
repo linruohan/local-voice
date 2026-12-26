@@ -141,10 +141,16 @@ fn models_section_offers_download() {
     let mut harness = harness("models");
     harness.app.section = Section::Models;
     harness.frame();
-    assert!(harness.find(Role::Button, "下载缺失模型").is_some());
+    let has_model_download = harness.all(Role::Button).iter().any(|element| {
+        element
+            .name()
+            .map(|name| name.starts_with("下载") || name.starts_with("继续下载"))
+            .unwrap_or(false)
+    });
+    assert!(has_model_download, "per-model download button is shown");
     assert!(harness.find(Role::Button, "从目录导入").is_some());
-    assert!(harness.find(Role::Label, "模型状态").is_some());
-    assert!(harness.find(Role::Label, "下载与导入").is_some());
+    assert!(harness.find(Role::Label, "模型下载与选择").is_some());
+    assert!(harness.find(Role::Label, "模型目录与导入").is_some());
     assert!(harness.find(Role::TextInput, "模型目录").is_some());
     assert!(harness.find(Role::TextInput, "导入目录").is_some());
 }

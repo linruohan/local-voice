@@ -1,6 +1,6 @@
 # local-voice
 
-把 Cindy 客户端里的「本地语音输入」离线识别链路，用 Rust 独立重写了一遍，并把听写链路对齐到 Voxt 的本地识别流程（SenseVoice 定稿、识别前的声音前级；不接 LLM 整理）。按住说话时 **X-ASR 480ms 流式草稿**边说边刷新，**定稿一律由 SenseVoice 重新识别**（流式、非流式两种模式都一样；非流式不加载 X-ASR，只用 SenseVoice 预览）。可选 silero VAD 断句和 3D-Speaker 声纹门控，推理后端是 sherpa-onnx（onnxruntime，CPU）。全部本地运行，不联网、不上传音频。
+把 Cindy 客户端里的「本地语音输入」离线识别链路，用 Rust 独立重写了一遍，并把听写链路对齐到 Voxt 的本地识别流程（识别前的声音前级；不接 LLM 整理）。按住说话时 **X-ASR 480ms 流式草稿**边说边刷新，**定稿由离线模型重新识别**：本地模式可选 **sensevoice**（SenseVoice-small int8，默认）或 **qwen3-0.6b**（Qwen3-ASR 0.6B int8）；所选模型被关闭或文件不可用时自动回退到另一个。非流式不加载 X-ASR，只用定稿模型预览。可选 silero VAD 断句和 3D-Speaker 声纹门控，推理后端是 sherpa-onnx（onnxruntime，CPU）。全部本地运行，不联网、不上传音频。
 
 ```
 按住说话（默认）
@@ -24,7 +24,7 @@ WAV / 麦克风 → 重采样到 16 kHz、单声道 → 声音优化（整段一
 - **语言提示**默认「自动」= 主语言：中文界面按 `zh` 发给识别器，说外语时在设置里选对应语言。
 - **热词**：装好 `bpe.model` 后，流式草稿的解码改走 modified beam search，并把术语表、个人词库、候选别名和额外缩写作为本场热词送进当前这条流。热词加分可在识别页调整。若当前是原生 Edit / Rich Edit，还会把光标附近已经出现的词库词、以及「秦海洋老师」这类称呼提前，离光标更近的词排在前面；代码编辑器里再补上词库中的英文术语。每场最多 24 个热词。密码框不会读取。词库还会在识别后做确定性纠偏（详见「个人词库与错词纠偏」）。
 - **确定性后处理**：合并拆开的字母、把口语数字收成阿拉伯数字、按个人词库纠偏、收紧中文标点旁的空格。可额外合并未知的大写拼读。实时草稿若以拆开的字母结尾，会先保持原样，等后面还有字或定稿后再合并，避免 `M A` 还没说完就被收成 `MA`。把 `H T M L` 改成 `HTML` 这类拼读修正不会写进词库。带空格的分隔错法（如 ` 杠 ` → `-`）只在英文字母或数字之间生效。中文定稿若结尾没有标点，会补上句号。
-- **内存**：流式模式会同时加载 X-ASR 和 SenseVoice（约 400 MB，比只用 SenseVoice 的非流式多一份 X-ASR 的开销）；非流式只加载 SenseVoice（约 230 MB）。两种模式的定稿模型都是 SenseVoice。
+- **内存**：流式模式会同时加载 X-ASR 和定稿模型（SenseVoice 约 400 MB；Qwen3-ASR 0.6B 另加约 940 MB）；非流式只加载定稿模型（SenseVoice 约 230 MB，Qwen3-ASR 约 940 MB）。定稿模型可选 `sensevoice` 或 `qwen3-0.6b`，关闭或缺失时自动回退到另一个。
 
 ## 与 Cindy 实现的对应关系
 
@@ -47,21 +47,24 @@ Cindy 用 Electron utility process 跑推理以避免阻塞 UI。本项目把识
 
 | 环节 | Voxt（本地、关掉整理） | 本项目 | 说明 |
 | --- | --- | --- | --- |
-| 定稿模型 | 推荐 Qwen3-ASR 0.6B / 1.7B 本地运行；用户这档设成了 SenseVoice small | SenseVoice-small int8（与 Cindy 同款），定稿一次识别 | 模型不动，换的是流程 |
+| 定稿模型 | 推荐 Qwen3-ASR 0.6B / 1.7B 本地运行；用户这档设成了 SenseVoice small | 可选 SenseVoice-small int8（默认）或 Qwen3-ASR 0.6B int8，关闭/缺失自动回退 | 两种定稿模型均离线可用 |
 | 识别前的声音前级 | `internal/dsp`：80 Hz 4 阶 Butterworth 高通、语音电平增益（目标 −23 dBFS、最多 +12 dB、底噪 −50 dBFS 封顶、峰值预算 6 dB）、−1 dBFS 限制器 | `src/dsp`，参数逐项照抄，开关为设置项「声音优化」 | 只处理送给识别器的那份副本；声纹门控与 VAD 仍读原始音频 |
-| 草稿与定稿分开 | 实时预览走流式模型，停止时取消实时会话，用整段录音重跑 Final | X-ASR 480ms 只出草稿；每段 / 整段由 SenseVoice 重新识别出 Final | 流式模式不再拿 X-ASR 的流文本定稿 |
+| 草稿与定稿分开 | 实时预览走流式模型，停止时取消实时会话，用整段录音重跑 Final | X-ASR 480ms 只出草稿；每段 / 整段由所选定稿模型（sensevoice / qwen3-0.6b）重新识别出 Final | 流式模式不再拿 X-ASR 的流文本定稿 |
 | 语言提示 | 主语言始终作为提示发（中文界面就是 `zh`）；不发提示时 104 秒中英混合长句被整段翻成英文（其评测 60.5% → 2.9%） | 语言「自动」= 主语言 `zh`，CLI 默认同 | 说外语时在识别页选对应语言 |
 | 词库进识别 | 词典词条作为 context 进 Qwen3（1.7B 500 条、0.6B 30 条），并做回显防护 | SenseVoice 不吃 context：词库走 X-ASR 热词（24 条）+ 识别后确定性纠偏 + 改字学习 | 模型能力差异，不改 |
 | VAD | 能量型 VAD 听滤波后的音频，原始与滤波结果取并集 | silero VAD 直接听原始音频 | Silero 本身抗噪；并集是给能量 VAD 补的 |
 | 长听写 | 边说边分段识别，松键只识别尾巴 | 停顿分段识别后攒起来，整轮结束后一次给出一个 Final | 分段思路一致，输出时机沿用原来的 |
 | LLM 整理层 | 2.1 起只接远端 OpenAI 兼容服务（清理口头语、改口、标点、数字等） | 不做 | 保持全离线、不联网 |
 
-更大的定稿模型（Qwen3-ASR 0.6B / 1.7B）没有引入：sherpa-onnx 1.13.7+ 已经带 Qwen3-ASR 的 ONNX 离线模型，以后想要「更准」一档可以直接接在定稿这一步。
+已接入 Qwen3-ASR 0.6B int8 作为可选定稿模型（模型 id `qwen3-0.6b`），与 `sensevoice` 都设为本地可选模型；两个都启用时按首选使用，关闭或缺失自动回退另一个。更大的 Qwen3-ASR 1.7B 未引入。
 
 相关设置项（`settings.json`）：
 
 - `language`：`"auto"`（默认）= 主语言提示 `zh`；`zh` / `en` / `ja` / `ko` / `yue` 直接透传；其它未知值不发提示。
-- `asr_mode`：`streaming`（默认，加载 X-ASR + SenseVoice，X-ASR 只画草稿）/ `offline`（只加载 SenseVoice，草稿也由它预览）。
+- `asr_mode`：`streaming`（默认，加载 X-ASR + 定稿模型，X-ASR 只画草稿）/ `offline`（不加载 X-ASR，草稿也由定稿模型预览）。
+- `asr_model`：定稿模型，`"sensevoice"`（默认）或 `"qwen3-0.6b"`。
+- `disabled_models`：关闭的模型 id（`sensevoice` / `qwen3-0.6b` / `x-asr`）；被关闭或缺失的定稿模型自动回退到另一个。
+- `pending_deletes`：录音中确认删除的模型队列，持久化在 settings 中，重启后继续删除。
 - `sound_clean`：声音优化开关，默认 `true`；旧版本写下的 `settings.json` 缺这个键时按 `true` 处理。
 - 已删掉 `conservative_tail`（「保守尾音 / 加长解码静音」）：只有 X-ASR 定稿才需要它，现在用不上了。旧配置里还留着也能照常读取。
 
@@ -91,7 +94,7 @@ cargo run -- doctor
 ```text
 local-voice doctor [--json]
 local-voice models status|verify|import <dir>
-local-voice models download [--source cdn|hf] [--base-url <url>]
+local-voice models download [--source cdn|hf] [--base-url <url>] [--model sensevoice|qwen3-0.6b|x-asr|vad]
 local-voice models search <query> [--limit N]
 local-voice models files <repo>
 local-voice models pull <repo> <file> [--sha256 <hash>]
@@ -189,14 +192,37 @@ local-voice mic --hold-key F8 --trigger hold     # 按住
 local-voice mic --hold-key F8 --trigger toggle   # 按一下开关
 ```
 
+## 离线模型包（GitHub Releases）
+
+不想在线下载模型时，可直接从 GitHub Release 下载打包好的模型 zip，解压即用（仓库本身不带权重）。
+
+**解压路径（Windows）**：把 zip 内容解压到
+
+```text
+%APPDATA%\local-voice\models
+```
+
+（即 `C:\Users\<你>\AppData\Roaming\local-voice\models`；若在应用「模型」页改过「模型目录」，解压到那个目录。保留 `asr\...` 子目录结构，不要改哈希文件名。每个 zip 根目录都带一份 `README.txt`，写明同样的路径、文件清单和依赖。）
+
+| Release 资源（v0.6.0） | 包含内容 | 大小 |
+| --- | --- | --- |
+| `local-voice-models-sensevoice.zip` | `asr\c71f0ce00bec95b0-sensevoice-small-int8.onnx`、`asr\f449eb28dc567533-sensevoice-small-tokens.txt`（各含 `.verified`） | 约 157 MB |
+| `local-voice-models-qwen3-0.6b.zip` | `asr\qwen3\` 下 `d22dc4423e0940e4-conv_frontend.onnx`、`60748d3e6744a57c-encoder.int8.onnx`、`4f6885be5959ae26-decoder.int8.onnx`、`ca10d7e9fb3ed185-vocab.json`、`8831e4f1a0444713-merges.txt`、`4942d00560426680-tokenizer_config.json`（各含 `.verified`），以及运行时副本 `asr\qwen3-tokenizer\{vocab.json,merges.txt,tokenizer_config.json}` | 约 815 MB |
+| `local-voice-models-x-asr.zip` | `asr\908596dcc137a73b-x-asr-encoder.int8.onnx`、`asr\a1cbc9eac2d5e3fb-x-asr-decoder.onnx`、`asr\aedb7fa697b2ab43-x-asr-joiner.int8.onnx`、`asr\b818a60878b9aae9-x-asr-tokens.txt`、`asr\f87a38025a5fdd1e-x-asr-bpe.model`（各含 `.verified`），以及派生热词词表 `asr\x-asr-bpe.vocab` | 约 126 MB |
+| `local-voice-models-silero-vad.zip` | `9e2449e1087496d8-silero_vad.onnx`（含 `.verified`） | 约 0.5 MB |
+| `local-voice-models-speaker.zip` | `aa3cfc16963a1058-3dspeaker_campplus_zh_en_16k_advanced.onnx`（含 `.verified`） | 约 25 MB |
+
+依赖：任一 ASR 包（sensevoice / qwen3-0.6b）都要配 `silero-vad`；声纹门控另需 `speaker`（也可从 `%APPDATA%\Cindy\voice-models` 用「从目录导入」）；`x-asr` 只是流式草稿，可不装或关闭。解压后重启应用，模型页应显示「已安装/当前使用」；若显示未校验，点「校验」按 sha256 重新校验即可。删除模型文件前如有录音，会等录完再卸载并回退到可用模型。
+
 ## HuggingFace 模型
 
-模型可以直接从 HuggingFace 取，仓库里不带 240 MB 权重：
+模型也可以直接从 HuggingFace 取（应用模型页也支持按模型单独下载，自动回退 `hf-mirror.com`）：
 
 ```powershell
 local-voice models search sensevoice --limit 10     # 搜模型
 local-voice models files csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17
 local-voice models download --source hf             # 按内置的 repo/file 映射下载并校验 sha256
+local-voice models download --model qwen3-0.6b     # 只下某一个模型：sensevoice / qwen3-0.6b / x-asr / vad
 local-voice models pull <repo> <file> [--sha256 <hash>]   # 任意模型文件
 ```
 
@@ -208,7 +234,8 @@ local-voice models pull <repo> <file> [--sha256 <hash>]   # 任意模型文件
 | 词表 | 同上 | `tokens.txt` |
 | silero VAD | `R4kSo1997/sherpa-onnx-silero-vad-v5` | `silero_vad.onnx` |
 | 声纹模型 | —（HF 上没有同 sha256 的镜像） | 用 `models import` 或 `models pull` |
-| X-ASR 480ms int8 | 官方包 `sherpa-onnx-x-asr-480ms-streaming-zipformer-transducer-zh-en-punct-int8-2026-06-05.tar.bz2` | `models download` 会下载并解出 encoder / decoder / joiner / tokens / bpe.model |
+| Qwen3-ASR 0.6B int8 | `csukuangfj2/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25` | `conv_frontend.onnx`、`encoder.int8.onnx`、`decoder.int8.onnx`、`tokenizer/{vocab.json,merges.txt,tokenizer_config.json}` |
+| X-ASR 480ms int8 | 官方包 `sherpa-onnx-x-asr-480ms-streaming-zipformer-transducer-zh-en-punct-int8-2026-06-05.tar.bz2` | `models download --model x-asr` 会下载并解出 encoder / decoder / joiner / tokens / bpe.model |
 
 两个环境细节：走系统代理时要读 `HTTPS_PROXY`/`HTTP_PROXY`（ureq 不会自动读），根证书用 Windows 证书库（`rustls-native-certs`），否则公司代理的中间证书会报 `UnknownIssuer`。`HF_ENDPOINT` 可以切到镜像站。下载遇到 429/5xx 或连接中断会自动重试，未完成的文件留在 `.part`，旁边记下当前 sha256 状态，下次从断点续传时不用把已下载部分再读一遍。
 
@@ -225,7 +252,7 @@ cargo run --bin local-voice-ui
 - **左右布局**：左边是固定导航（识别 / 按键设置 / 个人词库 / 语音模板 / 声纹 / 模型），右边是当前分区的主视图，底部状态栏。听写只由按键或鼠标侧键触发，界面里没有开始按钮。识别页可改语言、麦克风、线程数、VAD、声音优化、数字写法、字母拼读、大写拼读、额外缩写、热词强度、实时草稿和空闲卸载，并显示当前草稿与最近一次识别。按键设置页可改预卷时长、缩写热词、选区备用读取、话筒提示、提示透明度和短句补录。
 - **声纹录入**：和 Cindy 一样给出 3 段朗读文字（「今天上午我先整理一下这周的工作安排…」等），每段最多 30 秒、≥2 秒，可重录；点「生成并保存声纹」后复用会话里已加载的 VAD / 声纹模型，抽语音 → campplus 提特征 → 自一致校验 → 写 `voiceprint.json`，成功后自动打开声纹门控并把路径填好。严格度也在这一页。
 - **设备列表**：识别页用 `cpal` 枚举出来的输入设备下拉框，默认「系统默认」，可刷新。声纹录音共用当前麦克风设置。
-- **模型目录**：可在界面里改成任意路径；启动时先在配置的目录（默认 `%APPDATA%\local-voice\models`）找，缺哪个就点「下载缺失模型」从 HuggingFace 拉，下载过程显示百分比，失败会重试并从 `.part` 续传，边下边做 sha256 校验。声纹模型没有同校验和镜像，可填导入目录（本机若有 Cindy 的 `voice-models` 会自动填上）再点「从目录导入」。「检测模型」在后台重新算哈希，不卡住设置页。
+- **模型页**：只列三个模型选项 `sensevoice` / `qwen3-0.6b` / `x-asr`，每张卡可单独「下载/继续下载」（`.part` 断点续传、HF→hf-mirror 自动回退、sha256 校验）、「校验」和「删除」（删除前确认；录音中删除会等录完再卸载并切到生效模型，队列写入 `pending_deletes` 重启后继续）；`sensevoice` / `qwen3-0.6b` 可一键设为定稿并立即重载，关闭或缺失自动回退到另一个；`x-asr` 可启用/停用流式草稿。模型目录默认 `%APPDATA%\local-voice\models`，可改成任意路径；页面不再逐个文件罗列模型目录，只保留选择、下载与校验；声纹模型可用「从目录导入」补齐。
 - 托盘菜单：打开设置 / 暂停听写 / 退出。暂停后听写键暂时放行，再点「继续听写」恢复。听写、重说、听取模板口令和补录尾音时，托盘图标改成暖橙色并带声波，提示文字同步变化。普通权限下若前台是管理员窗口，状态栏会提示从托盘以管理员身份重启。关掉窗口只收起界面，程序继续留在托盘。选中文字后按纠错键会打开置顶的纠错小窗，不打开设置页。状态栏会留下最近几条提示。
 - 设置改动即时写盘（`settings.json`）。
 - 没有控制台可看，诊断写进 `%APPDATA%\local-voice\app.log`：托盘就绪、按键注册、按键按下/抬起、录音开始/结束、错误。
@@ -439,6 +466,8 @@ src/models/store.rs    模型仓库路径和文件检查
 src/models/ready.rs    听写就绪和热词模型
 src/models/catalog.rs  模型角色和本地文件名
 src/models/assets.rs   模型清单
+src/models/selection.rs 模型目录、可选 ASR 模型与回退
+src/models/remove.rs   单模型删除
 src/models/files.rs    旧目录迁移、解压和文件收集
 src/models/install.rs  导入和 BPE 词表
 src/models/verify.rs   模型校验和听写所需文件
