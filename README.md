@@ -37,7 +37,7 @@ WAV / 麦克风 → 重采样到 16 kHz、单声道 → 声音优化（整段一
 | 标签清理 | `/\<\|[^|>]+\|>/g` + 压缩空白 | `src/chunker/join.rs::clean_text` |
 | VAD / 声纹 | `speakerGateWorker.js`：silero VAD + `SpeakerEmbeddingExtractor`(campplus)，阈值 0.5/0.4，严格度 relaxed 0.42/0.32、strict 0.55/0.45 | `src/abi/vad/` + `src/gate/` |
 | 声纹录入 | 3 段、每段 ≥2s、≤30s、自一致度 ≥0.6 | `src/gate/speech.rs::build_enrollment` |
-| 模型文件 | `%APPDATA%\Cindy\voice-models\`，按 sha256 命名 + `.verified` 标记 | `src/models/mod.rs`，同名同 sha256 |
+| 模型文件 | `%APPDATA%\Cindy\voice-models\`，按 sha256 命名 + `.verified` 标记 | `src/models/`，按模型分目录（`sensevoice/`、`qwen3/`、`qwen3/tokenizer/`、`x-asr/`、`vad/`、`speaker/`，缓存放 `cache/`），同名同 sha256 |
 
 Cindy 用 Electron utility process 跑推理以避免阻塞 UI。本项目把识别放进独立线程：采集线程做重采样和 VAD，识别线程跑 SenseVoice 定稿（流式模式下流式草稿也在同一线程），CLI 与桌面共用 `Session`。
 
@@ -464,17 +464,18 @@ src/field/text.rs      改字稳定观察
 src/field/utf16.rs     UTF-16 切片和附近文字
 src/field/names.rs     称呼、附近词和英文术语
 src/models/mod.rs      模型仓库入口
-src/models/store.rs    模型仓库路径和文件检查
-src/models/ready.rs    听写就绪和热词模型
-src/models/catalog.rs  模型角色和本地文件名
-src/models/assets.rs   模型清单
-src/models/selection.rs 模型目录、可选 ASR 模型与回退
-src/models/remove.rs   单模型删除
-src/models/files.rs    旧目录迁移、解压和文件收集
+src/models/store.rs    分模型目录路径（sensevoice/qwen3/x-asr/vad/speaker）、规范文件名与文件检查
+src/models/layout.rs   旧扁平布局（asr/、根目录散放、asr/qwen3-tokenizer/、旧缓存）到分模型目录的幂等迁移
+src/models/ready.rs    听写就绪、热词模型、qwen3/tokenizer 目录与 bpe 词表路径
+src/models/catalog.rs  模型角色、模型 id 规范化与本地文件名规则
+src/models/assets.rs   模型清单（各资产所属模型子目录）
+src/models/selection.rs 模型目录、可选 ASR 模型（sensevoice/qwen3-0.6b/x-asr）与回退
+src/models/remove.rs   单模型删除（含 tokenizer 目录、x-asr 缓存与词表清理）
+src/models/files.rs    旧数据目录迁移、解压和文件收集
 src/models/install.rs  导入和 BPE 词表
 src/models/verify.rs   模型校验和听写所需文件
 src/models/fetch.rs    模型下载
-src/models/stream.rs   X-ASR 压缩包安装
+src/models/stream.rs   X-ASR 压缩包安装（下载/解压缓存在 models/cache/x-asr/）
 src/models/pull.rs     HuggingFace 单文件拉取
 src/models/prune.rs    安装缓存清理
 src/models/download/mod.rs 断点下载重试
