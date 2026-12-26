@@ -265,3 +265,115 @@ fn analyze_finds_the_speech_span() {
     assert!(start > 0.8 && start < 1.2, "start {start}");
     assert!(end > 1.8 && end < 2.2, "end {end}");
 }
+
+#[test]
+fn process_high_passed_handles_empty_input() {
+    let (out, report) = process_high_passed(&[], RATE, &Params::default());
+    assert!(out.is_empty());
+    assert_eq!(report.gain_db, 0.0);
+    assert_eq!(report.speech_db, MIN_DB);
+}
+
+#[test]
+fn digital_silence_has_no_speech_and_keeps_the_initial_floor() {
+    let clip = vec![0.0f32; RATE as usize];
+    let analysis = analyze(&clip, RATE);
+    assert!(!analysis.speech, "{analysis:?}");
+    assert_eq!(analysis.floor_db, super::energy::INIT_FLOOR_DB);
+    assert_eq!(analysis.peak_db, MIN_DB);
+    let (_out, report) = process_file(&clip, RATE, &Params::default());
+    assert_eq!(report.gain_db, 0.0);
+}
+
+#[test]
+fn stationary_noise_keeps_its_own_floor_and_is_not_speech() {
+    // Flat white noise at −45 dBFS for a second: no pauses for the floor to
+    // track, so the level of the noise itself is the floor.
+    let clip = noise(-45.0, RATE as usize);
+    let analysis = analyze(&clip, RATE);
+    assert!(!analysis.speech, "noise was taken for speech: {analysis:?}");
+    assert!(
+        (analysis.floor_db - -45.0).abs() < 2.0,
+        "floor {}",
+        analysis.floor_db
+    );
+    let (_out, report) = process_file(&clip, RATE, &Params::default());
+    assert_eq!(report.gain_db, 0.0, "{report:?}");
+}
+
+#[test]
+fn measure_counts_only_frames_over_the_offset_threshold() {
+    let frame = (RATE as usize * super::energy::FRAME_MS) / 1000;
+    let quiet = tone(300.0, 0.01, frame * 40); // about −43 dBFS RMS
+    let analysis = Analysis {
+        segments: vec![Segment {
+            start: 0,
+            end: quiet.len(),
+        }],
+        speech: true,
+        floor_db: -40.0,
+        peak_db: -30.0,
+        samples: quiet.len(),
+    };
+    // −43 dBFS is under floor + 6 dB: the frames do not count as speech.
+    assert_eq!(measure(&quiet, RATE, &analysis), (MIN_DB, MIN_DB));
+
+    let loud = tone(300.0, 0.1, frame * 40); // about −23 dBFS RMS
+    let (speech_db, peak_db) = measure(&loud, RATE, &analysis);
+    assert!((speech_db - -23.0).abs() < 0.5, "speech {speech_db}");
+    assert!((peak_db - -20.0).abs() < 0.5, "peak {peak_db}");
+}
+
+#[test]
+fn measure_peak_is_the_99th_percentile_not_the_loudest_click() {
+    let frame = (RATE as usize * super::energy::FRAME_MS) / 1000;
+    let mut clip = tone(300.0, 0.02, frame * 50); // about −41 dBFS RMS
+    clip[frame * 10] = 0.9; // one loud click inside the speech
+    let analysis = Analysis {
+        segments: vec![Segment {
+            start: 0,
+            end: clip.len(),
+        }],
+        speech: true,
+        floor_db: -50.0,
+        peak_db: -20.0,
+        samples: clip.len(),
+    };
+    let (speech_db, peak_db) = measure(&clip, RATE, &analysis);
+    // The click weighted the power mean a little, but not the 99th-percentile
+    // peak the gain budget is based on.
+    assert!(speech_db > -42.0 && speech_db < -30.0, "speech {speech_db}");
+    assert!(peak_db < -25.0, "a lone click set the peak: {peak_db}");
+}
+
+#[test]
+fn process_file_honours_parameter_overrides() {
+    let clip = quiet_speech_clip();
+    let params = Params {
+        target_db: -30.0,
+        max_gain_db: 6.0,
+        ..Params::default()
+    };
+    let (out, report) = process_file(&clip, RATE, &params);
+    assert_eq!(out.len(), clip.len());
+    assert!((report.gain_db - 6.0).abs() < 0.1, "{report:?}");
+    let middle = &out[RATE as usize * 3 / 5..RATE as usize * 8 / 5];
+    assert!((rms_db(middle) - -32.7).abs() < 1.0);
+}
+
+#[test]
+fn hum_is_made_quieter_relative_to_the_speech() {
+    let hum_amp = 10f64.powf((-35.0 + 3.01) / 20.0);
+    let speech_amp = 10f64.powf((-38.7 + 3.01) / 20.0);
+    let hum = tone(50.0, hum_amp, RATE as usize);
+    let hum_rms = rms_db(&hum[RATE as usize / 2..]);
+    let mut clip = hum.clone();
+    clip.extend(tone(300.0, speech_amp, RATE as usize));
+    clip.extend(hum);
+    let (out, _report) = process_file(&clip, RATE, &Params::default());
+    let after_hum = rms_db(&out[RATE as usize / 2..RATE as usize]);
+    assert!(
+        hum_rms - after_hum >= 10.0,
+        "hum only went {hum_rms} -> {after_hum}"
+    );
+}

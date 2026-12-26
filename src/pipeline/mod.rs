@@ -37,6 +37,18 @@ pub fn padded_for_asr(samples: &[f32], sample_rate: u32) -> Cow<'_, [f32]> {
     Cow::Owned(out)
 }
 
+/// Sound processing before a recognition request: the 80 Hz high-pass, one
+/// gain from the speech it finds, and the limiter
+/// ([`crate::dsp::process_file`]). `None` when the switch is off: the audio
+/// is recognized as it came (the voiceprint gate always scores the original
+/// audio, never this copy).
+pub fn cleaned_for_asr(samples: &[f32], sample_rate: u32, clean: bool) -> Option<Vec<f32>> {
+    if !clean {
+        return None;
+    }
+    Some(crate::dsp::process_file(samples, sample_rate, &crate::dsp::Params::default()).0)
+}
+
 /// The VAD tuning used across the app, as one bundle for `Vad::new`.
 pub const VAD_PARAMS: VadParams = VadParams {
     threshold: VAD_THRESHOLD,

@@ -179,3 +179,48 @@ fn corrupt_settings_are_moved_aside() {
     assert!(dir.join("settings.json.bad").exists());
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn language_auto_means_the_main_language() {
+    let mut settings = Settings::default();
+    assert_eq!(settings.language_hint().as_deref(), Some("zh"));
+    for value in ["auto", "AUTO", "", "  "] {
+        settings.engine.language = value.to_string();
+        assert_eq!(settings.language_hint().as_deref(), Some("zh"), "{value:?}");
+    }
+    for (value, expected) in [
+        ("zh", Some("zh")),
+        ("zh-CN", Some("zh")),
+        ("en", Some("en")),
+        ("en-US", Some("en")),
+        ("ja", Some("ja")),
+        ("ko", Some("ko")),
+        ("yue", Some("yue")),
+        ("de", None),
+        ("klingon", None),
+    ] {
+        settings.engine.language = value.to_string();
+        assert_eq!(settings.language_hint().as_deref(), expected, "{value}");
+    }
+    // "自动" and an explicit 中文 are the same engine: no session rebuild.
+    let mut auto = Settings::default();
+    auto.engine.language = "auto".to_string();
+    let mut zh = Settings::default();
+    zh.engine.language = "zh".to_string();
+    assert_eq!(auto.engine_key(), zh.engine_key());
+}
+
+#[test]
+fn sound_clean_defaults_on_for_old_settings() {
+    // A settings file written before the sound stage existed still loads,
+    // the switch reads as on, and the removed decoder-silence key is ignored.
+    let loaded: Settings =
+        serde_json::from_str(r#"{"language":"zh","conservative_tail":true}"#).expect("old json");
+    assert!(loaded.engine.sound_clean);
+    assert_eq!(loaded.engine.language, "zh");
+    let disabled: Settings = serde_json::from_str(r#"{"sound_clean": false}"#).expect("new json");
+    assert!(!disabled.engine.sound_clean);
+    let saved = serde_json::to_string(&Settings::default()).expect("json");
+    assert!(saved.contains("\"sound_clean\":true"));
+    assert!(!saved.contains("conservative_tail"));
+}

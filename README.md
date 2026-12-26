@@ -459,6 +459,7 @@ src/dsp/highpass.rs    80 Hz 高通和峰值限制器
 src/dsp/level.rs       整段增益、限制器和处理报告
 src/dsp/energy.rs      整段能量语音分析（算语音电平和底噪）
 src/dsp/params.rs      默认参数和增益规则
+src/dsp/tests.rs       声音优化的频率响应、增益和限制器测试
 src/insert/mod.rs      光标上屏
 src/insert/refuse.rs   上屏前的安全和长度检查
 src/insert/focus.rs    焦点核对和重试
@@ -493,6 +494,8 @@ src/mic/stream/chunk.rs 启动分块和草稿能量门
 src/mic/stream/decode.rs 流式草稿状态和预览音频读取
 src/mic/recognize.rs   识别线程循环
 src/mic/handle.rs      识别请求处理和定稿
+src/mic/handle_tests.rs 无模型的识别流程测试（长篇听写、收尾、预览丢弃、错误上报）
+src/mic/flow_tests.rs  真实模型流程测试（默认忽略，需 LV_TEST_HOME）
 src/mic/decode.rs      流式草稿解码和流重开
 src/mic/voicegate.rs   声纹门控判定
 src/mic/preview.rs     有界预览队列
@@ -512,6 +515,26 @@ cargo test --bin local-voice-ui
 ```
 
 覆盖：左侧 6 个导航项（没有「测试 / 关于」）、识别页没有「识别结果」、没有「开始听写」和「保存设置」按钮、识别页有设备和草稿开关、声纹朗读文字、词条用逗号分隔的列表、模型「检测模型」与错误态、切分区后的控件、添加词条落盘、改动自动落盘、声纹开关落盘、选区纠错停在当前页、状态栏留下上一条提示。
+
+### 测试
+
+```powershell
+cargo test                       # 不需要模型：声音优化、配置、识别流程状态机、界面
+```
+
+不需要模型的单元测试：`src/dsp/tests.rs`（高通频响/分块一致/直流置稳、增益规则、限制器、安静与嗡声音频的前后对比、能量分析与底噪）；`src/pipeline/tests.rs`（声音优化开关的升降、长度与幅度）；`src/config/tests.rs`（语言「自动」= 主语言、旧设置默认开声音优化、会话字段变更触发重建）；`src/mic/handle_tests.rs`（长篇听写跨段累计与只出一个 Final、Begin/Discard 清空、短段忽略、缺少 SenseVoice 的报错与兜底路径、预览队列在 Reset 边界停止且不阻塞）；`src/mic/tests.rs`（采集门控、尾音、预览队列）；UI 测试同上。
+
+真实模型（SenseVoice、X-ASR、silero）的流程与识别准确率回归默认标记忽略，需要已安装的模型和样例录音 `sample.wav`，用 `LV_TEST_HOME` 指向应用数据目录再跑：
+
+```powershell
+$env:LV_TEST_HOME="$env:APPDATA\local-voice"
+cargo test --lib mic::flow_tests -- --ignored --nocapture
+cargo test --test accuracy -- --ignored --nocapture
+```
+
+- `mic::flow_tests`：流式模式下逐段 Segment 的 Final 来自 SenseVoice；整段兜底音频由 SenseVoice 识别；长篇听写两段只出一个 Final。
+- `tests/accuracy.rs`：干净样例逐字等于「今天天气不错。我们下午3点开会。记得带上笔记本、电脑。」；把样例压到 −25 dB 后，开声音优化仍能认出前两句；叠 −35 dBFS 的 50 Hz 嗡声后开声音优化仍能认出前两句；默认设置（语言提示 `zh`、声音优化开、流式模式）转录结果一致。
+- 没有设置 `LV_TEST_HOME` 时这些测试打印跳过说明并直接通过。
 
 ## 模型清单
 

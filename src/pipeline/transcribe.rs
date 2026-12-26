@@ -3,6 +3,7 @@ use anyhow::{bail, Result};
 use crate::chunker;
 use crate::gate::{self, GateThresholds, Voiceprint};
 
+use super::cleaned_for_asr;
 use super::engine::Engine;
 use super::{Report, SHORT_UTTERANCE_SECONDS};
 
@@ -29,11 +30,7 @@ impl Engine {
 
         // Sound processing before the voice activity detection and the
         // recognizer: high-pass, one gain from the speech, the limiter.
-        let cleaned = if self.clean {
-            Some(crate::dsp::process_file(samples, sample_rate, &Default::default()).0)
-        } else {
-            None
-        };
+        let cleaned = cleaned_for_asr(samples, sample_rate, self.clean);
         let samples: &[f32] = cleaned.as_deref().unwrap_or(samples);
 
         let mut pieces: Vec<String> = Vec::new();

@@ -191,7 +191,7 @@ pub(in crate::mic) fn handle_message(
 /// its Reset boundary so the next sentence's audio stays queued. Never
 /// waits: a Reset that has not arrived yet is left for the preview drain,
 /// which consumes it before the next sentence's audio.
-fn discard_preview_until_reset(partial_rx: &PreviewRx) {
+pub(in crate::mic) fn discard_preview_until_reset(partial_rx: &PreviewRx) {
     while let Ok(message) = partial_rx.try_recv() {
         match message {
             PreviewMsg::Audio(chunk) => partial_rx.recycle_audio(chunk),
