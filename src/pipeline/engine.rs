@@ -130,7 +130,7 @@ impl Engine {
         let recognizer = self
             .recognizer
             .as_ref()
-            .context("SenseVoice is not loaded")?;
+            .context("final ASR model is not loaded")?;
         let result = recognizer.transcribe(window, sample_rate as i32)?;
         Ok(chunker::clean_text(&result.text))
     }

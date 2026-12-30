@@ -26,7 +26,7 @@ mod tests;
 mod vad;
 
 pub use offline::Recognizer;
-pub use online::{OnlineRecognizer, OnlineStream, Transcription};
+pub use online::{join_hotwords, OnlineModel, OnlineRecognizer, OnlineStream, Transcription};
 pub use speaker::SpeakerExtractor;
 pub use vad::{Segment, Vad, VadParams};
 

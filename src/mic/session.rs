@@ -10,7 +10,7 @@ use crate::dictionary::Dictionary;
 use crate::gate::Voiceprint;
 use crate::rewrite::PolishOptions;
 
-use super::worker::worker;
+use super::worker::{worker, WorkerArgs};
 use super::{
     Command, Event, SessionConfig, SharedContext, SharedDictionary, SharedEmit, SharedPolish,
 };
@@ -48,16 +48,16 @@ impl Session {
         let shared: SharedEmit = Arc::new(Mutex::new(Box::new(emit)));
         let shared_thread = Arc::clone(&shared);
         let handle = std::thread::spawn(move || {
-            worker(
+            worker(WorkerArgs {
                 config,
-                receiver,
-                flag,
-                cancel_flag,
-                press_flag,
-                result_flag,
-                polish_thread,
-                shared_thread,
-            );
+                commands: receiver,
+                recording: flag,
+                cancelled: cancel_flag,
+                press_id: press_flag,
+                result_gen: result_flag,
+                polish: polish_thread,
+                emit: shared_thread,
+            });
         });
         let session = Self {
             commands,

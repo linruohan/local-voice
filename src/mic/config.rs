@@ -32,7 +32,9 @@ pub struct SessionConfig {
     pub preroll_ms: u32,
     pub short_hold_ms: u32,
     pub tail_grace_ms: u32,
-    /// When true, dictation loads X-ASR only. When false, it loads SenseVoice only.
+    /// Whether dictation loads the X-ASR streaming model. Only true when the
+    /// mode wants drafts and something actually reads them: the live preview,
+    /// long-dictation sentence splits or pause precompute.
     pub streaming: bool,
     /// Split internally on pauses, keep the original PCM, and wait for a manual end.
     pub long_dictation: bool,
@@ -86,7 +88,7 @@ impl SessionConfig {
         self.preroll_ms = settings.keys.preroll_ms;
         self.short_hold_ms = settings.keys.short_hold_ms;
         self.tail_grace_ms = settings.keys.tail_grace_ms;
-        self.streaming = settings.streaming();
+        self.streaming = settings.streaming_needed();
         self.long_dictation = settings.keys.long_dictation;
         self.pause_precompute = settings.polish.pause_precompute;
         self.clean_sound = settings.engine.sound_clean;

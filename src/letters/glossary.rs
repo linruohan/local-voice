@@ -27,13 +27,16 @@ pub(super) const MIXED: &[(&str, &str)] = &[
 pub fn hotwords(extra: &[String]) -> Vec<String> {
     HOTWORDS.with(|slot| {
         let mut slot = slot.borrow_mut();
-        if let Some((known, words)) = slot.as_ref() {
-            if known == extra {
-                return words.clone();
+        if let Some(cache) = slot.as_ref() {
+            if cache.extra == extra {
+                return cache.words.clone();
             }
         }
         let words = build_hotwords(extra);
-        *slot = Some((extra.to_vec(), words.clone()));
+        *slot = Some(HotwordCache {
+            extra: extra.to_vec(),
+            words: words.clone(),
+        });
         words
     })
 }
@@ -54,22 +57,37 @@ fn build_hotwords(extra: &[String]) -> Vec<String> {
     words
 }
 
+/// A cached lowercase → canonical spelling table and the extra words it was
+/// built from.
+struct TableCache {
+    extra: Vec<String>,
+    table: Arc<HashMap<String, String>>,
+}
+
+/// A cached hotword list and the extra words it was built from.
+struct HotwordCache {
+    extra: Vec<String>,
+    words: Vec<String>,
+}
+
 thread_local! {
-    static TABLE: RefCell<Option<(Vec<String>, Arc<HashMap<String, String>>)>> =
-        const { RefCell::new(None) };
-    static HOTWORDS: RefCell<Option<(Vec<String>, Vec<String>)>> = const { RefCell::new(None) };
+    static TABLE: RefCell<Option<TableCache>> = const { RefCell::new(None) };
+    static HOTWORDS: RefCell<Option<HotwordCache>> = const { RefCell::new(None) };
 }
 
 pub(super) fn cached_table(extra: &[String]) -> Arc<HashMap<String, String>> {
     TABLE.with(|slot| {
         let mut slot = slot.borrow_mut();
-        if let Some((known, table)) = slot.as_ref() {
-            if known == extra {
-                return Arc::clone(table);
+        if let Some(cache) = slot.as_ref() {
+            if cache.extra == extra {
+                return Arc::clone(&cache.table);
             }
         }
         let table = Arc::new(canonical_table(extra));
-        *slot = Some((extra.to_vec(), Arc::clone(&table)));
+        *slot = Some(TableCache {
+            extra: extra.to_vec(),
+            table: Arc::clone(&table),
+        });
         table
     })
 }

@@ -4,6 +4,7 @@ use crate::chunker;
 use crate::gate::{self, GateThresholds, Voiceprint};
 
 use super::cleaned_for_asr;
+use super::clip::Clip;
 use super::engine::Engine;
 use super::{Report, SHORT_UTTERANCE_SECONDS};
 
@@ -49,10 +50,12 @@ impl Engine {
                 let gate_samples = super::raw_under(samples, clip.start, clip.samples.len())
                     .unwrap_or(&clip.samples);
                 self.recognize_clip(
-                    &clip.samples,
-                    gate_samples,
-                    start,
-                    start + clip_seconds,
+                    &Clip {
+                        samples: &clip.samples,
+                        gate: gate_samples,
+                        start,
+                        end: start + clip_seconds,
+                    },
                     sample_rate,
                     voiceprint,
                     thresholds,
@@ -62,10 +65,12 @@ impl Engine {
             }
         } else {
             self.recognize_clip(
-                asr,
-                samples,
-                0.0,
-                duration,
+                &Clip {
+                    samples: asr,
+                    gate: samples,
+                    start: 0.0,
+                    end: duration,
+                },
                 sample_rate,
                 voiceprint,
                 thresholds,

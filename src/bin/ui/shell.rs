@@ -2,6 +2,27 @@ use cpui::{App, AppControl, Ui, Window};
 
 use super::{correction_id, Section, VoiceApp};
 
+impl VoiceApp {
+    /// Sidebar caption: the draft engine when X-ASR is actually loaded,
+    /// otherwise the final model that runs (the automatic fallback included).
+    fn engine_label(&self) -> String {
+        if self.settings.streaming_needed() {
+            return "X-ASR · 全本地".to_string();
+        }
+        let model = local_voice::models::AsrModel::effective(
+            &self.jobs.store,
+            &self.settings.engine.asr_model,
+            &self.settings.models.disabled_models,
+        )
+        .unwrap_or_else(|| local_voice::models::AsrModel::from_id(&self.settings.engine.asr_model));
+        let name = match model {
+            local_voice::models::AsrModel::SenseVoice => "SenseVoice",
+            local_voice::models::AsrModel::Qwen3 => "Qwen3-ASR",
+        };
+        format!("{name} · 全本地")
+    }
+}
+
 impl App for VoiceApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         self.waker = Some(ui.waker());
@@ -28,12 +49,7 @@ impl App for VoiceApp {
                     .justify_start()
                     .children(|ui| {
                         ui.heading("本地语音输入").text_sm();
-                        ui.text(if self.settings.streaming() {
-                            "X-ASR · 全本地"
-                        } else {
-                            "SenseVoice · 全本地"
-                        })
-                        .muted();
+                        ui.text(self.engine_label()).muted();
                         ui.separator();
                         let mut chosen = self.section;
                         for section in Section::ALL {

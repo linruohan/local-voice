@@ -48,7 +48,7 @@ impl VoiceApp {
             .unwrap_or_else(|| self.settings.engine.asr_model.clone());
         local_voice::models::Store::required_for_dictation_with(
             self.settings.engine.use_voiceprint,
-            self.settings.streaming(),
+            self.settings.streaming_needed(),
             &model,
         )
         .any(|asset| asset.file == file)

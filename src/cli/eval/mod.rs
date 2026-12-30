@@ -34,12 +34,13 @@ pub(super) fn eval_polish(home: &Path, file: Option<&Path>, json: bool) -> Resul
     let options = if file.is_some() {
         local_voice::rewrite::PolishOptions::load(home, &settings)
     } else {
-        let mut options = local_voice::rewrite::PolishOptions::default();
-        options.literals = local_voice::literal::LiteralBook::load(
-            &local_voice::literal::LiteralBook::path_in(home),
-        )
-        .pairs();
-        options
+        local_voice::rewrite::PolishOptions {
+            literals: local_voice::literal::LiteralBook::load(
+                &local_voice::literal::LiteralBook::path_in(home),
+            )
+            .pairs(),
+            ..local_voice::rewrite::PolishOptions::default()
+        }
     };
     let report = local_voice::eval::run(&cases, &dictionary, &options);
     if json {

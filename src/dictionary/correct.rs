@@ -1,3 +1,6 @@
+use std::borrow::Cow;
+
+use super::index::CompiledCorrections;
 use super::{before, is_ascii_alnum, is_word_char, Dictionary};
 
 impl Dictionary {
@@ -10,12 +13,12 @@ impl Dictionary {
             return (text.to_string(), 0);
         }
 
-        let (flexed, flex_count) = self.apply_flexible(text);
-        let text = flexed.as_str();
         let compiled = self.compiled_index();
+        let (flexed, flex_count) = self.apply_flexible(&compiled, text);
         if compiled.pairs.is_empty() {
-            return (text.to_string(), flex_count);
+            return (flexed.into_owned(), flex_count);
         }
+        let text = flexed.as_ref();
 
         thread_local! {
             static SOURCE: std::cell::RefCell<Vec<char>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -68,11 +71,15 @@ impl Dictionary {
 
     /// Variants stored with surrounding spaces, such as ` 杠 `, also match
     /// when the spaces are missing, but only between ASCII letters or digits.
-    fn apply_flexible(&self, text: &str) -> (String, usize) {
-        let compiled = self.compiled_index();
+    /// With no flexible rule the text is borrowed back instead of copied.
+    fn apply_flexible<'a>(
+        &self,
+        compiled: &CompiledCorrections,
+        text: &'a str,
+    ) -> (Cow<'a, str>, usize) {
         let rules = &compiled.flex;
         if rules.is_empty() {
-            return (text.to_string(), 0);
+            return (Cow::Borrowed(text), 0);
         }
         let chars: Vec<char> = text.chars().collect();
         let mut out = String::with_capacity(text.len());
@@ -122,6 +129,6 @@ impl Dictionary {
             out.push(chars[index]);
             index += 1;
         }
-        (out, replacements)
+        (Cow::Owned(out), replacements)
     }
 }

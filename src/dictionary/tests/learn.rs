@@ -149,6 +149,20 @@ fn short_han_edits_expand_to_the_surrounding_word() {
 }
 
 #[test]
+fn diff_finds_the_edit_inside_a_long_context() {
+    let context = "今天天气不错我们下午三点开会".repeat(80);
+    let heard = format!("{context}把这个杰森存一下{context}");
+    let corrected = format!("{context}把这个 JSON 存一下{context}");
+    assert_eq!(
+        diff_changes(&heard, &corrected),
+        vec![Change {
+            from: "杰森".to_string(),
+            to: "JSON".to_string()
+        }]
+    );
+}
+
+#[test]
 fn spelled_letter_rewrites_are_not_learned() {
     let mut dictionary = Dictionary::default();
     let outcome = dictionary.learn_outcome("我用 H T M L 写页面", "我用 HTML 写页面");

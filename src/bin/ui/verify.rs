@@ -49,14 +49,22 @@ impl VoiceApp {
         match result {
             Ok(results) => {
                 let need_speaker = self.settings.engine.use_voiceprint;
+                let streaming = self.settings.streaming_needed();
+                // Judge against the final model that will actually run
+                // (including the automatic fallback), not always SenseVoice.
+                let effective = local_voice::models::AsrModel::effective(
+                    &self.jobs.store,
+                    &self.settings.engine.asr_model,
+                    &self.settings.models.disabled_models,
+                );
+                let model = effective
+                    .map(|item| item.id().to_string())
+                    .unwrap_or_else(|| self.settings.engine.asr_model.clone());
                 let bad: Vec<String> = results
                     .iter()
                     .filter(|(file, ok)| {
-                        !ok && Store::required_for_dictation(
-                            need_speaker,
-                            self.settings.streaming(),
-                        )
-                        .any(|asset| asset.file == file)
+                        !ok && Store::required_for_dictation_with(need_speaker, streaming, &model)
+                            .any(|asset| asset.file == file)
                     })
                     .map(|(file, _)| file.clone())
                     .collect();

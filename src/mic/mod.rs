@@ -129,7 +129,7 @@ pub(super) fn results_are_live(started_gen: u64, result_gen: &AtomicU64) -> bool
 mod worker;
 
 #[cfg(test)]
-use engine::trim_preroll;
+use engine::Preroll;
 
 #[cfg(test)]
 mod tests;

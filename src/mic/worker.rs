@@ -6,24 +6,37 @@ use std::time::Duration;
 use crate::capture::MicInput;
 use crate::gate;
 
-use super::engine::{refresh_preroll, spawn_engine, LoadedEngine};
+use super::engine::{spawn_engine, LoadedEngine, Preroll};
 use super::listen::{capture, CaptureArgs, CaptureFollowup};
 use super::recognize::RecogMsg;
 use super::{emit_event, read_polish, Command, Event, SessionConfig, SharedEmit, SharedPolish};
 
-pub(super) fn worker(
-    config: SessionConfig,
-    commands: Receiver<Command>,
-    recording: Arc<AtomicBool>,
-    cancelled: Arc<AtomicBool>,
-    press_id: Arc<AtomicU64>,
-    result_gen: Arc<AtomicU64>,
-    polish: SharedPolish,
-    emit: SharedEmit,
-) {
+/// The handle bundle a session worker is started with.
+pub(super) struct WorkerArgs {
+    pub(super) config: SessionConfig,
+    pub(super) commands: Receiver<Command>,
+    pub(super) recording: Arc<AtomicBool>,
+    pub(super) cancelled: Arc<AtomicBool>,
+    pub(super) press_id: Arc<AtomicU64>,
+    pub(super) result_gen: Arc<AtomicU64>,
+    pub(super) polish: SharedPolish,
+    pub(super) emit: SharedEmit,
+}
+
+pub(super) fn worker(args: WorkerArgs) {
+    let WorkerArgs {
+        config,
+        commands,
+        recording,
+        cancelled,
+        press_id,
+        result_gen,
+        polish,
+        emit,
+    } = args;
     let mut loaded: Option<LoadedEngine> = None;
     let mut mic: Option<MicInput> = None;
-    let mut preroll: Vec<f32> = Vec::new();
+    let mut preroll = Preroll::new();
 
     loop {
         let warm = config.preroll_ms > 0 && loaded.is_some();
@@ -38,7 +51,7 @@ pub(super) fn worker(
                 }
             }
             if let Some(input) = mic.as_ref() {
-                refresh_preroll(input, &mut preroll, config.preroll_ms);
+                preroll.refresh(input, config.preroll_ms);
             }
         } else {
             mic = None;
@@ -79,9 +92,7 @@ pub(super) fn worker(
                 // Keep the stream open across a quick repress so the next
                 // utterance does not lose its first syllable to WASAPI reopen.
                 if let Some(input) = mic.as_ref() {
-                    if !preroll.is_empty() {
-                        input.unread(&mut preroll);
-                    }
+                    preroll.unread_to(input);
                 }
                 while recording.load(Ordering::Relaxed) {
                     let started_id = press_id.load(Ordering::Relaxed);

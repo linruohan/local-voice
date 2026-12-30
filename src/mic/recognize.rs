@@ -11,7 +11,7 @@ use super::{
     emit_event, polish_text, read_polish, refresh_polish, results_are_live, Event, SharedContext,
     SharedDictionary, SharedEmit, SharedPolish, PARTIAL_MIN_SECONDS,
 };
-use crate::abi::OnlineRecognizer;
+use crate::abi::{OnlineRecognizer, OnlineStream};
 use crate::audio::TARGET_RATE;
 use crate::gate::Voiceprint;
 use crate::pipeline::RecognitionParts;
@@ -42,40 +42,69 @@ pub(super) enum RecogMsg {
     },
 }
 
+/// What the recognition thread reads on every message: the loaded models, the
+/// handles shared with the UI thread, and the per-session switches.
+pub(in crate::mic) struct RecogContext {
+    pub(in crate::mic) parts: RecognitionParts,
+    pub(in crate::mic) streaming: Option<OnlineRecognizer>,
+    pub(in crate::mic) dictionary: SharedDictionary,
+    pub(in crate::mic) context_terms: SharedContext,
+    pub(in crate::mic) voiceprint: Option<Voiceprint>,
+    pub(in crate::mic) emit: SharedEmit,
+    pub(in crate::mic) result_gen: Arc<AtomicU64>,
+    pub(in crate::mic) live_preview: bool,
+    pub(in crate::mic) long_dictation: bool,
+    pub(in crate::mic) pause_precompute: bool,
+}
+
+/// Per-utterance state owned by the recognition thread.
+pub(in crate::mic) struct RecogState {
+    pub(in crate::mic) stream: Option<OnlineStream>,
+    pub(in crate::mic) decode: StreamDecode,
+    pub(in crate::mic) partial_shown: bool,
+}
+
+impl RecogState {
+    pub(in crate::mic) fn new(
+        stream: Option<OnlineStream>,
+        long_dictation: bool,
+        pause_precompute: bool,
+    ) -> Self {
+        Self {
+            stream,
+            decode: StreamDecode::new(long_dictation, pause_precompute),
+            partial_shown: false,
+        }
+    }
+}
+
 pub(in crate::mic) fn recognition_worker(
-    parts: RecognitionParts,
-    streaming: Option<OnlineRecognizer>,
-    dictionary: SharedDictionary,
-    context_terms: SharedContext,
+    ctx: RecogContext,
     polish: SharedPolish,
-    live_preview: bool,
-    long_dictation: bool,
-    pause_precompute: bool,
-    voiceprint: Option<Voiceprint>,
-    emit: SharedEmit,
     seg_rx: Receiver<RecogMsg>,
     partial_rx: PreviewRx,
-    result_gen: Arc<AtomicU64>,
 ) {
-    let mut partial_shown = false;
     let initial_polish = read_polish(&polish);
-    let mut stream = match streaming.as_ref().map(|recognizer| {
+    let stream = match ctx.streaming.as_ref().map(|recognizer| {
         open_stream(
             recognizer,
-            &dictionary,
-            &context_terms,
+            &ctx.dictionary,
+            &ctx.context_terms,
             &initial_polish.letter_words,
             initial_polish.letter_hotwords,
         )
     }) {
         Some(Ok(stream)) => Some(stream),
         Some(Err(error)) => {
-            emit_event(&emit, Event::Error(format!("无法创建 X-ASR 流：{error:#}")));
+            emit_event(
+                &ctx.emit,
+                Event::Error(format!("无法创建 X-ASR 流：{error:#}")),
+            );
             None
         }
         None => None,
     };
-    let mut decode = StreamDecode::new(long_dictation, pause_precompute);
+    let mut state = RecogState::new(stream, ctx.long_dictation, ctx.pause_precompute);
     let mut polish_now = initial_polish;
 
     loop {
@@ -85,21 +114,7 @@ pub(in crate::mic) fn recognition_worker(
         refresh_polish(&polish, &mut polish_now);
         match seg_rx.try_recv() {
             Ok(message) => {
-                if !handle_message(
-                    message,
-                    &parts,
-                    &dictionary,
-                    &context_terms,
-                    &polish_now,
-                    voiceprint.as_ref(),
-                    &emit,
-                    &mut partial_shown,
-                    &partial_rx,
-                    &mut stream,
-                    streaming.as_ref(),
-                    &mut decode,
-                    &result_gen,
-                ) {
+                if !handle_message(message, &ctx, &polish_now, &mut state, &partial_rx) {
                     break;
                 }
                 continue;
@@ -108,39 +123,13 @@ pub(in crate::mic) fn recognition_worker(
             Err(TryRecvError::Empty) => {}
         }
 
-        if stream.is_some() {
-            if !drain_streaming_preview(
-                &partial_rx,
-                &mut stream,
-                streaming.as_ref(),
-                &dictionary,
-                &context_terms,
-                &polish_now,
-                live_preview,
-                &emit,
-                &mut partial_shown,
-                &mut decode,
-                &result_gen,
-            ) {
+        if state.stream.is_some() {
+            if !drain_streaming_preview(&ctx, &polish_now, &mut state, &partial_rx) {
                 // Channel closed.
             }
             match seg_rx.try_recv() {
                 Ok(message) => {
-                    if !handle_message(
-                        message,
-                        &parts,
-                        &dictionary,
-                        &context_terms,
-                        &polish_now,
-                        voiceprint.as_ref(),
-                        &emit,
-                        &mut partial_shown,
-                        &partial_rx,
-                        &mut stream,
-                        streaming.as_ref(),
-                        &mut decode,
-                        &result_gen,
-                    ) {
+                    if !handle_message(message, &ctx, &polish_now, &mut state, &partial_rx) {
                         break;
                     }
                     continue;
@@ -151,24 +140,24 @@ pub(in crate::mic) fn recognition_worker(
             // A Reset that arrives while this stream still holds audio belongs
             // to the Segment/Finish handler. Consuming it here would reopen an
             // empty stream and drop the sentence that is about to be finalized.
-            if !decode.stream_fed && partial_rx.take_reset() {
+            if !state.decode.stream_fed && partial_rx.take_reset() {
                 reopen_stream(
-                    &mut stream,
-                    streaming.as_ref(),
-                    &dictionary,
-                    &context_terms,
+                    &mut state.stream,
+                    ctx.streaming.as_ref(),
+                    &ctx.dictionary,
+                    &ctx.context_terms,
                     &polish_now.letter_words,
                     polish_now.letter_hotwords,
                 );
-                decode.reset_utterance();
-                clear_partial(&emit, &mut partial_shown);
+                state.decode.reset_utterance();
+                clear_partial(&ctx.emit, &mut state.partial_shown);
                 continue;
             }
-        } else if live_preview {
+        } else if ctx.live_preview {
             let dropped = partial_rx.take_dropped();
             if dropped > 0 {
                 emit_event(
-                    &emit,
+                    &ctx.emit,
                     Event::Status(format!("预览积压，丢掉了 {dropped} 块音频")),
                 );
             }
@@ -183,26 +172,12 @@ pub(in crate::mic) fn recognition_worker(
                 if buffer.len() < (PARTIAL_MIN_SECONDS * TARGET_RATE as f32) as usize {
                     continue;
                 }
-                let preview = parts.transcribe_buffer(&buffer, TARGET_RATE);
+                let preview = ctx.parts.transcribe_buffer(&buffer, TARGET_RATE);
                 // A final segment or finish may have arrived while the preview
                 // was decoding. Prefer that result and drop the stale draft.
                 match seg_rx.try_recv() {
                     Ok(message) => {
-                        if !handle_message(
-                            message,
-                            &parts,
-                            &dictionary,
-                            &context_terms,
-                            &polish_now,
-                            voiceprint.as_ref(),
-                            &emit,
-                            &mut partial_shown,
-                            &partial_rx,
-                            &mut stream,
-                            streaming.as_ref(),
-                            &mut decode,
-                            &result_gen,
-                        ) {
+                        if !handle_message(message, &ctx, &polish_now, &mut state, &partial_rx) {
                             break;
                         }
                         continue;
@@ -211,36 +186,22 @@ pub(in crate::mic) fn recognition_worker(
                     Err(TryRecvError::Empty) => {}
                 }
                 if let Ok(raw) = preview {
-                    let text = polish_text(&dictionary, &polish_now, &raw, false);
-                    if !text.is_empty() && results_are_live(decode.gen, &result_gen) {
-                        partial_shown = true;
-                        emit_event(&emit, Event::Partial(text));
+                    let text = polish_text(&ctx.dictionary, &polish_now, &raw, false);
+                    if !text.is_empty() && results_are_live(state.decode.gen, &ctx.result_gen) {
+                        state.partial_shown = true;
+                        emit_event(&ctx.emit, Event::Partial(text));
                     }
                 }
             }
         }
 
-        match seg_rx.recv_timeout(Duration::from_millis(if stream.is_some() {
+        match seg_rx.recv_timeout(Duration::from_millis(if state.stream.is_some() {
             20
         } else {
             100
         })) {
             Ok(message) => {
-                if !handle_message(
-                    message,
-                    &parts,
-                    &dictionary,
-                    &context_terms,
-                    &polish_now,
-                    voiceprint.as_ref(),
-                    &emit,
-                    &mut partial_shown,
-                    &partial_rx,
-                    &mut stream,
-                    streaming.as_ref(),
-                    &mut decode,
-                    &result_gen,
-                ) {
+                if !handle_message(message, &ctx, &polish_now, &mut state, &partial_rx) {
                     break;
                 }
             }

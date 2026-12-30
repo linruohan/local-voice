@@ -23,8 +23,7 @@ pub fn polish_preview(text: &str, dictionary: &Dictionary, options: &PolishOptio
 }
 
 thread_local! {
-    static LETTER_EXTRA: RefCell<Option<(Arc<Vec<String>>, Vec<String>, Arc<Vec<String>>)>> =
-        const { RefCell::new(None) };
+    static LETTER_EXTRA: RefCell<Option<LetterExtraCache>> = const { RefCell::new(None) };
     static PREVIEW_CACHE: RefCell<Option<PreviewCache>> = const { RefCell::new(None) };
 }
 
@@ -35,19 +34,31 @@ struct PreviewCache {
     polished: String,
 }
 
+/// The combined letter word list (`letter_words` + dictionary letter terms)
+/// and the two inputs it was built from.
+struct LetterExtraCache {
+    terms: Arc<Vec<String>>,
+    words: Vec<String>,
+    extra: Arc<Vec<String>>,
+}
+
 fn cached_letter_extra(dictionary: &Dictionary, letter_words: &[String]) -> Arc<Vec<String>> {
     let terms = dictionary.letter_terms_shared();
     LETTER_EXTRA.with(|slot| {
         let mut slot = slot.borrow_mut();
-        if let Some((known_terms, known_words, extra)) = slot.as_ref() {
-            if Arc::ptr_eq(known_terms, &terms) && known_words == letter_words {
-                return Arc::clone(extra);
+        if let Some(cache) = slot.as_ref() {
+            if Arc::ptr_eq(&cache.terms, &terms) && cache.words == letter_words {
+                return Arc::clone(&cache.extra);
             }
         }
         let mut extra = letter_words.to_vec();
         extra.extend(terms.iter().cloned());
         let extra = Arc::new(extra);
-        *slot = Some((terms, letter_words.to_vec(), Arc::clone(&extra)));
+        *slot = Some(LetterExtraCache {
+            terms,
+            words: letter_words.to_vec(),
+            extra: Arc::clone(&extra),
+        });
         extra
     })
 }

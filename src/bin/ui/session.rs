@@ -67,7 +67,7 @@ impl VoiceApp {
         };
         if !self.jobs.store.ready_for_dictation_with(
             self.settings.engine.use_voiceprint,
-            self.settings.streaming(),
+            self.settings.streaming_needed(),
             model.id(),
         ) {
             self.status = self
@@ -147,7 +147,7 @@ impl VoiceApp {
         };
         if !self.jobs.store.ready_for_dictation_with(
             self.settings.engine.use_voiceprint,
-            self.settings.streaming(),
+            self.settings.streaming_needed(),
             model.id(),
         ) {
             return;

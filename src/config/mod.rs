@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 /// Settings stay a flat JSON object so existing settings.json files keep loading.
 /// Nested groups are flattened on disk; the UI binds each page to one group.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     #[serde(flatten)]

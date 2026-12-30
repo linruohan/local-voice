@@ -29,7 +29,7 @@ impl VoiceApp {
             preroll_ms: self.settings.keys.preroll_ms,
             short_hold_ms: self.settings.keys.short_hold_ms,
             tail_grace_ms: self.settings.keys.tail_grace_ms,
-            streaming: self.settings.streaming(),
+            streaming: self.settings.streaming_needed(),
             long_dictation: self.settings.keys.long_dictation,
             pause_precompute: self.settings.polish.pause_precompute,
             clean_sound: self.settings.engine.sound_clean,

@@ -15,7 +15,8 @@ use super::preview::{PreviewMsg, PreviewTx};
 use super::recognize::RecogMsg;
 use super::stream::{send_filtered_stream_audio, RmsGate, StreamChunker};
 use super::tail::{
-    chunk_rms, collect_tail, forward_segments, maybe_write_session_wav, short_utterance, TrimBuffer,
+    chunk_rms, collect_tail, forward_segments, maybe_write_session_wav, short_utterance, TailArgs,
+    TrimBuffer,
 };
 use super::{
     emit_event, wait_recog_done, Command, Event, SharedEmit, DISCARD_WAIT, FINISH_WAIT,
@@ -212,9 +213,8 @@ pub(super) fn capture(args: CaptureArgs<'_>) -> Result<CaptureFollowup> {
                     speaking
                 } else {
                     speech_gate.observe(&chunk);
-                    let rms = chunk_rms(&chunk);
-                    silence_peak = silence_peak.max(rms);
-                    speech_gate.allows_preview() && rms > 0.008_f32.max(silence_peak * 0.08)
+                    silence_peak = silence_peak.max(tail_rms);
+                    speech_gate.allows_preview() && tail_rms > 0.008_f32.max(silence_peak * 0.08)
                 };
                 if voiced {
                     heard_speech = true;
@@ -231,7 +231,7 @@ pub(super) fn capture(args: CaptureArgs<'_>) -> Result<CaptureFollowup> {
                 heard_speech = true;
             }
 
-            if streaming && !chunk.is_empty() {
+            if streaming {
                 send_filtered_stream_audio(
                     partial_tx,
                     &mut stream_chunks,
@@ -301,14 +301,14 @@ pub(super) fn capture(args: CaptureArgs<'_>) -> Result<CaptureFollowup> {
         return Ok(followup);
     }
 
-    collect_tail(
+    collect_tail(TailArgs {
         mic,
-        &mut resampler,
+        resampler: &mut resampler,
         vad,
-        &mut partial_buffer,
-        &mut session_audio,
-        &mut raw,
-        &mut chunk,
+        partial_buffer: &mut partial_buffer,
+        session_audio: &mut session_audio,
+        raw: &mut raw,
+        chunk: &mut chunk,
         use_vad,
         emit,
         press_id,
@@ -316,15 +316,15 @@ pub(super) fn capture(args: CaptureArgs<'_>) -> Result<CaptureFollowup> {
         cancelled,
         streaming,
         partial_tx,
-        &mut stream_chunks,
-        &mut preview_hp,
-        &mut preview_buf,
-        hold_started.elapsed(),
+        stream_chunks: &mut stream_chunks,
+        preview_hp: &mut preview_hp,
+        preview_buf: &mut preview_buf,
+        held_for: hold_started.elapsed(),
         short_hold_ms,
         tail_grace_ms,
-        auto_stopped,
-        tail_quiet_ms,
-    );
+        force_drain: auto_stopped,
+        already_quiet_ms: tail_quiet_ms,
+    });
     maybe_write_session_wav(session_audio.as_slice());
 
     if cancelled.load(Ordering::Relaxed) && press_id.load(Ordering::Relaxed) == started_id {

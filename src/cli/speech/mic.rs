@@ -11,21 +11,37 @@ use local_voice::models::Store;
 
 use super::super::{load_dictionary, load_settings, now_millis};
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn mic_mode(
-    store: &Store,
-    lib_dir: Option<&Path>,
-    device: Option<String>,
-    language: &str,
-    voiceprint: Option<PathBuf>,
-    strictness: &str,
-    threads: i32,
-    hold_key: Option<String>,
-    trigger: &str,
-    use_vad: bool,
-    live_preview: bool,
-    idle_unload_seconds: u32,
-) -> Result<()> {
+/// Everything one CLI microphone session is started with.
+pub(crate) struct MicArgs<'a> {
+    pub(crate) store: &'a Store,
+    pub(crate) lib_dir: Option<&'a Path>,
+    pub(crate) device: Option<String>,
+    pub(crate) language: &'a str,
+    pub(crate) voiceprint: Option<PathBuf>,
+    pub(crate) strictness: &'a str,
+    pub(crate) threads: i32,
+    pub(crate) hold_key: Option<String>,
+    pub(crate) trigger: &'a str,
+    pub(crate) use_vad: bool,
+    pub(crate) live_preview: bool,
+    pub(crate) idle_unload_seconds: u32,
+}
+
+pub(crate) fn mic_mode(args: MicArgs<'_>) -> Result<()> {
+    let MicArgs {
+        store,
+        lib_dir,
+        device,
+        language,
+        voiceprint,
+        strictness,
+        threads,
+        hold_key,
+        trigger,
+        use_vad,
+        live_preview,
+        idle_unload_seconds,
+    } = args;
     let limits = thresholds(strictness)?;
     let normalized = chunker::normalize_language(language);
     if let Some(path) = &voiceprint {

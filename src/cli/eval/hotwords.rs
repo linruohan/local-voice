@@ -22,12 +22,18 @@ pub(crate) fn eval_hotwords(
     let lib = resolve_lib_dir(lib_dir)?;
     let sherpa = Sherpa::shared(&lib)?;
     let vocab = store.ensure_bpe_vocab()?;
+    let encoder = store.require(Role::StreamEncoder)?;
+    let decoder = store.require(Role::StreamDecoder)?;
+    let joiner = store.require(Role::StreamJoiner)?;
+    let tokens = store.require(Role::StreamTokens)?;
     let recognizer = local_voice::abi::OnlineRecognizer::with_hotwords(
         &sherpa,
-        &store.require(Role::StreamEncoder)?,
-        &store.require(Role::StreamDecoder)?,
-        &store.require(Role::StreamJoiner)?,
-        &store.require(Role::StreamTokens)?,
+        &local_voice::abi::OnlineModel {
+            encoder: &encoder,
+            decoder: &decoder,
+            joiner: &joiner,
+            tokens: &tokens,
+        },
         settings.engine.threads.max(1),
         vocab.as_deref(),
         settings.hotword_score(),

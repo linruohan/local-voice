@@ -17,8 +17,10 @@ fn polishes_stream_draft() {
 #[test]
 fn literal_rules_run_after_dictionary_correction() {
     let dictionary = Dictionary::default();
-    let mut options = PolishOptions::default();
-    options.literals = vec![("本地语音".to_string(), "local-voice".to_string())];
+    let options = PolishOptions {
+        literals: vec![("本地语音".to_string(), "local-voice".to_string())],
+        ..PolishOptions::default()
+    };
     assert_eq!(
         polish("打开本地语音", &dictionary, &options),
         "打开local-voice"
@@ -37,8 +39,10 @@ fn tidy_keeps_english_spaces() {
 #[test]
 fn extra_letter_words_and_spaced_uppercase_join() {
     let dictionary = Dictionary::default();
-    let mut options = PolishOptions::default();
-    options.letter_words = vec!["XYZ".to_string()];
+    let mut options = PolishOptions {
+        letter_words: vec!["XYZ".to_string()],
+        ..PolishOptions::default()
+    };
     assert_eq!(polish("看 X Y Z", &dictionary, &options), "看 XYZ");
     options.letter_words.clear();
     options.join_spaced_uppercase = true;

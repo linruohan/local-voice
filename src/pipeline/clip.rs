@@ -6,19 +6,31 @@ use crate::gate::{self, GateThresholds, Voiceprint};
 use super::engine::Engine;
 use super::{padded_for_asr, Report, SegmentReport};
 
+/// One speech clip: the audio to transcribe and the raw audio under it that
+/// the voiceprint gate scores.
+pub(in crate::pipeline) struct Clip<'a> {
+    pub samples: &'a [f32],
+    pub gate: &'a [f32],
+    pub start: f32,
+    pub end: f32,
+}
+
 impl Engine {
     pub(in crate::pipeline) fn recognize_clip(
         &self,
-        samples: &[f32],
-        gate: &[f32],
-        start: f32,
-        end: f32,
+        clip: &Clip<'_>,
         sample_rate: u32,
         voiceprint: Option<&Voiceprint>,
         thresholds: GateThresholds,
         report: &mut Report,
         pieces: &mut Vec<String>,
     ) -> Result<()> {
+        let Clip {
+            samples,
+            gate,
+            start,
+            end,
+        } = *clip;
         let clip_seconds = (end - start).max(0.0);
         let mut score = None;
         let mut rejected = false;
@@ -55,7 +67,7 @@ impl Engine {
             let recognizer = self
                 .recognizer
                 .as_ref()
-                .context("SenseVoice is not loaded")?;
+                .context("final ASR model is not loaded")?;
             let result = recognizer.transcribe(window, sample_rate as i32)?;
             let cleaned = chunker::clean_text(&result.text);
             if lang.is_none() {

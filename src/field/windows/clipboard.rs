@@ -1,6 +1,6 @@
 use super::focused_hwnd;
 use anyhow::{bail, Result};
-use windows_sys::Win32::Foundation::{HANDLE, HWND};
+use windows_sys::Win32::Foundation::{GlobalFree, HANDLE, HWND};
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
     GetClipboardFormatNameW, GetClipboardOwner, GetClipboardSequenceNumber, OpenClipboard,
@@ -116,13 +116,17 @@ fn restore_clipboard(blobs: &[ClipBlob]) -> Result<()> {
             }
             let ptr = GlobalLock(handle) as *mut u8;
             if ptr.is_null() {
+                GlobalFree(handle);
                 continue;
             }
             if !blob.bytes.is_empty() {
                 std::ptr::copy_nonoverlapping(blob.bytes.as_ptr(), ptr, blob.bytes.len());
             }
             GlobalUnlock(handle);
-            SetClipboardData(blob.format, handle as HANDLE);
+            // The clipboard owns the handle once SetClipboardData succeeds.
+            if SetClipboardData(blob.format, handle as HANDLE).is_null() {
+                GlobalFree(handle);
+            }
         }
         CloseClipboard();
     }
@@ -192,8 +196,11 @@ fn clipboard_text() -> Option<String> {
             if ptr.is_null() {
                 None
             } else {
+                // Bound the NUL scan by the allocation size: some apps put
+                // data on the clipboard without a terminator.
+                let limit = GlobalSize(handle as _) / std::mem::size_of::<u16>();
                 let mut len = 0usize;
-                while *ptr.add(len) != 0 {
+                while len < limit && *ptr.add(len) != 0 {
                     len += 1;
                 }
                 let text = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));

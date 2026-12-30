@@ -24,7 +24,7 @@ impl RecognitionParts {
         let recognizer = self
             .recognizer
             .as_ref()
-            .context("SenseVoice is not loaded")?;
+            .context("final ASR model is not loaded")?;
         let cleaned = cleaned_for_asr(samples, sample_rate, self.clean);
         let samples: &[f32] = cleaned.as_deref().unwrap_or(samples);
         let input = padded_for_asr(samples, sample_rate);

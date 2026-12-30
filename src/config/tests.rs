@@ -63,7 +63,8 @@ fn grouped_settings_still_save_flat_json() {
 fn engine_key_tracks_session_fields() {
     let base = Settings::default();
     let key = base.engine_key();
-    let mutators: &[(&str, fn(&mut Settings))] = &[
+    type Mutator = fn(&mut Settings);
+    let mutators: &[(&str, Mutator)] = &[
         ("device", |settings| {
             settings.engine.device = "mic".to_string()
         }),
@@ -243,6 +244,24 @@ fn model_ids_are_consistent_with_settings() {
 }
 
 #[test]
+fn streaming_model_is_only_needed_when_something_reads_drafts() {
+    let mut settings = Settings::default();
+    assert!(settings.streaming());
+    assert!(settings.streaming_needed());
+    settings.engine.live_preview = false;
+    assert!(!settings.streaming_needed());
+    settings.keys.long_dictation = true;
+    assert!(settings.streaming_needed());
+    settings.keys.long_dictation = false;
+    settings.polish.pause_precompute = true;
+    assert!(settings.streaming_needed());
+    settings.polish.pause_precompute = false;
+    settings.engine.asr_mode = "offline".to_string();
+    settings.keys.long_dictation = true;
+    assert!(!settings.streaming_needed());
+}
+
+#[test]
 fn clamp_normalizes_legacy_model_names_and_xasr_state() {
     let mut settings = Settings::default();
     settings.engine.asr_model = "Qwen3-ASR 0.6B (int8)".to_string();
@@ -266,7 +285,8 @@ fn clamp_normalizes_legacy_model_names_and_xasr_state() {
     assert!(restored
         .models
         .disabled_models
-        .contains(&"x-asr".to_string()));
+        .iter()
+        .any(|model| model == "x-asr"));
     assert!(!restored.streaming());
 }
 

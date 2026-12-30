@@ -26,7 +26,7 @@ pub struct Dictionary {
     compiled: RwLock<Option<Arc<index::CompiledCorrections>>>,
     /// Cached hotword list, rebuilt when the dictionary or the calendar day changes.
     #[serde(skip, default)]
-    hotwords: RwLock<Option<(u64, u64, Arc<Vec<String>>)>>,
+    hotwords: RwLock<Option<hotwords::HotwordCache>>,
 }
 
 impl Clone for Dictionary {

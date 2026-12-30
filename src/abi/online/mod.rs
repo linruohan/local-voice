@@ -17,37 +17,35 @@ pub struct OnlineRecognizer {
 
 unsafe impl Send for OnlineRecognizer {}
 
+/// The four files an X-ASR streaming transducer needs.
+#[derive(Clone, Copy)]
+pub struct OnlineModel<'a> {
+    pub encoder: &'a Path,
+    pub decoder: &'a Path,
+    pub joiner: &'a Path,
+    pub tokens: &'a Path,
+}
+
 impl OnlineRecognizer {
-    pub fn new(
-        sherpa: &Arc<Sherpa>,
-        encoder: &Path,
-        decoder: &Path,
-        joiner: &Path,
-        tokens: &Path,
-        num_threads: i32,
-    ) -> Result<Self> {
-        Self::with_hotwords(
-            sherpa,
-            encoder,
-            decoder,
-            joiner,
-            tokens,
-            num_threads,
-            None,
-            1.5,
-        )
+    pub fn new(sherpa: &Arc<Sherpa>, model: &OnlineModel<'_>, num_threads: i32) -> Result<Self> {
+        Self::with_hotwords(sherpa, model, num_threads, None, 1.5)
     }
 
+    /// `bpe_vocab` enables hotword decoding (modified beam search with
+    /// `hotword_score`); without it the recognizer runs greedy search.
     pub fn with_hotwords(
         sherpa: &Arc<Sherpa>,
-        encoder: &Path,
-        decoder: &Path,
-        joiner: &Path,
-        tokens: &Path,
+        model: &OnlineModel<'_>,
         num_threads: i32,
         bpe_vocab: Option<&Path>,
         hotword_score: f32,
     ) -> Result<Self> {
+        let OnlineModel {
+            encoder,
+            decoder,
+            joiner,
+            tokens,
+        } = *model;
         let encoder_c = cstring_path(encoder)?;
         let decoder_c = cstring_path(decoder)?;
         let joiner_c = cstring_path(joiner)?;
@@ -115,4 +113,5 @@ impl Drop for OnlineRecognizer {
 
 mod create;
 mod stream;
+pub use create::join_hotwords;
 pub use stream::{OnlineStream, Transcription};

@@ -1,19 +1,12 @@
-use std::sync::atomic::AtomicU64;
-
-use crate::abi::{OnlineRecognizer, OnlineStream};
 use crate::audio::TARGET_RATE;
-use crate::gate::{self, Voiceprint};
-use crate::pipeline::RecognitionParts;
+use crate::gate;
 use crate::rewrite::PolishOptions;
 
 use super::decode::reopen_stream;
 use super::preview::{PreviewMsg, PreviewRx};
-use super::recognize::{clear_partial, RecogMsg};
-use super::stream::StreamDecode;
+use super::recognize::{clear_partial, RecogContext, RecogMsg, RecogState};
 use super::voicegate::gate_allows;
-use super::{
-    emit_event, finish_text, results_are_live, Event, SharedContext, SharedDictionary, SharedEmit,
-};
+use super::{emit_event, finish_text, results_are_live, Event};
 
 /// Handle one queued recognition request. Returns false when the worker should
 /// stop (the recognizer failed).
@@ -23,19 +16,24 @@ use super::{
 /// user gets is the same as a file made of the same audio.
 pub(in crate::mic) fn handle_message(
     message: RecogMsg,
-    parts: &RecognitionParts,
-    dictionary: &SharedDictionary,
-    context_terms: &SharedContext,
+    ctx: &RecogContext,
     polish: &PolishOptions,
-    voiceprint: Option<&Voiceprint>,
-    emit: &SharedEmit,
-    partial_shown: &mut bool,
+    state: &mut RecogState,
     partial_rx: &PreviewRx,
-    stream: &mut Option<OnlineStream>,
-    recognizer: Option<&OnlineRecognizer>,
-    decode: &mut StreamDecode,
-    result_gen: &AtomicU64,
 ) -> bool {
+    let RecogState {
+        stream,
+        decode,
+        partial_shown,
+    } = state;
+    let parts = &ctx.parts;
+    let dictionary = &ctx.dictionary;
+    let context_terms = &ctx.context_terms;
+    let voiceprint = ctx.voiceprint.as_ref();
+    let emit = &ctx.emit;
+    let recognizer = ctx.streaming.as_ref();
+    let result_gen = &ctx.result_gen;
+
     match message {
         RecogMsg::Begin { gen } => {
             decode.gen = gen;

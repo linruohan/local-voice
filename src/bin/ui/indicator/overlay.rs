@@ -6,7 +6,7 @@ mod platform {
     use windows_sys::Win32::Graphics::Gdi::{
         CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, GetDC, ReleaseDC,
         SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-        BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC,
+        BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
@@ -17,7 +17,7 @@ mod platform {
         WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
     };
 
-    use super::super::pixels::mic_pixels;
+    use super::super::pixels::MicMask;
     use super::super::Overlay;
 
     pub(crate) const CLASS: &[u16] = &[
@@ -36,6 +36,17 @@ mod platform {
         b'c' as u16,
         0,
     ];
+
+    /// One overlay window and its reusable drawing resources: the glyph
+    /// coverage is computed once per badge size and the DC + DIB are kept
+    /// for the life of the window, so a pulse refresh only scales the alpha
+    /// into the same bitmap.
+    pub(crate) struct Window {
+        hwnd: HWND,
+        mask: MicMask,
+        pixels: Vec<u8>,
+        gdi: Option<Gdi>,
+    }
 
     pub(crate) fn show(opacity: f32) -> Option<Overlay> {
         register_class();
@@ -64,33 +75,125 @@ mod platform {
         if hwnd.is_null() {
             return None;
         }
-        let overlay = Overlay { hwnd };
-        overlay.paint(opacity);
+        let mut window = Window {
+            hwnd,
+            mask: MicMask::new(size as u32),
+            pixels: vec![0u8; (size as usize) * (size as usize) * 4],
+            gdi: None,
+        };
+        window.paint(opacity);
         unsafe {
             ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
-        Some(overlay)
+        Some(Overlay { window })
     }
 
-    pub(crate) fn refresh(overlay: &Overlay, opacity: f32) {
-        overlay.paint(opacity);
+    pub(crate) fn refresh(overlay: &mut Overlay, opacity: f32) {
+        overlay.window.paint(opacity);
     }
 
-    pub(crate) fn hide(overlay: &Overlay) {
-        if !overlay.hwnd.is_null() {
-            unsafe {
-                DestroyWindow(overlay.hwnd);
+    impl Drop for Window {
+        fn drop(&mut self) {
+            if !self.hwnd.is_null() {
+                unsafe {
+                    DestroyWindow(self.hwnd);
+                }
             }
         }
     }
 
-    impl Overlay {
-        fn paint(&self, opacity: f32) {
-            let size = badge_size();
-            let pixels = mic_pixels(size as u32, opacity);
+    impl Window {
+        fn paint(&mut self, opacity: f32) {
+            let size = self.mask.size() as i32;
+            self.mask.pixels_into(opacity, &mut self.pixels);
+            if self.gdi.is_none() {
+                self.gdi = Gdi::new(size);
+            }
+            let Some(gdi) = self.gdi.as_ref() else {
+                return;
+            };
             let (x, y) = badge_origin(size);
             unsafe {
-                present(self.hwnd, x, y, size, &pixels);
+                present(self.hwnd, gdi, x, y, size, &self.pixels);
+            }
+        }
+    }
+
+    /// Screen-compatible DC with one 32-bit top-down DIB selected into it,
+    /// plus the screen DC `UpdateLayeredWindow` is given as its destination.
+    struct Gdi {
+        screen: HDC,
+        hdc: HDC,
+        bitmap: HBITMAP,
+        previous: HGDIOBJ,
+        bits: *mut u8,
+    }
+
+    impl Gdi {
+        fn new(size: i32) -> Option<Self> {
+            let header = BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: size,
+                biHeight: -size,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                biSizeImage: 0,
+                biXPelsPerMeter: 0,
+                biYPelsPerMeter: 0,
+                biClrUsed: 0,
+                biClrImportant: 0,
+            };
+            let info = BITMAPINFO {
+                bmiHeader: header,
+                bmiColors: unsafe { [std::mem::zeroed()] },
+            };
+            unsafe {
+                let screen: HDC = GetDC(std::ptr::null_mut());
+                if screen.is_null() {
+                    return None;
+                }
+                let hdc = CreateCompatibleDC(screen);
+                if hdc.is_null() {
+                    ReleaseDC(std::ptr::null_mut(), screen);
+                    return None;
+                }
+                let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+                let bitmap = CreateDIBSection(
+                    hdc,
+                    &info,
+                    DIB_RGB_COLORS,
+                    &mut bits,
+                    std::ptr::null_mut(),
+                    0,
+                );
+                if bitmap.is_null() || bits.is_null() {
+                    if !bitmap.is_null() {
+                        DeleteObject(bitmap);
+                    }
+                    DeleteDC(hdc);
+                    ReleaseDC(std::ptr::null_mut(), screen);
+                    return None;
+                }
+                let previous = SelectObject(hdc, bitmap);
+                Some(Self {
+                    screen,
+                    hdc,
+                    bitmap,
+                    previous,
+                    bits: bits.cast::<u8>(),
+                })
+            }
+        }
+    }
+
+    impl Drop for Gdi {
+        fn drop(&mut self) {
+            unsafe {
+                SelectObject(self.hdc, self.previous);
+                DeleteObject(self.bitmap);
+                DeleteDC(self.hdc);
+                ReleaseDC(std::ptr::null_mut(), self.screen);
             }
         }
     }
@@ -147,51 +250,12 @@ mod platform {
         DefWindowProcW(hwnd, msg, wparam, lparam)
     }
 
-    unsafe fn present(hwnd: HWND, x: i32, y: i32, size: i32, pixels: &[u8]) {
-        let hdc_screen: HDC = GetDC(std::ptr::null_mut());
-        if hdc_screen.is_null() {
+    unsafe fn present(hwnd: HWND, gdi: &Gdi, x: i32, y: i32, size: i32, pixels: &[u8]) {
+        let len = (size as usize) * (size as usize) * 4;
+        if pixels.len() != len {
             return;
         }
-        let hdc = CreateCompatibleDC(hdc_screen);
-        if hdc.is_null() {
-            ReleaseDC(std::ptr::null_mut(), hdc_screen);
-            return;
-        }
-        let header = BITMAPINFOHEADER {
-            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: size,
-            biHeight: -size,
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB,
-            biSizeImage: 0,
-            biXPelsPerMeter: 0,
-            biYPelsPerMeter: 0,
-            biClrUsed: 0,
-            biClrImportant: 0,
-        };
-        let info = BITMAPINFO {
-            bmiHeader: header,
-            bmiColors: [std::mem::zeroed()],
-        };
-        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
-        let bitmap: HBITMAP = CreateDIBSection(
-            hdc,
-            &info,
-            DIB_RGB_COLORS,
-            &mut bits,
-            std::ptr::null_mut(),
-            0,
-        );
-        if bitmap.is_null() || bits.is_null() {
-            DeleteDC(hdc);
-            ReleaseDC(std::ptr::null_mut(), hdc_screen);
-            return;
-        }
-        if pixels.len() == (size as usize) * (size as usize) * 4 {
-            std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits.cast::<u8>(), pixels.len());
-        }
-        let previous = SelectObject(hdc, bitmap);
+        std::ptr::copy_nonoverlapping(pixels.as_ptr(), gdi.bits, len);
         GdiFlush();
         let destination = POINT { x, y };
         let extent = SIZE { cx: size, cy: size };
@@ -204,19 +268,15 @@ mod platform {
         };
         UpdateLayeredWindow(
             hwnd,
-            hdc_screen,
+            gdi.screen,
             &destination,
             &extent,
-            hdc,
+            gdi.hdc,
             &source,
             0 as COLORREF,
             &blend,
             ULW_ALPHA,
         );
-        SelectObject(hdc, previous);
-        DeleteObject(bitmap);
-        DeleteDC(hdc);
-        ReleaseDC(std::ptr::null_mut(), hdc_screen);
     }
 }
 
@@ -228,11 +288,11 @@ mod platform {
         Some(Overlay {})
     }
 
-    pub(crate) fn refresh(_overlay: &Overlay, _opacity: f32) {}
-
-    pub(crate) fn hide(_overlay: &Overlay) {}
+    pub(crate) fn refresh(_overlay: &mut Overlay, _opacity: f32) {}
 }
 
+#[cfg(windows)]
+pub(super) use platform::Window;
 #[cfg(all(test, windows))]
 pub(crate) use platform::CLASS;
-pub(super) use platform::{hide, refresh, show};
+pub(super) use platform::{refresh, show};

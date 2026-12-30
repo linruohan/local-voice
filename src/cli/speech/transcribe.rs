@@ -10,20 +10,35 @@ use local_voice::pipeline::{Engine, EngineOptions};
 
 use super::super::{load_dictionary, load_settings};
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn transcribe(
-    store: &Store,
-    lib_dir: Option<&Path>,
-    wav: &Path,
-    language: &str,
-    asr_model: &str,
-    json: bool,
-    use_vad: bool,
-    no_dict: bool,
-    voiceprint: Option<&Path>,
-    strictness: &str,
-    threads: i32,
-) -> Result<()> {
+/// Everything one file transcription run needs.
+pub(crate) struct TranscribeArgs<'a> {
+    pub(crate) store: &'a Store,
+    pub(crate) lib_dir: Option<&'a Path>,
+    pub(crate) wav: &'a Path,
+    pub(crate) language: &'a str,
+    pub(crate) asr_model: &'a str,
+    pub(crate) json: bool,
+    pub(crate) use_vad: bool,
+    pub(crate) no_dict: bool,
+    pub(crate) voiceprint: Option<&'a Path>,
+    pub(crate) strictness: &'a str,
+    pub(crate) threads: i32,
+}
+
+pub(crate) fn transcribe(args: TranscribeArgs<'_>) -> Result<()> {
+    let TranscribeArgs {
+        store,
+        lib_dir,
+        wav,
+        language,
+        asr_model,
+        json,
+        use_vad,
+        no_dict,
+        voiceprint,
+        strictness,
+        threads,
+    } = args;
     let limits = thresholds(strictness)?;
     let print = match voiceprint {
         Some(path) => Some(Voiceprint::load(path)?),

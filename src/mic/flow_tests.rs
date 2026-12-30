@@ -21,9 +21,9 @@ use std::time::Duration;
 
 use crate::audio::TARGET_RATE;
 
-use super::engine::{load_engine, load_streaming};
+use super::engine::{load_engine, load_streaming, LoadedParts};
 use super::preview::{PreviewBus, PreviewMsg, PreviewTx};
-use super::recognize::{recognition_worker, RecogMsg};
+use super::recognize::{recognition_worker, RecogContext, RecogMsg};
 use super::{Event, SessionConfig, SharedEmit};
 
 /// The app's data directory (models + test recordings), or `None` when the
@@ -112,8 +112,7 @@ fn start(long_dictation: bool) -> Option<(Harness, Vec<f32>)> {
         let _ = tx.send(event);
     })));
     let streaming = load_streaming(&config, &emit).expect("X-ASR streaming model");
-    let (parts, _vad, _vp, _ver, _model) =
-        load_engine(&config, false, true).expect("SenseVoice model");
+    let LoadedParts { parts, .. } = load_engine(&config, false, true).expect("SenseVoice model");
     let dictionary = Arc::new(RwLock::new(Default::default()));
     let context_terms = Arc::new(RwLock::new(Vec::new()));
     let polish = Arc::new(RwLock::new(Default::default()));
@@ -124,19 +123,21 @@ fn start(long_dictation: bool) -> Option<(Harness, Vec<f32>)> {
         .name("local-voice-flow-test".to_string())
         .spawn(move || {
             recognition_worker(
-                parts,
-                Some(streaming),
-                dictionary,
-                context_terms,
+                RecogContext {
+                    parts,
+                    streaming: Some(streaming),
+                    dictionary,
+                    context_terms,
+                    voiceprint: None,
+                    emit,
+                    result_gen,
+                    live_preview: true,
+                    long_dictation,
+                    pause_precompute: false,
+                },
                 polish,
-                true,
-                long_dictation,
-                false,
-                None,
-                emit,
                 seg_rx,
                 partial_rx,
-                result_gen,
             )
         })
         .expect("spawn recognition worker");

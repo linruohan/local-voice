@@ -14,9 +14,10 @@ impl Dictionary {
             return LearnOutcome::default();
         }
 
-        // The LCS table is O(n*m); with the 4000-character UI history an
-        // unrestricted diff would allocate tens of MB per edit, so cap the
-        // compared text. Unaligned tails simply produce fewer learnable
+        // With the 4000-character UI history an unrestricted diff would walk
+        // a huge table per edit, so cap the compared text; `diff_changes`
+        // then keeps its LCS rows as one bit per column (O(n*m/64), ~180 KB
+        // at this cap). Unaligned tails simply produce fewer learnable
         // changes after the is_learnable filter.
         let heard = tail_chars(heard, LEARN_MAX_CHARS);
         let corrected = tail_chars(corrected, LEARN_MAX_CHARS);

@@ -29,15 +29,17 @@ fn xasr_streams_sample_when_models_are_installed() {
         return;
     }
     let sherpa = Sherpa::shared(&dir).expect("sherpa runtime");
-    let recognizer = OnlineRecognizer::new(
-        &sherpa,
-        &store.require(crate::models::Role::StreamEncoder).unwrap(),
-        &store.require(crate::models::Role::StreamDecoder).unwrap(),
-        &store.require(crate::models::Role::StreamJoiner).unwrap(),
-        &store.require(crate::models::Role::StreamTokens).unwrap(),
-        2,
-    )
-    .expect("x-asr recognizer");
+    let encoder = store.require(crate::models::Role::StreamEncoder).unwrap();
+    let decoder = store.require(crate::models::Role::StreamDecoder).unwrap();
+    let joiner = store.require(crate::models::Role::StreamJoiner).unwrap();
+    let tokens = store.require(crate::models::Role::StreamTokens).unwrap();
+    let model = crate::abi::OnlineModel {
+        encoder: &encoder,
+        decoder: &decoder,
+        joiner: &joiner,
+        tokens: &tokens,
+    };
+    let recognizer = OnlineRecognizer::new(&sherpa, &model, 2).expect("x-asr recognizer");
     let stream = recognizer.create_stream().expect("x-asr stream");
     let clip = crate::audio::read_wav(&sample).expect("sample wav");
     let samples = crate::audio::to_target_rate(clip);
@@ -83,17 +85,18 @@ fn xasr_hotword_stream_decodes_sample_when_bpe_is_installed() {
         .expect("bpe vocab")
         .expect("bpe vocab path");
     let sherpa = Sherpa::shared(&dir).expect("sherpa runtime");
-    let recognizer = OnlineRecognizer::with_hotwords(
-        &sherpa,
-        &store.require(crate::models::Role::StreamEncoder).unwrap(),
-        &store.require(crate::models::Role::StreamDecoder).unwrap(),
-        &store.require(crate::models::Role::StreamJoiner).unwrap(),
-        &store.require(crate::models::Role::StreamTokens).unwrap(),
-        2,
-        Some(&vocab),
-        1.5,
-    )
-    .expect("x-asr hotword recognizer");
+    let encoder = store.require(crate::models::Role::StreamEncoder).unwrap();
+    let decoder = store.require(crate::models::Role::StreamDecoder).unwrap();
+    let joiner = store.require(crate::models::Role::StreamJoiner).unwrap();
+    let tokens = store.require(crate::models::Role::StreamTokens).unwrap();
+    let model = crate::abi::OnlineModel {
+        encoder: &encoder,
+        decoder: &decoder,
+        joiner: &joiner,
+        tokens: &tokens,
+    };
+    let recognizer = OnlineRecognizer::with_hotwords(&sherpa, &model, 2, Some(&vocab), 1.5)
+        .expect("x-asr hotword recognizer");
     let stream = recognizer
         .create_stream_with_hotwords(&crate::letters::hotwords(&[]))
         .expect("x-asr hotword stream");

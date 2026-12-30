@@ -1,5 +1,7 @@
 //! Exact text replacements, kept apart from dictionary learning.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -45,7 +47,7 @@ impl LiteralBook {
             .iter()
             .map(|rule| (rule.from.clone(), rule.to.clone()))
             .collect();
-        pairs.sort_by(|left, right| right.0.len().cmp(&left.0.len()));
+        pairs.sort_by_key(|pair| std::cmp::Reverse(pair.0.len()));
         pairs
     }
 
@@ -76,32 +78,79 @@ impl LiteralBook {
     }
 }
 
+thread_local! {
+    /// Last rule set seen on this thread, with its sources ordered longest
+    /// first and grouped by first character. Polish runs on every partial and
+    /// final, so the ordering and the first-character lookup are built once
+    /// per rule set instead of once per call.
+    static INDEX: RefCell<Option<LiteralIndex>> = const { RefCell::new(None) };
+}
+
+struct LiteralIndex {
+    rules: Vec<(String, String)>,
+    /// Indices into `rules`, longest source first, grouped by first character.
+    starts: HashMap<char, Vec<usize>>,
+}
+
+impl LiteralIndex {
+    fn new(rules: &[(String, String)]) -> Self {
+        let mut order: Vec<usize> = (0..rules.len())
+            .filter(|&index| !rules[index].0.is_empty())
+            .collect();
+        order.sort_by_key(|&index| std::cmp::Reverse(rules[index].0.len()));
+        let mut starts: HashMap<char, Vec<usize>> = HashMap::new();
+        for index in order {
+            let first = rules[index].0.chars().next().unwrap();
+            starts.entry(first).or_default().push(index);
+        }
+        Self {
+            rules: rules.to_vec(),
+            starts,
+        }
+    }
+
+    fn apply(&self, text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text;
+        while !rest.is_empty() {
+            let ch = rest.chars().next().unwrap();
+            let matched = self.starts.get(&ch).and_then(|candidates| {
+                candidates.iter().find_map(|&index| {
+                    let (from, to) = &self.rules[index];
+                    rest.starts_with(from.as_str()).then_some((from, to))
+                })
+            });
+            if let Some((from, to)) = matched {
+                out.push_str(to);
+                rest = &rest[from.len()..];
+            } else {
+                out.push(ch);
+                rest = &rest[ch.len_utf8()..];
+            }
+        }
+        out
+    }
+}
+
 /// Replace the longest matching source first and keep every typed space.
 pub fn apply(text: &str, rules: &[(String, String)]) -> String {
     if text.is_empty() || rules.is_empty() {
         return text.to_string();
     }
-    let mut ordered: Vec<&(String, String)> =
-        rules.iter().filter(|(from, _)| !from.is_empty()).collect();
-    if ordered
-        .windows(2)
-        .any(|pair| pair[0].0.len() < pair[1].0.len())
-    {
-        ordered.sort_by(|left, right| right.0.len().cmp(&left.0.len()));
-    }
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while !rest.is_empty() {
-        if let Some((from, to)) = ordered.iter().find(|(from, _)| rest.starts_with(from)) {
-            out.push_str(to);
-            rest = &rest[from.len()..];
-        } else {
-            let ch = rest.chars().next().unwrap();
-            out.push(ch);
-            rest = &rest[ch.len_utf8()..];
+    INDEX.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let stale = match slot.as_ref() {
+            Some(index) => index.rules != rules,
+            None => true,
+        };
+        if stale {
+            *slot = Some(LiteralIndex::new(rules));
         }
-    }
-    out
+        match slot.as_ref() {
+            Some(index) => index.apply(text),
+            None => text.to_string(),
+        }
+    })
 }
 
 #[cfg(test)]

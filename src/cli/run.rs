@@ -42,19 +42,19 @@ pub(super) fn run() -> Result<()> {
                 settings.engine.use_vad
             };
             let asr_model = asr_model.unwrap_or_else(|| settings.engine.asr_model.clone());
-            speech::transcribe(
-                &store,
-                cli.lib_dir.as_deref(),
-                &wav,
-                &language,
-                &asr_model,
+            speech::transcribe(speech::TranscribeArgs {
+                store: &store,
+                lib_dir: cli.lib_dir.as_deref(),
+                wav: &wav,
+                language: &language,
+                asr_model: &asr_model,
                 json,
                 use_vad,
                 no_dict,
-                voiceprint.as_deref(),
-                &strictness,
-                threads.unwrap_or(settings.engine.threads.max(1)),
-            )
+                voiceprint: voiceprint.as_deref(),
+                strictness: &strictness,
+                threads: threads.unwrap_or(settings.engine.threads.max(1)),
+            })
         }
         Command::Enroll {
             out,
@@ -84,20 +84,20 @@ pub(super) fn run() -> Result<()> {
                 bail!("voiceprint gate is on, but no voiceprint file is configured");
             }
             let device = device.or_else(|| settings.device_name());
-            speech::mic_mode(
-                &store,
-                cli.lib_dir.as_deref(),
+            speech::mic_mode(speech::MicArgs {
+                store: &store,
+                lib_dir: cli.lib_dir.as_deref(),
                 device,
-                &language,
+                language: &language,
                 voiceprint,
-                &strictness,
-                threads.unwrap_or(settings.engine.threads.max(1)),
+                strictness: &strictness,
+                threads: threads.unwrap_or(settings.engine.threads.max(1)),
                 hold_key,
-                &trigger,
-                settings.engine.use_vad,
-                settings.engine.live_preview,
-                settings.engine.idle_unload_seconds,
-            )
+                trigger: &trigger,
+                use_vad: settings.engine.use_vad,
+                live_preview: settings.engine.live_preview,
+                idle_unload_seconds: settings.engine.idle_unload_seconds,
+            })
         }
         Command::Chunk { wav } => eval::chunk_report(&wav),
         Command::Eval {

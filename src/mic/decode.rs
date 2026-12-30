@@ -1,4 +1,3 @@
-use std::sync::atomic::AtomicU64;
 use std::sync::mpsc::TryRecvError;
 
 use crate::abi::{OnlineRecognizer, OnlineStream};
@@ -6,30 +5,33 @@ use crate::audio::TARGET_RATE;
 use crate::rewrite::PolishOptions;
 
 use super::preview::{PreviewMsg, PreviewRx};
-use super::recognize::clear_partial;
-use super::stream::{open_stream, StreamDecode};
+use super::recognize::{clear_partial, RecogContext, RecogState};
+use super::stream::session_hotwords;
 use super::voicegate::preview_raw_changed;
 use super::{
     emit_event, finish_text, polish_text, results_are_live, Event, SharedContext, SharedDictionary,
-    SharedEmit,
 };
 
 /// Feed the live X-ASR stream with draft audio and publish its text as a
 /// preview. The streaming model is a draft only: the final text is
 /// recognized again with SenseVoice from the same audio.
 pub(in crate::mic) fn drain_streaming_preview(
-    partial_rx: &PreviewRx,
-    stream: &mut Option<OnlineStream>,
-    recognizer: Option<&OnlineRecognizer>,
-    dictionary: &SharedDictionary,
-    context_terms: &SharedContext,
+    ctx: &RecogContext,
     polish: &PolishOptions,
-    live_preview: bool,
-    emit: &SharedEmit,
-    partial_shown: &mut bool,
-    decode: &mut StreamDecode,
-    result_gen: &AtomicU64,
+    state: &mut RecogState,
+    partial_rx: &PreviewRx,
 ) -> bool {
+    let RecogState {
+        stream,
+        decode,
+        partial_shown,
+    } = state;
+    let dictionary = &ctx.dictionary;
+    let context_terms = &ctx.context_terms;
+    let recognizer = ctx.streaming.as_ref();
+    let live_preview = ctx.live_preview;
+    let emit = &ctx.emit;
+    let result_gen = &ctx.result_gen;
     let mut fed = false;
     let dropped = partial_rx.take_dropped();
     if dropped > 0 {
@@ -134,13 +136,12 @@ pub(in crate::mic) fn reopen_stream(
         *stream = None;
         return;
     };
-    match open_stream(
-        recognizer,
-        dictionary,
-        context_terms,
-        extra,
-        letter_hotwords,
-    ) {
+    // Always start a fresh stream: sherpa-onnx's reset keeps the tail of the
+    // last result as decoder context and keeps the encoder states, so it is
+    // not equivalent to a new stream between sentences. Only the hotwords are
+    // reused, already joined and cached.
+    let joined = session_hotwords(dictionary, context_terms, extra, letter_hotwords);
+    match recognizer.create_stream_with_joined_hotwords(&joined) {
         Ok(next) => *stream = Some(next),
         Err(_) => {
             if let Some(current) = stream.as_ref() {

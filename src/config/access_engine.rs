@@ -44,6 +44,16 @@ impl Settings {
             && !self.models.disabled_models.iter().any(|id| id == "x-asr")
     }
 
+    /// X-ASR only draws live drafts, long-dictation sentence splits and pause
+    /// precompute. With all three off the session does not load the streaming
+    /// model at all (and does not require its files).
+    pub fn streaming_needed(&self) -> bool {
+        self.streaming()
+            && (self.engine.live_preview
+                || self.keys.long_dictation
+                || self.polish.pause_precompute)
+    }
+
     /// Long dictation uses the same press-to-start, press-to-stop rhythm.
     pub fn toggle_like(&self) -> bool {
         self.keys.trigger_mode == "toggle" || self.keys.long_dictation

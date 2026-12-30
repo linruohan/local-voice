@@ -37,32 +37,58 @@ pub(in crate::mic) fn tail_capture_limit(
     }
 }
 
+pub(super) struct TailArgs<'a> {
+    pub(super) mic: &'a MicInput,
+    pub(super) resampler: &'a mut StreamResampler,
+    pub(super) vad: &'a Vad,
+    pub(super) partial_buffer: &'a mut TrimBuffer,
+    pub(super) session_audio: &'a mut TrimBuffer,
+    pub(super) raw: &'a mut Vec<f32>,
+    pub(super) chunk: &'a mut Vec<f32>,
+    pub(super) use_vad: bool,
+    pub(super) emit: &'a SharedEmit,
+    pub(super) press_id: &'a AtomicU64,
+    pub(super) started_id: u64,
+    pub(super) cancelled: &'a AtomicBool,
+    pub(super) streaming: bool,
+    pub(super) partial_tx: &'a PreviewTx,
+    pub(super) stream_chunks: &'a mut StreamChunker,
+    pub(super) preview_hp: &'a mut HighPass,
+    pub(super) preview_buf: &'a mut Vec<f32>,
+    pub(super) held_for: Duration,
+    pub(super) short_hold_ms: u32,
+    pub(super) tail_grace_ms: u32,
+    pub(super) force_drain: bool,
+    pub(super) already_quiet_ms: u32,
+}
+
 /// Keep reading the microphone briefly after release so the last syllable is
 /// not cut off; silence ends the wait early, audio extends it a little.
-pub(super) fn collect_tail(
-    mic: &MicInput,
-    resampler: &mut StreamResampler,
-    vad: &Vad,
-    partial_buffer: &mut TrimBuffer,
-    session_audio: &mut TrimBuffer,
-    raw: &mut Vec<f32>,
-    chunk: &mut Vec<f32>,
-    use_vad: bool,
-    emit: &SharedEmit,
-    press_id: &AtomicU64,
-    started_id: u64,
-    cancelled: &AtomicBool,
-    streaming: bool,
-    partial_tx: &PreviewTx,
-    stream_chunks: &mut StreamChunker,
-    preview_hp: &mut HighPass,
-    preview_buf: &mut Vec<f32>,
-    held_for: Duration,
-    short_hold_ms: u32,
-    tail_grace_ms: u32,
-    force_drain: bool,
-    already_quiet_ms: u32,
-) {
+pub(super) fn collect_tail(args: TailArgs<'_>) {
+    let TailArgs {
+        mic,
+        resampler,
+        vad,
+        partial_buffer,
+        session_audio,
+        raw,
+        chunk,
+        use_vad,
+        emit,
+        press_id,
+        started_id,
+        cancelled,
+        streaming,
+        partial_tx,
+        stream_chunks,
+        preview_hp,
+        preview_buf,
+        held_for,
+        short_hold_ms,
+        tail_grace_ms,
+        force_drain,
+        already_quiet_ms,
+    } = args;
     let short_hold = if short_hold_ms == 0 {
         SHORT_HOLD
     } else {
@@ -121,7 +147,7 @@ pub(super) fn collect_tail(
         };
         partial_buffer.push(chunk);
         session_audio.push(chunk);
-        if streaming && !chunk.is_empty() {
+        if streaming {
             send_filtered_stream_audio(partial_tx, stream_chunks, preview_hp, chunk, preview_buf);
         }
         if active {

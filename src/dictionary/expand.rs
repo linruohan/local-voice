@@ -1,18 +1,32 @@
 use super::boundary::is_learn_boundary;
 use super::rules::has_meaning_marker;
 
+/// One replaced span of the diff (`heard` → `corrected`) with the whole
+/// character sequences it sits in, so it can be grown into a word pair.
+pub(in crate::dictionary) struct LearnSpan<'a> {
+    pub(in crate::dictionary) heard: &'a [char],
+    pub(in crate::dictionary) corrected: &'a [char],
+    pub(in crate::dictionary) heard_start: usize,
+    pub(in crate::dictionary) heard_end: usize,
+    pub(in crate::dictionary) corr_start: usize,
+    pub(in crate::dictionary) corr_end: usize,
+    pub(in crate::dictionary) from: &'a str,
+    pub(in crate::dictionary) to: &'a str,
+}
+
 /// Grow a one- or two-character Han edit with matching content characters so
 /// `剑` → `健` inside `三剑客` is learned as `剑客` → `健客`.
-pub(in crate::dictionary) fn expand_learn_pair(
-    heard: &[char],
-    corrected: &[char],
-    heard_start: usize,
-    heard_end: usize,
-    corr_start: usize,
-    corr_end: usize,
-    from: &str,
-    to: &str,
-) -> (String, String) {
+pub(in crate::dictionary) fn expand_learn_pair(span: &LearnSpan<'_>) -> (String, String) {
+    let LearnSpan {
+        heard,
+        corrected,
+        heard_start,
+        heard_end,
+        corr_start,
+        corr_end,
+        from,
+        to,
+    } = *span;
     let from_len = from.chars().count();
     let to_len = to.chars().count();
     if from_len == 0

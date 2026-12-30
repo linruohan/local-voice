@@ -14,24 +14,17 @@ use crate::rewrite::PolishOptions;
 
 use super::handle::{discard_preview_until_reset, handle_message};
 use super::preview::{PreviewBus, PreviewMsg, PreviewRx};
-use super::recognize::RecogMsg;
-use super::stream::StreamDecode;
-use super::{Event, SharedContext, SharedDictionary, SharedEmit};
+use super::recognize::{RecogContext, RecogMsg, RecogState};
+use super::{Event, SharedEmit};
 
 /// A recognition worker's state without any models: every path that does
 /// not reach the SenseVoice recognizer can be driven directly.
 struct Flow {
-    parts: RecognitionParts,
-    dictionary: SharedDictionary,
-    context_terms: SharedContext,
+    ctx: RecogContext,
+    state: RecogState,
     polish: PolishOptions,
-    emit: SharedEmit,
     events: Arc<Mutex<Vec<Event>>>,
-    partial_shown: bool,
     partial_rx: PreviewRx,
-    stream: Option<crate::abi::OnlineStream>,
-    decode: StreamDecode,
-    result_gen: AtomicU64,
 }
 
 impl Flow {
@@ -45,55 +38,39 @@ impl Flow {
         })));
         let (partial_tx, partial_rx) = PreviewBus::pair();
         drop(partial_tx);
-        let mut decode = StreamDecode::new(long_dictation, false);
-        decode.gen = 1;
+        let mut state = RecogState::new(None, long_dictation, false);
+        state.decode.gen = 1;
         Self {
-            parts: RecognitionParts {
-                recognizer: None,
-                extractor: None,
-                clean: true,
+            ctx: RecogContext {
+                parts: RecognitionParts {
+                    recognizer: None,
+                    extractor: None,
+                    clean: true,
+                },
+                streaming: None,
+                dictionary: Arc::new(RwLock::new(Dictionary::default())),
+                context_terms: Arc::new(RwLock::new(Vec::new())),
+                voiceprint: None,
+                emit,
+                result_gen: Arc::new(AtomicU64::new(1)),
+                live_preview: false,
+                long_dictation,
+                pause_precompute: false,
             },
-            dictionary: Arc::new(RwLock::new(Dictionary::default())),
-            context_terms: Arc::new(RwLock::new(Vec::new())),
+            state,
             polish: PolishOptions::default(),
-            emit,
             events,
-            partial_shown: false,
             partial_rx,
-            stream: None,
-            decode,
-            result_gen: AtomicU64::new(1),
         }
     }
 
     fn send(&mut self, message: RecogMsg) -> bool {
-        let Self {
-            parts,
-            dictionary,
-            context_terms,
-            polish,
-            emit,
-            partial_shown,
-            partial_rx,
-            stream,
-            decode,
-            result_gen,
-            ..
-        } = self;
         handle_message(
             message,
-            parts,
-            dictionary,
-            context_terms,
-            polish,
-            None,
-            emit,
-            partial_shown,
-            partial_rx,
-            stream,
-            None,
-            decode,
-            result_gen,
+            &self.ctx,
+            &self.polish,
+            &mut self.state,
+            &self.partial_rx,
         )
     }
 
@@ -140,13 +117,13 @@ fn finish_message() -> (RecogMsg, std::sync::mpsc::Receiver<()>) {
 #[test]
 fn long_dictation_keeps_text_across_resets_and_releases_one_final() {
     let mut flow = Flow::new(true);
-    flow.decode.committed_final = "今天天气不错。".to_string();
+    flow.state.decode.committed_final = "今天天气不错。".to_string();
     // Between two segments the streaming draft state resets; the long
     // dictation text collected so far has to survive it.
-    flow.decode.reset_utterance();
-    assert!(flow.decode.long.enabled);
-    assert_eq!(flow.decode.committed_final, "今天天气不错。");
-    crate::long::append_segment(&mut flow.decode.committed_final, "我们下午3点开会。");
+    flow.state.decode.reset_utterance();
+    assert!(flow.state.decode.long.enabled);
+    assert_eq!(flow.state.decode.committed_final, "今天天气不错。");
+    crate::long::append_segment(&mut flow.state.decode.committed_final, "我们下午3点开会。");
 
     let (message, done_rx) = finish_message();
     assert!(flow.send(message));
@@ -155,8 +132,8 @@ fn long_dictation_keeps_text_across_resets_and_releases_one_final() {
         flow.finals(),
         vec!["今天天气不错。我们下午3点开会。".to_string()]
     );
-    assert!(flow.decode.committed_final.is_empty());
-    assert!(flow.decode.long.enabled, "long dictation stays on");
+    assert!(flow.state.decode.committed_final.is_empty());
+    assert!(flow.state.decode.long.enabled, "long dictation stays on");
 }
 
 #[test]
@@ -171,15 +148,15 @@ fn finish_without_fallback_outside_long_dictation_emits_nothing() {
 #[test]
 fn begin_and_discard_drop_the_long_dictation_text() {
     let mut flow = Flow::new(true);
-    flow.decode.committed_final = "旧话".to_string();
+    flow.state.decode.committed_final = "旧话".to_string();
     assert!(flow.send(RecogMsg::Begin { gen: 1 }));
-    assert!(flow.decode.committed_final.is_empty());
+    assert!(flow.state.decode.committed_final.is_empty());
 
-    flow.decode.committed_final = "旧话".to_string();
+    flow.state.decode.committed_final = "旧话".to_string();
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     assert!(flow.send(RecogMsg::Discard { done: done_tx }));
     assert!(done_rx.try_recv().is_ok());
-    assert!(flow.decode.committed_final.is_empty());
+    assert!(flow.state.decode.committed_final.is_empty());
     assert!(flow.finals().is_empty(), "{:?}", flow.events());
 }
 
@@ -195,7 +172,7 @@ fn short_segments_are_ignored_without_touching_the_recognizer() {
 }
 
 #[test]
-fn a_segment_without_sensevoice_reports_the_error_and_stops_the_worker() {
+fn a_segment_without_a_final_model_reports_the_error_and_stops_the_worker() {
     let mut flow = Flow::new(false);
     let samples = vec![0.05f32; TARGET_RATE as usize];
     assert!(!flow.send(RecogMsg::Segment {
@@ -204,7 +181,7 @@ fn a_segment_without_sensevoice_reports_the_error_and_stops_the_worker() {
     }));
     let errors = flow.errors();
     assert_eq!(errors.len(), 1, "{:?}", flow.events());
-    assert!(errors[0].contains("SenseVoice"), "{errors:?}");
+    assert!(errors[0].contains("ASR model"), "{errors:?}");
     assert!(flow.finals().is_empty());
 }
 

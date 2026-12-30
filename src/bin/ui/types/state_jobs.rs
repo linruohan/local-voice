@@ -6,6 +6,11 @@ use local_voice::models::Store;
 
 use super::super::{BackgroundJob, CaptureTarget, EnrollMsg};
 
+/// Per-file verification results (`(file name, ok)`), or an error text.
+pub(crate) type VerifyResult = Result<Vec<(String, bool)>, String>;
+/// Channel the background model verification reports on.
+pub(crate) type VerifyRx = Receiver<VerifyResult>;
+
 pub(crate) struct ModelJobs {
     pub(crate) store: Store,
     pub(crate) lib_dir: Option<PathBuf>,
@@ -20,7 +25,7 @@ pub(crate) struct ModelJobs {
     pub(crate) pending_deletes: Vec<String>,
     pub(crate) import_rx: Option<Receiver<Result<Vec<String>, String>>>,
     pub(crate) import_dir: String,
-    pub(crate) verify_rx: Option<Receiver<Result<Vec<(String, bool)>, String>>>,
+    pub(crate) verify_rx: Option<VerifyRx>,
     pub(crate) auto_verified: bool,
     pub(crate) enroll_slot: Option<usize>,
     pub(crate) capture_target: CaptureTarget,

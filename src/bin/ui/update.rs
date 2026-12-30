@@ -55,7 +55,7 @@ impl VoiceApp {
 
         if self.runtime.show_indicator {
             let opacity = indicator::pulse_opacity(self.settings.recording_indicator_opacity());
-            if let Some(overlay) = &self.runtime.indicator {
+            if let Some(overlay) = &mut self.runtime.indicator {
                 overlay.refresh(opacity);
             } else {
                 self.runtime.indicator = indicator::Overlay::show(opacity);

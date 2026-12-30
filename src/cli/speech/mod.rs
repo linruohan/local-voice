@@ -6,5 +6,5 @@ mod mic_listen;
 mod transcribe;
 
 pub(crate) use enroll::enroll;
-pub(crate) use mic::mic_mode;
-pub(crate) use transcribe::transcribe;
+pub(crate) use mic::{mic_mode, MicArgs};
+pub(crate) use transcribe::{transcribe, TranscribeArgs};

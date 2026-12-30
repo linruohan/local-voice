@@ -2,7 +2,7 @@ use std::cell::RefCell;
 
 use anyhow::Result;
 
-use crate::abi::{OnlineRecognizer, OnlineStream};
+use crate::abi::{join_hotwords, OnlineRecognizer, OnlineStream};
 
 use crate::mic::{read_dictionary, SharedContext, SharedDictionary};
 
@@ -11,19 +11,24 @@ struct HotwordCache {
     context: Vec<String>,
     extra: Vec<String>,
     letter_hotwords: bool,
-    words: Vec<String>,
+    /// The words in the `word/word` form the stream creator takes.
+    joined: String,
 }
 
 thread_local! {
     static HOTWORD_CACHE: RefCell<Option<HotwordCache>> = const { RefCell::new(None) };
 }
 
+/// Hotwords for a streaming draft, already joined in the form sherpa-onnx's
+/// stream creator expects. Cached per thread (the recognition thread) so
+/// reopening the stream between sentences neither rebuilds the list nor
+/// re-joins it.
 pub(in crate::mic) fn session_hotwords(
     dictionary: &SharedDictionary,
     context: &SharedContext,
     extra: &[String],
     letter_hotwords: bool,
-) -> Vec<String> {
+) -> String {
     let dictionary = read_dictionary(dictionary);
     let stamp = dictionary.polish_stamp();
     let context_words = context
@@ -37,18 +42,19 @@ pub(in crate::mic) fn session_hotwords(
                 && cache.extra == extra
                 && cache.letter_hotwords == letter_hotwords
             {
-                return cache.words.clone();
+                return cache.joined.clone();
             }
         }
         let words = build_session_hotwords(&dictionary, &context_words, extra, letter_hotwords);
+        let joined = join_hotwords(&words);
         *slot.borrow_mut() = Some(HotwordCache {
             stamp,
             context: context_words,
             extra: extra.to_vec(),
             letter_hotwords,
-            words: words.clone(),
+            joined: joined.clone(),
         });
-        words
+        joined
     })
 }
 
@@ -88,7 +94,7 @@ pub(in crate::mic) fn open_stream(
     extra: &[String],
     letter_hotwords: bool,
 ) -> Result<OnlineStream> {
-    recognizer.create_stream_with_hotwords(&session_hotwords(
+    recognizer.create_stream_with_joined_hotwords(&session_hotwords(
         dictionary,
         context,
         extra,

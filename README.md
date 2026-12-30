@@ -1,6 +1,6 @@
 # local-voice
 
-把 Cindy 客户端里的「本地语音输入」离线识别链路，用 Rust 独立重写了一遍，并把听写链路对齐到 Voxt 的本地识别流程（识别前的声音前级；不接 LLM 整理）。按住说话时 **X-ASR 480ms 流式草稿**边说边刷新，**定稿由离线模型重新识别**：本地模式可选 **sensevoice**（SenseVoice-small int8，默认）或 **qwen3-0.6b**（Qwen3-ASR 0.6B int8）；所选模型被关闭或文件不可用时自动回退到另一个。非流式不加载 X-ASR，只用定稿模型预览。可选 silero VAD 断句和 3D-Speaker 声纹门控，推理后端是 sherpa-onnx（onnxruntime，CPU）。全部本地运行，不联网、不上传音频。
+把 Cindy 客户端里的「本地语音输入」离线识别链路，用 Rust 独立重写了一遍，并把听写链路对齐到 Voxt 的本地识别流程（识别前的声音前级；不接 LLM 整理）。按住说话时 **X-ASR 480ms 流式草稿**边说边刷新，**定稿由离线模型重新识别**：本地模式可选 **sensevoice**（SenseVoice-small int8，默认）或 **qwen3-0.6b**（Qwen3-ASR 0.6B int8）；所选模型被关闭或文件不可用时自动回退到另一个。非流式不加载 X-ASR，只用定稿模型预览；流式模式下若关掉「显示实时草稿」、也没开长篇听写和「停顿时预整理」，同样不加载 X-ASR。可选 silero VAD 断句和 3D-Speaker 声纹门控，推理后端是 sherpa-onnx（onnxruntime，CPU）。全部本地运行，不联网、不上传音频。
 
 ```
 按住说话（默认）
@@ -24,7 +24,7 @@ WAV / 麦克风 → 重采样到 16 kHz、单声道 → 声音优化（整段一
 - **语言提示**默认「自动」= 主语言：中文界面按 `zh` 发给识别器，说外语时在设置里选对应语言。
 - **热词**：装好 `bpe.model` 后，流式草稿的解码改走 modified beam search，并把术语表、个人词库、候选别名和额外缩写作为本场热词送进当前这条流。热词加分可在识别页调整。若当前是原生 Edit / Rich Edit，还会把光标附近已经出现的词库词、以及「秦海洋老师」这类称呼提前，离光标更近的词排在前面；代码编辑器里再补上词库中的英文术语。每场最多 24 个热词。密码框不会读取。词库还会在识别后做确定性纠偏（详见「个人词库与错词纠偏」）。
 - **确定性后处理**：合并拆开的字母、把口语数字收成阿拉伯数字、按个人词库纠偏、收紧中文标点旁的空格。可额外合并未知的大写拼读。实时草稿若以拆开的字母结尾，会先保持原样，等后面还有字或定稿后再合并，避免 `M A` 还没说完就被收成 `MA`。把 `H T M L` 改成 `HTML` 这类拼读修正不会写进词库。带空格的分隔错法（如 ` 杠 ` → `-`）只在英文字母或数字之间生效。中文定稿若结尾没有标点，会补上句号。
-- **内存**：流式模式会同时加载 X-ASR 和定稿模型（SenseVoice 约 400 MB；Qwen3-ASR 0.6B 另加约 940 MB）；非流式只加载定稿模型（SenseVoice 约 230 MB，Qwen3-ASR 约 940 MB）。定稿模型可选 `sensevoice` 或 `qwen3-0.6b`，关闭或缺失时自动回退到另一个。
+- **内存**：流式模式会同时加载 X-ASR 和定稿模型（SenseVoice 约 400 MB；Qwen3-ASR 0.6B 另加约 940 MB）；非流式（或流式但关掉实时草稿、不用长篇听写和停顿时预整理）只加载定稿模型（SenseVoice 约 230 MB，Qwen3-ASR 约 940 MB）。定稿模型可选 `sensevoice` 或 `qwen3-0.6b`，关闭或缺失时自动回退到另一个。
 
 ## 与 Cindy 实现的对应关系
 
@@ -61,7 +61,7 @@ Cindy 用 Electron utility process 跑推理以避免阻塞 UI。本项目把识
 相关设置项（`settings.json`）：
 
 - `language`：`"auto"`（默认）= 主语言提示 `zh`；`zh` / `en` / `ja` / `ko` / `yue` 直接透传；其它未知值不发提示。
-- `asr_mode`：`streaming`（默认，加载 X-ASR + 定稿模型，X-ASR 只画草稿）/ `offline`（不加载 X-ASR，草稿也由定稿模型预览）。
+- `asr_mode`：`streaming`（默认，加载 X-ASR + 定稿模型，X-ASR 只画草稿）/ `offline`（不加载 X-ASR，草稿也由定稿模型预览）。`streaming` 下若 `live_preview` 关掉且 `long_dictation`、`pause_precompute` 都没开，没有人读草稿，会话也不加载 X-ASR，模型检查不再要求它的文件。
 - `asr_model`：定稿模型，`"sensevoice"`（默认）或 `"qwen3-0.6b"`。
 - `disabled_models`：关闭的模型 id（`sensevoice` / `qwen3-0.6b` / `x-asr`）；被关闭或缺失的定稿模型自动回退到另一个。
 - `pending_deletes`：录音中确认删除的模型队列，持久化在 settings 中，重启后继续删除。

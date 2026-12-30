@@ -40,16 +40,21 @@ impl VoiceApp {
                 let is_model = |model: AsrModel| {
                     effective == Some(model) && AsrModel::from_id(entry.id) == model
                 };
+                let streaming_mode = self.settings.streaming();
                 let off = if is_final {
                     AsrModel::disabled(entry.id, &self.settings.models.disabled_models)
                 } else {
-                    !self.settings.streaming()
+                    !streaming_mode
                 };
                 let selected = if is_final {
                     is_model(AsrModel::from_id(entry.id))
                 } else {
-                    self.settings.streaming()
+                    streaming_mode
                 };
+                // X-ASR only loads when something reads drafts (live preview,
+                // long dictation, pause precompute); the card must not claim
+                // it is in use otherwise.
+                let draft_idle = !is_final && selected && !self.settings.streaming_needed();
                 let fallback_used = is_final
                     && selected
                     && AsrModel::from_id(&self.settings.engine.asr_model) != AsrModel::from_id(entry.id);
@@ -58,11 +63,14 @@ impl VoiceApp {
                         ui.text(entry.label);
                         ui.text(human_bytes(entry.bytes())).muted();
                         ui.spacer();
-                        if selected {
+                        if selected && !draft_idle {
                             ui.badge("当前使用").success();
                             if fallback_used {
                                 ui.badge("自动回退");
                             }
+                        }
+                        if draft_idle {
+                            ui.badge("未加载");
                         }
                         if off {
                             ui.badge("已关闭");
@@ -129,10 +137,10 @@ impl VoiceApp {
                             }
                             self.apply_model_choice(format!(
                                 "{}，正在重新加载模型",
-                                if selected {
-                                    "已停用 X-ASR 流式草稿"
-                                } else {
+                                if off {
                                     "已启用 X-ASR 流式草稿"
+                                } else {
+                                    "已停用 X-ASR 流式草稿"
                                 }
                             ));
                         }

@@ -2,6 +2,15 @@ use std::sync::Arc;
 
 use super::{hotword_live, unix_secs, Dictionary};
 
+/// The hotword list with the dictionary version and calendar day it was
+/// built for; either changing rebuilds it.
+#[derive(Debug, Clone)]
+pub(super) struct HotwordCache {
+    version: u64,
+    day: u64,
+    words: Arc<Vec<String>>,
+}
+
 impl Dictionary {
     /// Canonical terms plus candidate aliases, for hotwords.
     pub fn hotword_terms(&self) -> Vec<String> {
@@ -15,9 +24,9 @@ impl Dictionary {
                 .hotwords
                 .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some((version, cached_day, words)) = read.as_ref() {
-                if *version == self.data_version && *cached_day == day {
-                    return Arc::clone(words);
+            if let Some(cache) = read.as_ref() {
+                if cache.version == self.data_version && cache.day == day {
+                    return Arc::clone(&cache.words);
                 }
             }
         }
@@ -26,7 +35,11 @@ impl Dictionary {
             .hotwords
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *write = Some((self.data_version, day, Arc::clone(&words)));
+        *write = Some(HotwordCache {
+            version: self.data_version,
+            day,
+            words: Arc::clone(&words),
+        });
         words
     }
 

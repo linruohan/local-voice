@@ -2,7 +2,6 @@ use std::path::Path;
 
 use local_voice::config::{settings_path, Settings};
 use local_voice::dictionary::Dictionary;
-use local_voice::models::{asset, Role};
 
 pub(crate) fn load_settings(home: &Path) -> Settings {
     let (settings, problem) = Settings::load_reporting(&settings_path(home));
@@ -53,9 +52,4 @@ pub(crate) fn human_bytes(bytes: u64) -> String {
     } else {
         format!("{value:.1} {}", UNITS[unit])
     }
-}
-
-#[allow(dead_code)]
-pub(crate) fn describe_asset(role: Role) -> String {
-    asset(role).file.to_string()
 }

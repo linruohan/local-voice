@@ -2,7 +2,7 @@
 
 pub(super) struct Overlay {
     #[cfg(windows)]
-    hwnd: windows_sys::Win32::Foundation::HWND,
+    window: overlay::Window,
 }
 
 impl Overlay {
@@ -10,14 +10,8 @@ impl Overlay {
         overlay::show(opacity)
     }
 
-    pub(super) fn refresh(&self, opacity: f32) {
+    pub(super) fn refresh(&mut self, opacity: f32) {
         overlay::refresh(self, opacity);
-    }
-}
-
-impl Drop for Overlay {
-    fn drop(&mut self) {
-        overlay::hide(self);
     }
 }
 

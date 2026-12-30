@@ -5,7 +5,7 @@ use super::{is_separator_term, Entry};
 
 /// Pre-expanded correction pairs, rebuilt only when the dictionary content
 /// changes, so the recognition path stops re-collecting, cloning and sorting
-/// all variants on every partial (every ~450 ms while speaking).
+/// all variants on every preview and final polish.
 #[derive(Debug)]
 pub(in crate::dictionary) struct CompiledCorrections {
     pub(in crate::dictionary) data_version: u64,

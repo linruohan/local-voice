@@ -5,14 +5,14 @@ use std::thread::JoinHandle;
 
 use anyhow::{Context, Result};
 
-use crate::abi::{OnlineRecognizer, Vad};
+use crate::abi::{OnlineModel, OnlineRecognizer, Vad};
 use crate::capture::MicInput;
 use crate::gate::Voiceprint;
 use crate::models::{AsrModel, Store};
 use crate::pipeline::{Engine, EngineOptions, RecognitionParts};
 
 use super::preview::{PreviewBus, PreviewTx};
-use super::recognize::{recognition_worker, RecogMsg};
+use super::recognize::{recognition_worker, RecogContext, RecogMsg};
 use super::{emit_event, Event, SessionConfig, SharedEmit, SharedPolish};
 
 pub(in crate::mic) struct LoadedEngine {
@@ -42,9 +42,11 @@ pub(in crate::mic) fn spawn_engine(
     result_gen: Arc<AtomicU64>,
 ) -> Result<LoadedEngine> {
     emit_event(emit, Event::Status("正在加载模型…".to_string()));
-    // The streaming model only draws live drafts; SenseVoice always
-    // recognizes the final text, in either mode. Without X-ASR the drafts
-    // fall back to SenseVoice previews.
+    // The streaming model only draws live drafts (and feeds long-dictation
+    // splits / pause precompute); SenseVoice always recognizes the final
+    // text, in either mode. `config.streaming` is already false when nothing
+    // reads drafts, so the model is not loaded at all then. Without X-ASR
+    // the drafts fall back to SenseVoice previews.
     let streaming = if config.streaming {
         let loaded = load_streaming(config, emit);
         if loaded.is_none() {
@@ -58,7 +60,13 @@ pub(in crate::mic) fn spawn_engine(
         None
     };
     let streaming_on = streaming.is_some();
-    let (parts, vad, voiceprint, version, loaded_asr) = load_engine(config, need_speaker, true)?;
+    let LoadedParts {
+        parts,
+        vad,
+        voiceprint,
+        version,
+        asr_model: loaded_asr,
+    } = load_engine(config, need_speaker, true)?;
     let requested = AsrModel::from_id(&config.asr_model);
     if let Some(model) = loaded_asr {
         if model != requested {
@@ -74,31 +82,21 @@ pub(in crate::mic) fn spawn_engine(
     }
     let (seg_tx, seg_rx) = mpsc::channel::<RecogMsg>();
     let (partial_tx, partial_rx) = PreviewBus::pair();
-    let dictionary = Arc::clone(&config.dictionary);
-    let context_terms = Arc::clone(&config.context_terms);
-    let live_preview = config.live_preview;
-    let long_dictation = config.long_dictation;
-    let pause_precompute = config.pause_precompute;
-    let emit_thread = Arc::clone(emit);
+    let recog_ctx = RecogContext {
+        parts,
+        streaming,
+        dictionary: Arc::clone(&config.dictionary),
+        context_terms: Arc::clone(&config.context_terms),
+        voiceprint,
+        emit: Arc::clone(emit),
+        result_gen,
+        live_preview: config.live_preview,
+        long_dictation: config.long_dictation,
+        pause_precompute: config.pause_precompute,
+    };
     let recog = std::thread::Builder::new()
         .name("local-voice-recognize".to_string())
-        .spawn(move || {
-            recognition_worker(
-                parts,
-                streaming,
-                dictionary,
-                context_terms,
-                polish,
-                live_preview,
-                long_dictation,
-                pause_precompute,
-                voiceprint,
-                emit_thread,
-                seg_rx,
-                partial_rx,
-                result_gen,
-            );
-        })
+        .spawn(move || recognition_worker(recog_ctx, polish, seg_rx, partial_rx))
         .context("无法启动识别线程")?;
     emit_event(emit, Event::Ready);
     if let Some(version) = version {
@@ -131,12 +129,15 @@ pub(in crate::mic) fn load_streaming(
         let joiner = store.require(crate::models::Role::StreamJoiner)?;
         let tokens = store.require(crate::models::Role::StreamTokens)?;
         let threads = config.threads.max(1);
+        let model = OnlineModel {
+            encoder: &encoder,
+            decoder: &decoder,
+            joiner: &joiner,
+            tokens: &tokens,
+        };
         match OnlineRecognizer::with_hotwords(
             &sherpa,
-            &encoder,
-            &decoder,
-            &joiner,
-            &tokens,
+            &model,
             threads,
             vocab.as_deref(),
             config.hotword_score,
@@ -147,7 +148,7 @@ pub(in crate::mic) fn load_streaming(
                     emit,
                     Event::Status(format!("热词解码不可用，改用普通流式识别：{error:#}")),
                 );
-                OnlineRecognizer::new(&sherpa, &encoder, &decoder, &joiner, &tokens, threads)
+                OnlineRecognizer::new(&sherpa, &model, threads)
             }
             Err(error) => Err(error),
         }
@@ -164,35 +165,105 @@ pub(in crate::mic) fn load_streaming(
     }
 }
 
-pub(in crate::mic) fn refresh_preroll(mic: &MicInput, preroll: &mut Vec<f32>, preroll_ms: u32) {
-    if mic.take_dropped() > 0 {
-        preroll.clear();
-        return;
-    }
-    let mut chunk = Vec::new();
-    mic.drain_into(&mut chunk);
-    preroll.extend(chunk);
-    trim_preroll(preroll, mic.sample_rate, preroll_ms);
+/// Audio kept from just before the key press so the first syllable is not
+/// lost to the device-open latency. While the engine is warm the worker polls
+/// the microphone every 20 ms; samples that fall out of the window are only
+/// compacted once a full second of dead audio has piled up (like
+/// `TrimBuffer`), and the drain scratch is reused between polls.
+pub(in crate::mic) struct Preroll {
+    samples: Vec<f32>,
+    /// Samples logically dropped from the front but not yet compacted away.
+    dropped: usize,
+    scratch: Vec<f32>,
 }
 
-pub(in crate::mic) fn trim_preroll(preroll: &mut Vec<f32>, sample_rate: u32, preroll_ms: u32) {
-    let keep = (sample_rate as u64 * preroll_ms as u64 / 1_000) as usize;
-    if preroll.len() > keep {
-        preroll.drain(..preroll.len() - keep);
+impl Preroll {
+    /// Compact once at least this much dead prefix has accumulated.
+    const COMPACT_SAMPLES: usize = 16_000;
+
+    pub(in crate::mic) fn new() -> Self {
+        Self {
+            samples: Vec::new(),
+            dropped: 0,
+            scratch: Vec::new(),
+        }
     }
+
+    pub(in crate::mic) fn clear(&mut self) {
+        self.samples.clear();
+        self.dropped = 0;
+    }
+
+    pub(in crate::mic) fn len(&self) -> usize {
+        self.samples.len() - self.dropped
+    }
+
+    pub(in crate::mic) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[cfg(test)]
+    pub(in crate::mic) fn as_slice(&self) -> &[f32] {
+        &self.samples[self.dropped..]
+    }
+
+    /// Drain the microphone into the window, keeping the newest `preroll_ms`.
+    pub(in crate::mic) fn refresh(&mut self, mic: &MicInput, preroll_ms: u32) {
+        if mic.take_dropped() > 0 {
+            self.clear();
+            return;
+        }
+        let keep = (mic.sample_rate as u64 * preroll_ms as u64 / 1_000) as usize;
+        let mut scratch = std::mem::take(&mut self.scratch);
+        mic.drain_into(&mut scratch);
+        self.push(&scratch, keep);
+        self.scratch = scratch;
+    }
+
+    pub(in crate::mic) fn push(&mut self, chunk: &[f32], keep: usize) {
+        if chunk.is_empty() {
+            return;
+        }
+        self.samples.extend_from_slice(chunk);
+        let logical = self.samples.len() - self.dropped;
+        if logical > keep {
+            self.dropped += logical - keep;
+            if self.dropped >= Self::COMPACT_SAMPLES {
+                self.samples.drain(..self.dropped);
+                self.dropped = 0;
+            }
+        }
+    }
+
+    /// Hand the window back to the microphone so the next capture reads it
+    /// before the ring.
+    pub(in crate::mic) fn unread_to(&mut self, mic: &MicInput) {
+        if self.is_empty() {
+            return;
+        }
+        if self.dropped > 0 {
+            self.samples.drain(..self.dropped);
+            self.dropped = 0;
+        }
+        mic.unread(&mut self.samples);
+    }
+}
+
+/// What `load_engine` brings up: the recognition side, the VAD, the
+/// voiceprint and the runtime details the caller reports on.
+pub(in crate::mic) struct LoadedParts {
+    pub(in crate::mic) parts: RecognitionParts,
+    pub(in crate::mic) vad: Vad,
+    pub(in crate::mic) voiceprint: Option<Voiceprint>,
+    pub(in crate::mic) version: Option<String>,
+    pub(in crate::mic) asr_model: Option<AsrModel>,
 }
 
 pub(in crate::mic) fn load_engine(
     config: &SessionConfig,
     need_speaker: bool,
     need_asr: bool,
-) -> Result<(
-    RecognitionParts,
-    Vad,
-    Option<Voiceprint>,
-    Option<String>,
-    Option<AsrModel>,
-)> {
+) -> Result<LoadedParts> {
     let store = Store::with_models_dir(config.home.clone(), config.models_dir.clone());
     let voiceprint = match &config.voiceprint {
         Some(path) => Some(Voiceprint::load(path)?),
@@ -214,5 +285,11 @@ pub(in crate::mic) fn load_engine(
     let chosen = engine.asr_model();
     let (parts, vad) = engine.into_parts();
     let vad = vad.context("microphone mode needs the VAD model")?;
-    Ok((parts, vad, voiceprint, version, chosen))
+    Ok(LoadedParts {
+        parts,
+        vad,
+        voiceprint,
+        version,
+        asr_model: chosen,
+    })
 }

@@ -6,7 +6,7 @@ use super::preview::{PreviewBus, PreviewMsg};
 use super::stream::{send_filtered_stream_audio, RmsGate, StreamChunker};
 use super::voicegate::{gate_from_embedding, preview_raw_changed, GateDecision};
 use super::{
-    results_are_live, silence_stop_limit, trim_preroll, wait_recog_done, PREVIEW_AUDIO_CAP,
+    results_are_live, silence_stop_limit, wait_recog_done, Preroll, PREVIEW_AUDIO_CAP,
     STARTUP_CHUNK, STARTUP_SAMPLES, STREAM_CHUNK,
 };
 
@@ -28,11 +28,19 @@ fn rms_gate_needs_two_of_the_last_three_windows() {
 
 #[test]
 fn preroll_keeps_only_the_latest_window() {
-    let mut preroll: Vec<f32> = (0..20).map(|value| value as f32).collect();
-    trim_preroll(&mut preroll, 1_000, 10);
+    let mut preroll = Preroll::new();
+    let first: Vec<f32> = (0..15).map(|value| value as f32).collect();
+    preroll.push(&first, 10);
+    assert_eq!(preroll.len(), 10);
     assert_eq!(
-        preroll,
-        (10..20).map(|value| value as f32).collect::<Vec<_>>()
+        preroll.as_slice(),
+        &(5..15).map(|value| value as f32).collect::<Vec<_>>()[..]
+    );
+    // A second poll trims from the live window, not the stale prefix.
+    preroll.push(&[15.0, 16.0], 10);
+    assert_eq!(
+        preroll.as_slice(),
+        &(7..17).map(|value| value as f32).collect::<Vec<_>>()[..]
     );
 }
 

@@ -1,29 +1,57 @@
-/// Warm-orange microphone on a clear background, `size` × `size` premultiplied BGRA.
-pub(crate) fn mic_pixels(size: u32, opacity: f32) -> Vec<u8> {
-    let size = size.max(1);
-    let opacity = opacity.clamp(0.0, 1.0);
-    let mut pixels = vec![0u8; size as usize * size as usize * 4];
-    let scale = size as f32 / 45.0;
-    for y in 0..size {
-        for x in 0..size {
-            let px = (x as f32 + 0.5) / scale;
-            let py = (y as f32 + 0.5) / scale;
-            let cover = mic_coverage(px, py);
-            if cover <= 0.0 {
-                continue;
+/// Warm-orange microphone glyph: coverage of the shape at one badge size,
+/// 0.0–1.0 per pixel. The shape never changes between frames, so the
+/// distance field is evaluated once and each pulse only scales the alpha.
+pub(crate) struct MicMask {
+    size: u32,
+    cover: Vec<f32>,
+}
+
+impl MicMask {
+    pub(crate) fn new(size: u32) -> Self {
+        let size = size.max(1);
+        let mut cover = vec![0.0f32; (size * size) as usize];
+        let scale = size as f32 / 45.0;
+        for y in 0..size {
+            for x in 0..size {
+                let px = (x as f32 + 0.5) / scale;
+                let py = (y as f32 + 0.5) / scale;
+                cover[(y * size + x) as usize] = mic_coverage(px, py);
             }
+        }
+        Self { size, cover }
+    }
+
+    pub(crate) fn size(&self) -> u32 {
+        self.size
+    }
+
+    /// Premultiplied BGRA at `opacity`, written into `out` (which must be
+    /// `size` × `size` × 4 bytes).
+    pub(crate) fn pixels_into(&self, opacity: f32, out: &mut [u8]) {
+        let opacity = opacity.clamp(0.0, 1.0);
+        debug_assert_eq!(out.len(), (self.size * self.size * 4) as usize);
+        for (index, cover) in self.cover.iter().enumerate() {
             let alpha = (cover * opacity * 255.0).round().clamp(0.0, 255.0) as u8;
+            let slot = &mut out[index * 4..index * 4 + 4];
             if alpha == 0 {
+                slot.fill(0);
                 continue;
             }
             let premul = |channel: u8| ((u16::from(channel) * u16::from(alpha)) / 255) as u8;
-            let index = ((y * size + x) * 4) as usize;
-            pixels[index] = premul(11);
-            pixels[index + 1] = premul(158);
-            pixels[index + 2] = premul(245);
-            pixels[index + 3] = alpha;
+            slot[0] = premul(11);
+            slot[1] = premul(158);
+            slot[2] = premul(245);
+            slot[3] = alpha;
         }
     }
+}
+
+/// Warm-orange microphone on a clear background, `size` × `size` premultiplied BGRA.
+#[cfg(test)]
+pub(crate) fn mic_pixels(size: u32, opacity: f32) -> Vec<u8> {
+    let mask = MicMask::new(size);
+    let mut pixels = vec![0u8; (mask.size() * mask.size() * 4) as usize];
+    mask.pixels_into(opacity, &mut pixels);
     pixels
 }
 
