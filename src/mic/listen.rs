@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Instant;
 
 use anyhow::{bail, Result};
@@ -12,7 +12,7 @@ use crate::gate::GateThresholds;
 use crate::pipeline::VAD_BUFFER_SECONDS;
 
 use super::preview::{PreviewMsg, PreviewTx};
-use super::recognize::RecogMsg;
+use super::recognize::{RecogMsg, RecogTx};
 use super::stream::{send_filtered_stream_audio, RmsGate, StreamChunker};
 use super::tail::{
     chunk_rms, collect_tail, forward_segments, maybe_write_session_wav, short_utterance, TailArgs,
@@ -27,7 +27,7 @@ use super::{
 pub(super) struct CaptureArgs<'a> {
     pub(super) mic: &'a MicInput,
     pub(super) vad: &'a Vad,
-    pub(super) seg_tx: &'a Sender<RecogMsg>,
+    pub(super) seg_tx: &'a RecogTx,
     pub(super) partial_tx: &'a PreviewTx,
     pub(super) recording: &'a AtomicBool,
     pub(super) cancelled: &'a AtomicBool,

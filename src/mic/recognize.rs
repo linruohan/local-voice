@@ -1,11 +1,11 @@
 use std::sync::atomic::AtomicU64;
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
 use std::time::Duration;
 
 use super::decode::{drain_streaming_preview, reopen_stream};
 use super::handle::handle_message;
-use super::preview::{PreviewMsg, PreviewRx};
+use super::preview::{PreviewMsg, PreviewRx, Wake};
 use super::stream::{open_stream, StreamDecode};
 use super::{
     emit_event, polish_text, read_polish, refresh_polish, results_are_live, Event, SharedContext,
@@ -15,6 +15,7 @@ use crate::abi::{OnlineRecognizer, OnlineStream};
 use crate::audio::TARGET_RATE;
 use crate::gate::Voiceprint;
 use crate::pipeline::RecognitionParts;
+use anyhow::Result;
 
 /// Requests from the audio thread to the recognition thread. Inference never
 /// runs on the audio thread, so microphone data keeps flowing while the
@@ -40,6 +41,30 @@ pub(super) enum RecogMsg {
         clips: Vec<Vec<f32>>,
         reply: Sender<std::result::Result<Voiceprint, String>>,
     },
+}
+
+/// Request sender that also wakes the recognition worker's condvar.
+pub(in crate::mic) struct RecogTx {
+    tx: Sender<RecogMsg>,
+    wake: Arc<Wake>,
+}
+
+impl RecogTx {
+    pub(in crate::mic) fn new(tx: Sender<RecogMsg>, wake: Arc<Wake>) -> Self {
+        Self { tx, wake }
+    }
+
+    pub(in crate::mic) fn send(&self, message: RecogMsg) -> Result<(), mpsc::SendError<RecogMsg>> {
+        let result = self.tx.send(message);
+        self.wake.notify();
+        result
+    }
+}
+
+impl Drop for RecogTx {
+    fn drop(&mut self) {
+        self.wake.notify();
+    }
 }
 
 /// What the recognition thread reads on every message: the loaded models, the
@@ -84,6 +109,7 @@ pub(in crate::mic) fn recognition_worker(
     seg_rx: Receiver<RecogMsg>,
     partial_rx: PreviewRx,
 ) {
+    let wake = partial_rx.wake();
     let initial_polish = read_polish(&polish);
     let stream = match ctx.streaming.as_ref().map(|recognizer| {
         open_stream(
@@ -108,6 +134,9 @@ pub(in crate::mic) fn recognition_worker(
     let mut polish_now = initial_polish;
 
     loop {
+        // Take the wake epoch before looking at either queue so a message
+        // pushed while we drain is never missed before sleeping.
+        let seen = wake.epoch();
         // A pending segment or finish always jumps ahead of preview
         // inference: once the capture ends, the finish must not wait behind
         // a preview whose result is about to be cleared anyway.
@@ -199,33 +228,18 @@ pub(in crate::mic) fn recognition_worker(
             }
         }
 
-        if state.stream.is_none() && !ctx.live_preview {
-            // Nothing arrives on the preview bus when neither streaming nor
-            // live preview is active; block until the next utterance instead
-            // of waking up on a timer.
-            match seg_rx.recv() {
-                Ok(message) => {
-                    if !handle_message(message, &ctx, &polish_now, &mut state, &partial_rx) {
-                        break;
-                    }
-                }
-                Err(_) => break,
-            }
-            continue;
+        if wake.is_closed() {
+            break;
         }
-        match seg_rx.recv_timeout(Duration::from_millis(if state.stream.is_some() {
-            20
+        // Streaming previews have a 100 ms text cadence, so wake periodically
+        // while a stream is loaded to publish due drafts. Otherwise sleep
+        // until the preview bus or request queue notifies us.
+        let timeout = if state.stream.is_some() {
+            Some(Duration::from_millis(100))
         } else {
-            100
-        })) {
-            Ok(message) => {
-                if !handle_message(message, &ctx, &polish_now, &mut state, &partial_rx) {
-                    break;
-                }
-            }
-            Err(RecvTimeoutError::Timeout) => continue,
-            Err(RecvTimeoutError::Disconnected) => break,
-        }
+            None
+        };
+        wake.wait(seen, timeout);
     }
 }
 

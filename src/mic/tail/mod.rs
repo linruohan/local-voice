@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::Sender;
+
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};
@@ -10,7 +10,7 @@ use crate::capture::MicInput;
 use crate::dsp::HighPass;
 
 use super::preview::{PreviewMsg, PreviewTx};
-use super::recognize::RecogMsg;
+use super::recognize::{RecogMsg, RecogTx};
 use super::stream::{send_filtered_stream_audio, StreamChunker};
 use super::{
     emit_event, Event, SharedEmit, CONTINUE_GAP_SAMPLES, LONG_TAIL_LIMIT, SHORT_HOLD,
@@ -203,7 +203,7 @@ pub(in crate::mic) use buffer::{chunk_rms, maybe_write_session_wav, short_uttera
 
 pub(super) fn forward_segments(
     vad: &Vad,
-    seg_tx: &Sender<RecogMsg>,
+    seg_tx: &RecogTx,
     last_segment_end: &mut Option<usize>,
     continue_threshold: f32,
     threshold: f32,

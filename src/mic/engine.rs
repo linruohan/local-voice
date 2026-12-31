@@ -1,5 +1,5 @@
 use std::sync::atomic::AtomicU64;
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
@@ -11,13 +11,13 @@ use crate::gate::Voiceprint;
 use crate::models::{AsrModel, Store};
 use crate::pipeline::{Engine, EngineOptions, RecognitionParts};
 
-use super::preview::{PreviewBus, PreviewTx};
-use super::recognize::{recognition_worker, RecogContext, RecogMsg};
+use super::preview::{PreviewBus, PreviewTx, Wake};
+use super::recognize::{recognition_worker, RecogContext, RecogMsg, RecogTx};
 use super::{emit_event, Event, SessionConfig, SharedEmit, SharedPolish};
 
 pub(in crate::mic) struct LoadedEngine {
     pub(in crate::mic) vad: Vad,
-    pub(in crate::mic) seg_tx: Sender<RecogMsg>,
+    pub(in crate::mic) seg_tx: RecogTx,
     pub(in crate::mic) partial_tx: PreviewTx,
     recog: Option<JoinHandle<()>>,
     pub(in crate::mic) has_speaker: bool,
@@ -80,8 +80,10 @@ pub(in crate::mic) fn spawn_engine(
             );
         }
     }
-    let (seg_tx, seg_rx) = mpsc::channel::<RecogMsg>();
-    let (partial_tx, partial_rx) = PreviewBus::pair();
+    let (raw_seg_tx, seg_rx) = mpsc::channel::<RecogMsg>();
+    let wake = Wake::new();
+    let seg_tx = RecogTx::new(raw_seg_tx, Arc::clone(&wake));
+    let (partial_tx, partial_rx) = PreviewBus::pair_with_wake(wake);
     let recog_ctx = RecogContext {
         parts,
         streaming,

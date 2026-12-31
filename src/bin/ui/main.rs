@@ -10,79 +10,27 @@ use local_voice::insert;
 use local_voice::models::Store;
 
 mod boot;
-mod correct;
-mod correction_ui;
-mod counts;
 mod dict;
-mod dict_edit;
-mod dict_io;
-mod dict_learn;
-mod dict_literal;
-mod dict_manage;
-mod dict_terms;
-mod dict_trial;
-mod enroll;
-mod enroll_build;
 mod events;
-mod files;
-mod files_poll;
-mod finale;
-mod finale_history;
-mod heartbeat;
 mod hold;
-mod hold_extra;
-mod hold_keys;
-mod hold_talk;
-mod hold_timing;
-mod hold_type;
-mod hotkeys;
 mod indicator;
-mod job_download;
-mod job_enroll;
-mod jobpoll;
-mod jobs;
-mod jobs_download;
-mod last;
 mod learn;
-mod learn_save;
 mod models;
-mod poll;
-mod press;
-mod press_focus;
-mod press_terms;
 mod recognition;
-mod recognition_polish;
-mod recognition_preview;
-mod release;
-mod runtime;
 mod session;
-mod session_config;
-mod session_idle;
 mod shell;
-mod snippets;
 mod support;
+#[cfg(test)]
+mod tests;
 mod tray;
 mod types;
-mod typewrite;
-mod typewrite_native;
 mod typing;
-mod typing_thread;
 mod update;
-mod update_hotkeys;
-mod update_tray;
-mod verify;
 mod view;
-mod voiceprint;
-mod voiceprint_record;
-mod watch;
-mod watch_learn;
 
 use support::{
     append_history, default_import_dir, file_stamp, log_line, mic_icon, summarize_changes,
 };
-
-#[cfg(test)]
-mod tests;
 
 pub(crate) use types::*;
 

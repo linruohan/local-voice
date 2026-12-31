@@ -14,7 +14,7 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -22,8 +22,8 @@ use std::time::Duration;
 use crate::audio::TARGET_RATE;
 
 use super::engine::{load_engine, load_streaming, LoadedParts};
-use super::preview::{PreviewBus, PreviewMsg, PreviewTx};
-use super::recognize::{recognition_worker, RecogContext, RecogMsg};
+use super::preview::{PreviewBus, PreviewMsg, PreviewTx, Wake};
+use super::recognize::{recognition_worker, RecogContext, RecogMsg, RecogTx};
 use super::{Event, SessionConfig, SharedEmit};
 
 /// The app's data directory (models + test recordings), or `None` when the
@@ -41,7 +41,7 @@ fn test_home() -> Option<PathBuf> {
 }
 
 struct Harness {
-    seg_tx: Option<Sender<RecogMsg>>,
+    seg_tx: Option<RecogTx>,
     partial_tx: PreviewTx,
     rx: Receiver<Event>,
     handle: Option<JoinHandle<()>>,
@@ -117,8 +117,10 @@ fn start(long_dictation: bool) -> Option<(Harness, Vec<f32>)> {
     let context_terms = Arc::new(RwLock::new(Vec::new()));
     let polish = Arc::new(RwLock::new(Default::default()));
     let result_gen = Arc::new(AtomicU64::new(1));
-    let (seg_tx, seg_rx) = std::sync::mpsc::channel();
-    let (partial_tx, partial_rx) = PreviewBus::pair();
+    let (raw_seg_tx, seg_rx) = std::sync::mpsc::channel();
+    let wake = Wake::new();
+    let seg_tx = RecogTx::new(raw_seg_tx, Arc::clone(&wake));
+    let (partial_tx, partial_rx) = PreviewBus::pair_with_wake(wake);
     let handle = std::thread::Builder::new()
         .name("local-voice-flow-test".to_string())
         .spawn(move || {

@@ -1,9 +1,65 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::TryRecvError;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 use super::PREVIEW_AUDIO_CAP;
+
+/// Shared wake-up signal for the recognition worker. Both the request queue
+/// and the preview bus bump the epoch and notify the condvar, so the worker
+/// sleeps until real work arrives instead of polling on a timer.
+#[derive(Default)]
+pub(super) struct Wake {
+    epoch: Mutex<u64>,
+    ready: Condvar,
+    closed: AtomicBool,
+}
+
+impl Wake {
+    pub(super) fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub(super) fn notify(&self) {
+        let mut epoch = self
+            .epoch
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *epoch = epoch.wrapping_add(1);
+        self.ready.notify_all();
+    }
+
+    pub(super) fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.notify();
+    }
+
+    pub(super) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    pub(super) fn epoch(&self) -> u64 {
+        *self
+            .epoch
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(super) fn wait(&self, seen: u64, timeout: Option<Duration>) {
+        let epoch = self
+            .epoch
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *epoch != seen || self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        match timeout {
+            Some(timeout) => drop(self.ready.wait_timeout(epoch, timeout)),
+            None => drop(self.ready.wait(epoch)),
+        }
+    }
+}
 
 pub(super) enum PreviewMsg {
     Snapshot(Vec<f32>),
@@ -17,6 +73,7 @@ pub(super) struct PreviewBus {
     pub(super) dropped: AtomicUsize,
     audio_queued: AtomicUsize,
     pool: Mutex<Vec<Vec<f32>>>,
+    wake: Arc<Wake>,
 }
 
 #[derive(Clone)]
@@ -29,13 +86,19 @@ pub(super) struct PreviewRx {
 }
 
 impl PreviewBus {
+    #[cfg(test)]
     pub(super) fn pair() -> (PreviewTx, PreviewRx) {
+        Self::pair_with_wake(Wake::new())
+    }
+
+    pub(super) fn pair_with_wake(wake: Arc<Wake>) -> (PreviewTx, PreviewRx) {
         let bus = Arc::new(Self {
             queue: Mutex::new(VecDeque::new()),
             closed: AtomicBool::new(false),
             dropped: AtomicUsize::new(0),
             audio_queued: AtomicUsize::new(0),
             pool: Mutex::new(Vec::new()),
+            wake,
         });
         (
             PreviewTx {
@@ -68,6 +131,8 @@ impl PreviewBus {
             self.audio_queued.fetch_add(1, Ordering::Relaxed);
         }
         queue.push_back(msg);
+        drop(queue);
+        self.wake.notify();
     }
 
     fn note_popped(&self, msg: &PreviewMsg) {
@@ -93,6 +158,7 @@ impl PreviewBus {
 
     pub(super) fn close(&self) {
         self.closed.store(true, Ordering::Release);
+        self.wake.close();
     }
 
     fn take_buf(&self, capacity: usize) -> Vec<f32> {
@@ -180,5 +246,9 @@ impl PreviewRx {
 
     pub(super) fn recycle_audio(&self, buf: Vec<f32>) {
         self.bus.recycle(buf);
+    }
+
+    pub(super) fn wake(&self) -> Arc<Wake> {
+        Arc::clone(&self.bus.wake)
     }
 }
