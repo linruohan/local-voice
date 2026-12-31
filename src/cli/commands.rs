@@ -9,6 +9,18 @@ pub(crate) enum ModelsCommand {
     Import {
         dir: PathBuf,
     },
+    /// Extract a model zip, place files into their model folders and verify.
+    InstallZip {
+        zip: PathBuf,
+    },
+    /// Download prebuilt model zip archive(s), extract, place and verify.
+    DownloadZip {
+        #[arg(long)]
+        base_url: Option<String>,
+        /// One zip only: sensevoice, qwen3-0.6b, x-asr, silero-vad or speaker
+        #[arg(long)]
+        model: Option<String>,
+    },
     Download {
         #[arg(long)]
         base_url: Option<String>,

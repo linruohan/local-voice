@@ -30,6 +30,19 @@ impl VoiceApp {
                             self.mark_settings_dirty();
                         }
                     });
+                ui.field("管理员权限")
+                    .description("启动时请求 UAC 提权，才能把文字输入管理员窗口；默认关闭，也可从托盘右键手动提权")
+                    .children(|ui| {
+                        if ui
+                            .switch(
+                                &mut self.settings.typing.auto_elevate,
+                                "启动时请求管理员权限",
+                            )
+                            .changed()
+                        {
+                            self.mark_settings_dirty();
+                        }
+                    });
                 ui.field("话筒提示")
                     .description("录音时在光标旁显示话筒，可调透明度")
                     .children(|ui| {

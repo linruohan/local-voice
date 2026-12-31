@@ -1,4 +1,4 @@
-name: ci
+﻿name: ci
 
 on:
   push:
@@ -21,14 +21,29 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: "1.89"
+          components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
       - uses: ilammy/msvc-dev-cmd@v1
 
+      - name: Cache sherpa-onnx libraries
+        id: cache-sherpa
+        uses: actions/cache@v4
+        with:
+          path: libs
+          key: sherpa-onnx-1.13.8-win-x64
+
       - name: Fetch sherpa-onnx libraries
+        if: steps.cache-sherpa.outputs.cache-hit != 'true'
         shell: pwsh
         run: ./scripts/fetch-sherpa.ps1 -Dest "${{ github.workspace }}/libs"
+
+      - name: Run clippy
+        run: cargo clippy --all-targets -- -D warnings
 
       - name: Run tests
         run: cargo test -- --test-threads=1

@@ -165,14 +165,18 @@ pub(in crate::mic) fn recognition_worker(
             let mut latest_partial = None;
             while let Ok(message) = partial_rx.try_recv() {
                 if let PreviewMsg::Snapshot(buffer) = message {
-                    latest_partial = Some(buffer);
+                    if let Some(previous) = latest_partial.replace(buffer) {
+                        partial_rx.recycle_audio(previous);
+                    }
                 }
             }
             if let Some(buffer) = latest_partial {
                 if buffer.len() < (PARTIAL_MIN_SECONDS * TARGET_RATE as f32) as usize {
+                    partial_rx.recycle_audio(buffer);
                     continue;
                 }
                 let preview = ctx.parts.transcribe_buffer(&buffer, TARGET_RATE);
+                partial_rx.recycle_audio(buffer);
                 // A final segment or finish may have arrived while the preview
                 // was decoding. Prefer that result and drop the stale draft.
                 match seg_rx.try_recv() {
@@ -195,6 +199,20 @@ pub(in crate::mic) fn recognition_worker(
             }
         }
 
+        if state.stream.is_none() && !ctx.live_preview {
+            // Nothing arrives on the preview bus when neither streaming nor
+            // live preview is active; block until the next utterance instead
+            // of waking up on a timer.
+            match seg_rx.recv() {
+                Ok(message) => {
+                    if !handle_message(message, &ctx, &polish_now, &mut state, &partial_rx) {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+            continue;
+        }
         match seg_rx.recv_timeout(Duration::from_millis(if state.stream.is_some() {
             20
         } else {

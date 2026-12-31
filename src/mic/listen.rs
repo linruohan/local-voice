@@ -284,7 +284,8 @@ pub(super) fn capture(args: CaptureArgs<'_>) -> Result<CaptureFollowup> {
             let slice = partial_buffer.as_slice();
             let keep = (PREVIEW_DECODE_SECONDS * TARGET_RATE as f32) as usize;
             let start = slice.len().saturating_sub(keep);
-            let snapshot = slice[start..].to_vec();
+            let mut snapshot = partial_tx.take_audio_buf(keep.min(slice.len()));
+            snapshot.extend_from_slice(&slice[start..]);
             // The recognizer drains this channel and keeps only the newest
             // snapshot, so previews never pile up or block audio consumption.
             partial_tx.send(PreviewMsg::Snapshot(snapshot));

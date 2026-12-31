@@ -331,6 +331,27 @@ fn remove_model_deletes_only_its_files() {
 }
 
 #[test]
+fn install_zip_rejects_archive_without_models() {
+    let dir = std::env::temp_dir().join(format!("local-voice-zip-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let zip_path = dir.join("models.zip");
+    {
+        let file = fs::File::create(&zip_path).unwrap();
+        let mut writer = zip::ZipWriter::new(file);
+        writer
+            .start_file("readme.txt", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        std::io::Write::write_all(&mut writer, b"hello").unwrap();
+        writer.finish().unwrap();
+    }
+    let store = Store::new(dir.join("home"));
+    let error = store.install_zip(&zip_path).unwrap_err();
+    assert!(error.to_string().contains("no model files recognised"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn old_flat_layout_migrates_to_per_model_folders() {
     let dir = std::env::temp_dir().join(format!("local-voice-layout-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);

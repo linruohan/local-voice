@@ -41,7 +41,7 @@ pub(in crate::models) fn xasr_archive_urls() -> Vec<String> {
         crate::hf::resolve_url("lujihong/sherpa-onnx-asr", XASR_ARCHIVE_FILE),
         crate::hf::resolve_url("onemira/zipformer-zh-en-480ms-onnx", XASR_ARCHIVE_FILE),
         format!(
-            "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/{XASR_ARCHIVE_FILE}"
+            "https://hk.gh-proxy.org/https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/{XASR_ARCHIVE_FILE}"
         ),
     ]
 }

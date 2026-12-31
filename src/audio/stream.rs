@@ -3,7 +3,10 @@ use super::{cubic, LowPass};
 pub struct StreamResampler {
     from: u32,
     to: u32,
-    position: f64,
+    /// Fixed-point phase: upper 32 bits index into the live buffer, lower 32
+    /// bits are the cubic fraction. Avoids f64 multiplies/floors per sample.
+    phase: u64,
+    step: u64,
     buffer: Vec<f32>,
     /// First live sample in `buffer`; consumed prefix is compacted lazily.
     start: usize,
@@ -25,10 +28,16 @@ impl StreamResampler {
         } else {
             None
         };
+        let step = if to == 0 {
+            0
+        } else {
+            (((from as u128) << 32) / to as u128) as u64
+        };
         Self {
             from,
             to,
-            position: 0.0,
+            phase: 0,
+            step,
             buffer: Vec::new(),
             start: 0,
             prev: 0.0,
@@ -64,17 +73,22 @@ impl StreamResampler {
             }
         }
         self.buffer.extend_from_slice(&self.filtered);
-        let ratio = self.from as f64 / self.to as f64;
+        if self.step == 0 {
+            return;
+        }
+        if out.capacity() < 64 {
+            out.reserve(64);
+        }
 
         loop {
             let live_len = self.buffer.len() - self.start;
+            let base = (self.phase >> 32) as usize;
             // Cubic needs p3 at base+2, so wait until two samples past the
             // current position are available.
-            if self.position + 2.0 >= live_len as f64 {
+            if base + 2 >= live_len {
                 break;
             }
-            let base = self.position.floor() as usize;
-            let fraction = (self.position - base as f64) as f32;
+            let fraction = (self.phase as u32) as f32 / 4_294_967_296.0;
             let live = &self.buffer[self.start..];
             let p0 = if base == 0 {
                 if self.has_prev {
@@ -92,16 +106,16 @@ impl StreamResampler {
                 live[base + 2],
                 fraction,
             ));
-            self.position += ratio;
+            self.phase = self.phase.wrapping_add(self.step);
         }
 
         let live_len = self.buffer.len() - self.start;
-        let consumed = self.position.floor() as usize;
+        let consumed = (self.phase >> 32) as usize;
         if consumed > 0 && consumed <= live_len {
             self.prev = self.buffer[self.start + consumed - 1];
             self.has_prev = true;
             self.start += consumed;
-            self.position -= consumed as f64;
+            self.phase &= 0xffff_ffff;
             if self.start >= 4096 && self.start * 2 >= self.buffer.len() {
                 self.buffer.drain(0..self.start);
                 self.start = 0;

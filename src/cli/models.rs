@@ -75,6 +75,34 @@ pub(super) fn models(store: &Store, command: ModelsCommand) -> Result<()> {
             }
             Ok(())
         }
+        ModelsCommand::InstallZip { zip } => {
+            let results = store.install_zip(&zip)?;
+            for (file, ok) in &results {
+                println!("{file:<44} {}", if *ok { "ok" } else { "BAD" });
+            }
+            println!("installed and verified {} model file(s)", results.len());
+            Ok(())
+        }
+        ModelsCommand::DownloadZip { base_url, model } => {
+            let mut current = String::new();
+            let results = store.download_zip(
+                base_url.as_deref(),
+                model.as_deref(),
+                |file, done, total| {
+                    if current != file {
+                        current = file.to_string();
+                        eprintln!();
+                    }
+                    eprint!("\r{}", super::download_progress(file, done, total));
+                },
+            )?;
+            eprintln!();
+            for (file, ok) in &results {
+                println!("{file:<44} {}", if *ok { "ok" } else { "BAD" });
+            }
+            println!("installed and verified {} model file(s)", results.len());
+            Ok(())
+        }
         ModelsCommand::Download {
             base_url,
             source,

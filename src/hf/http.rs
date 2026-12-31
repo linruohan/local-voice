@@ -23,29 +23,7 @@ pub(super) fn agent_with_redirects(redirects: u32) -> ureq::Agent {
             builder = builder.proxy(proxy);
         }
     }
-    if let Some(config) = system_tls() {
-        builder = builder.tls_config(config);
-    }
     builder.build()
-}
-
-#[allow(deprecated)]
-pub(super) fn system_tls() -> Option<std::sync::Arc<rustls::ClientConfig>> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let mut roots = rustls::RootCertStore::empty();
-    let mut loaded = 0usize;
-    for certificate in rustls_native_certs::load_native_certs().certs {
-        if roots.add(certificate).is_ok() {
-            loaded += 1;
-        }
-    }
-    if loaded == 0 {
-        return None;
-    }
-    let config = rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    Some(std::sync::Arc::new(config))
 }
 
 pub(super) fn proxy_from_env() -> Option<String> {

@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use cpui::{Options, Waker};
 use cpui_desktop::{Acquired, SingleInstance, Tray};
-use local_voice::config::Settings;
+use local_voice::config::{settings_path, Settings};
 use local_voice::dictionary::Dictionary;
 use local_voice::insert;
 use local_voice::models::Store;
@@ -115,13 +115,47 @@ struct VoiceApp {
     jobs: ModelJobs,
 }
 
+fn install_panic_hook(home: &std::path::Path) {
+    let log = home.join("panic.log");
+    std::panic::set_hook(Box::new(move |info| {
+        use std::io::Write;
+        let location = info
+            .location()
+            .map(|loc| format!("{}:{}", loc.file(), loc.line()))
+            .unwrap_or_else(|| "<unknown>".to_string());
+        let payload = info
+            .payload()
+            .downcast_ref::<&str>()
+            .map(|text| (*text).to_string())
+            .or_else(|| info.payload().downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "<non-string panic>".to_string());
+        if let Some(parent) = log.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log)
+        {
+            let _ = writeln!(file, "[panic] {location}: {payload}");
+        }
+        let _ = writeln!(std::io::stderr(), "panic at {location}: {payload}");
+    }));
+}
+
 fn main() -> Result<(), cpui::Error> {
+    let home = Store::resolve(None)
+        .map(|store| store.home().to_path_buf())
+        .unwrap_or_else(|_| PathBuf::from("."));
+    install_panic_hook(&home);
     // Typing into an administrator window (an elevated terminal, an admin
     // IDE, ...) needs the same integrity level: Windows silently drops input
-    // injected from a lower one. Relaunch through the UAC prompt when
-    // possible; if the user declines, keep running unelevated (typing into
-    // elevated windows shows a hint, and the tray menu offers a retry).
-    if !insert::is_elevated() && insert::restart_elevated().is_ok() {
+    // injected from a lower one. Only relaunch through UAC when the user opted
+    // in via settings; otherwise keep running unelevated and let the tray menu
+    // offer a manual restart.
+    let settings = Settings::load(&settings_path(&home));
+    if settings.typing.auto_elevate && !insert::is_elevated() && insert::restart_elevated().is_ok()
+    {
         return Ok(());
     }
     let instance = match SingleInstance::acquire(APP_ID) {
@@ -129,9 +163,6 @@ fn main() -> Result<(), cpui::Error> {
         Ok(Acquired::Forwarded) => return Ok(()),
         Err(_) => None,
     };
-    let home = Store::resolve(None)
-        .map(|store| store.home().to_path_buf())
-        .unwrap_or_else(|_| PathBuf::from("."));
     let app = VoiceApp::new(home, instance);
     cpui::run_in_background(
         Options::new("本地语音输入")

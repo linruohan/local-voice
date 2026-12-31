@@ -10,6 +10,9 @@ pub struct TypingSettings {
     pub recording_indicator: bool,
     /// Opacity of the recording badge, from 0.30 to 1.00.
     pub recording_indicator_opacity: f32,
+    /// Relaunch through UAC on startup so typing into elevated windows works.
+    /// Off by default; the tray keeps a manual "restart as administrator".
+    pub auto_elevate: bool,
 }
 
 impl Default for TypingSettings {
@@ -19,6 +22,7 @@ impl Default for TypingSettings {
             selection_clipboard: true,
             recording_indicator: true,
             recording_indicator_opacity: 0.70,
+            auto_elevate: false,
         }
     }
 }

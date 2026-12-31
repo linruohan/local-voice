@@ -33,7 +33,9 @@ pub(in crate::dictionary) struct CorrectTrie {
 
 #[derive(Debug, Default)]
 struct TrieNode {
-    next: HashMap<char, usize>,
+    /// Most nodes have one or two children, so a small inline vector beats a
+    /// per-node HashMap in both build time and memory.
+    next: Vec<(char, usize)>,
     hits: Vec<usize>,
 }
 
@@ -52,13 +54,19 @@ impl CorrectTrie {
         let mut node = 0usize;
         for &ch in pattern {
             let key = fold_key(ch);
-            let next = if let Some(&child) = self.nodes[node].next.get(&key) {
-                child
-            } else {
-                let child = self.nodes.len();
-                self.nodes.push(TrieNode::default());
-                self.nodes[node].next.insert(key, child);
-                child
+            let next = match self.nodes[node]
+                .next
+                .iter()
+                .find(|(stored, _)| *stored == key)
+                .map(|(_, child)| *child)
+            {
+                Some(child) => child,
+                None => {
+                    let child = self.nodes.len();
+                    self.nodes.push(TrieNode::default());
+                    self.nodes[node].next.push((key, child));
+                    child
+                }
             };
             node = next;
         }
@@ -79,7 +87,13 @@ impl CorrectTrie {
         hit_nodes.clear();
         let mut node = 0usize;
         for &ch in &source[start..] {
-            let Some(&next) = self.nodes[node].next.get(&fold_key(ch)) else {
+            let key = fold_key(ch);
+            let Some(next) = self.nodes[node]
+                .next
+                .iter()
+                .find(|(stored, _)| *stored == key)
+                .map(|(_, child)| *child)
+            else {
                 break;
             };
             node = next;

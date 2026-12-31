@@ -4,3 +4,4 @@
 /voiceprint.json
 *.part
 *.wav.tmp
+.loomy-skill-learned-*

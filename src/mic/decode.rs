@@ -62,7 +62,9 @@ pub(in crate::mic) fn drain_streaming_preview(
                 }
                 partial_rx.recycle_audio(chunk);
             }
-            Ok(PreviewMsg::Snapshot(_)) => {}
+            Ok(PreviewMsg::Snapshot(buffer)) => {
+                partial_rx.recycle_audio(buffer);
+            }
             Err(TryRecvError::Empty) => break,
             Err(TryRecvError::Disconnected) => return false,
         }

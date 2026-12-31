@@ -15,6 +15,7 @@ pub use selection::{catalog_bytes, catalog_model, entry_assets, AsrModel, Catalo
 mod store;
 pub use store::Store;
 
+mod archive;
 mod download;
 mod fetch;
 mod hash;

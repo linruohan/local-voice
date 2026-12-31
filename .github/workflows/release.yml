@@ -1,4 +1,4 @@
-name: release
+﻿name: release
 
 on:
   push:
@@ -29,9 +29,19 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Cache sherpa-onnx libraries
+        id: cache-sherpa
+        uses: actions/cache@v4
+        with:
+          path: libs
+          key: sherpa-onnx-1.13.8-win-x64
+
       - name: Fetch sherpa-onnx libraries
+        if: steps.cache-sherpa.outputs.cache-hit != 'true'
         shell: pwsh
         run: ./scripts/fetch-sherpa.ps1 -Dest "${{ github.workspace }}/libs"
+
+      - uses: ilammy/msvc-dev-cmd@v1
 
       - name: Build binaries
         run: cargo build --release --bins
