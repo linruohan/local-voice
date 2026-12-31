@@ -11,7 +11,26 @@ use crate::pipeline::VAD_PARAMS;
 
 pub const MAX_CLIP_SECONDS: f32 = 30.0;
 
+#[cfg(windows)]
+fn audio_devices_present() -> bool {
+    #[link(name = "winmm")]
+    extern "system" {
+        fn waveOutGetNumDevs() -> u32;
+    }
+    // WASAPI enumeration can access-violate on headless Windows runners and
+    // machines with no audio endpoints; skip it when there is no device.
+    unsafe { waveOutGetNumDevs() > 0 }
+}
+
+#[cfg(not(windows))]
+fn audio_devices_present() -> bool {
+    true
+}
+
 pub fn input_devices() -> Vec<String> {
+    if !audio_devices_present() {
+        return Vec::new();
+    }
     let _host_guard = crate::capture::lock_audio_host();
     let host = cpal::default_host();
     let mut names = Vec::new();
