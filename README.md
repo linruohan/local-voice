@@ -634,21 +634,29 @@ cargo test --test accuracy -- --ignored --nocapture
 
 ## 性能
 
-基准在 Windows x64 CPU、release 构建下用 `cargo run --release --example bench` 测得（数值随机器、后台负载和模型缓存略有波动）。真实音频场景读取 `%APPDATA%\local-voice` 下的 `long.wav`（210.2 秒）和 `sample.wav`（7.3 秒），缺少模型或文件时会跳过对应场景。
+基准在以下环境用 `cargo run --release --example bench` 测得（数值随机器、后台负载和模型缓存略有波动）：
+
+- CPU：12th Gen Intel Core i5-12600KF（10 核 16 线程）
+- 内存：31.8 GB
+- 系统：Windows 11 专业版 10.0.26300（build 26300），x64
+- 工具链：`rustc 1.103.0-nightly (528ecff3e 2026-12-30)` / `cargo 1.103.0-nightly`
+- 模型与样例：`%APPDATA%\local-voice\models`、`long.wav`（210.2 秒）、`sample.wav`（7.3 秒）
 
 | 场景 | 耗时 | 分配 | 说明 |
 | --- | --- | --- | --- |
-| `dsp::process_file` 5 秒语音 | 0.48 ms/次 | 19 次 / 636 KB | 每次新建滤波、输出与能量分析缓冲 |
-| `dsp::process_file_with_scratch` 5 秒语音 | 0.47 ms/次 | 1 次 / 0.1 KB | 复用 `dsp::Scratch`（`RecognitionParts` 实际路径） |
-| `dsp::energy::analyze` 5 秒语音 | 0.043 ms/次 | 10 次 / 7.0 KB | 整段能量分析 |
-| `StreamResampler` 48 kHz → 16 kHz，10 秒音频 | 2.53 ms/次 | 0 次 | 带抗混叠滤波的流式重采样 |
+| `dsp::process_file` 5 秒语音 | 0.90 ms/次 | 19 次 / 636 KB | 每次新建滤波、输出与能量分析缓冲 |
+| `dsp::process_file_with_scratch` 5 秒语音 | 0.90 ms/次 | 1 次 / 0.1 KB | 复用 `dsp::Scratch`（`RecognitionParts` 实际路径） |
+| `dsp::energy::analyze` 5 秒语音 | 0.086 ms/次 | 10 次 / 7.0 KB | 整段能量分析 |
+| `StreamResampler` 48 kHz → 16 kHz，10 秒音频 | 3.89 ms/次 | 0 次 | 带抗混叠滤波的流式重采样 |
 | `rewrite::polish` 一句中文定稿 | 0.005 ms/句 | 96 次 / 5.8 KB | 确定性后处理整条链 |
-| 长录音分段 `chunker::split`（210.2 秒 → 9 段） | 1.06 ms/次 | 3 次 / 0.4 KB | 28 秒窗口、10 秒重叠、最低能量切点 |
-| 长录音分段 + 每段 DSP 清洗（210.2 秒 → 9 段） | 20.3 ms/次 | 47 次 | 约 10,300× 实时 |
-| 连续流式前处理（30 秒，80 Hz 高通 + 40 ms 分块） | 1.3 ms/次 | 0 次 | 约 23,300× 实时 |
-| 连续流式解码（X-ASR，`sample.wav` 7.3 秒，195 块） | 380 ms/次 | 163 次 | `modified_beam_search`、4 线程，约 19× 实时 |
+| 长录音分段 `chunker::split`（210.2 秒 → 9 段） | 1.18 ms/次 | 3 次 / 0.4 KB | 28 秒窗口、10 秒重叠、最低能量切点 |
+| 长录音分段 + 每段 DSP 清洗（210.2 秒 → 9 段） | 21.9 ms/次 | 47 次 | 约 9,600× 实时 |
+| 连续流式前处理（30 秒，80 Hz 高通 + 40 ms 分块） | 1.4 ms/次 | 0 次 | 约 21,800× 实时 |
+| 连续流式解码（X-ASR，`sample.wav` 7.3 秒，195 块） | 481 ms/次 | 163 次 | `modified_beam_search`、4 线程，约 15.1× 实时 |
+| 冷启动模型加载（串行：X-ASR 后加载定稿模型） | 3975 ms/次 | — | 2 轮最快值 |
+| 冷启动模型加载（并行：X-ASR 与定稿模型同时加载） | 2892 ms/次 | — | 3 轮最快值，约 1.37× 加速；并行验证离线/在线均输出 26 字 |
 
-说明：`StreamResampler` 和 `dsp::Scratch` 路径按“一轮听写只创建一次、跨数据块/跨分段复用”设计；分段与流式前处理都不含模型推理，瓶颈仍在定稿模型和 X-ASR 解码上。
+说明：`StreamResampler` 和 `dsp::Scratch` 路径按“一轮听写只创建一次、跨数据块/跨分段复用”设计；分段与流式前处理都不含模型推理，瓶颈仍在定稿模型和 X-ASR 解码上。冷启动并行加载先创建一次 `Store` 避免并发布局迁移，X-ASR 在后台线程创建，定稿模型、VAD 和声纹留在主线程。
 
 ## 已验证
 
