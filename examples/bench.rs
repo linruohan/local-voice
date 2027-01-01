@@ -3,7 +3,9 @@ use std::hint::black_box;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
-use local_voice::abi::{OnlineModel, OnlineRecognizer, Sherpa};
+use local_voice::abi::{
+    OnlineModel, OnlineRecognizer, Recognizer, Sherpa, SpeakerExtractor, Vad, SAMPLE_RATE,
+};
 use local_voice::audio::{read_wav, to_target_rate, StreamResampler, TARGET_RATE};
 use local_voice::chunker;
 use local_voice::dictionary::Dictionary;
@@ -267,6 +269,124 @@ fn bench_streaming_decode() {
     println!("   chunks: {chunks}, final chars: {final_len}");
 }
 
+fn load_final(
+    sherpa: &std::sync::Arc<Sherpa>,
+    store: &Store,
+    threads: i32,
+) -> anyhow::Result<(Recognizer, Vad, SpeakerExtractor)> {
+    let model = store.require(Role::AsrModel)?;
+    let tokens = store.require(Role::AsrTokens)?;
+    let vad_path = store.require(Role::Vad)?;
+    let speaker_path = store.require(Role::Speaker)?;
+    let recognizer = Recognizer::new(sherpa, &model, &tokens, Some("zh"), threads)?;
+    let vad = Vad::new(sherpa, &vad_path, local_voice::pipeline::VAD_PARAMS)?;
+    let speaker = SpeakerExtractor::new(sherpa, &speaker_path)?;
+    Ok((recognizer, vad, speaker))
+}
+
+fn load_streaming(
+    sherpa: &std::sync::Arc<Sherpa>,
+    store: &Store,
+    threads: i32,
+) -> anyhow::Result<OnlineRecognizer> {
+    let vocab = store.ensure_bpe_vocab().ok().flatten();
+    let encoder = store.require(Role::StreamEncoder)?;
+    let decoder = store.require(Role::StreamDecoder)?;
+    let joiner = store.require(Role::StreamJoiner)?;
+    let tokens = store.require(Role::StreamTokens)?;
+    let model = OnlineModel {
+        encoder: &encoder,
+        decoder: &decoder,
+        joiner: &joiner,
+        tokens: &tokens,
+    };
+    OnlineRecognizer::with_hotwords(sherpa, &model, threads, vocab.as_deref(), 1.5)
+}
+
+fn bench_cold_start() {
+    let Ok(store) = Store::resolve(None) else {
+        println!("skipping cold start: no data directory");
+        return;
+    };
+    let Ok(lib_dir) = local_voice::abi::resolve_lib_dir(None) else {
+        println!("skipping cold start: sherpa runtime not found");
+        return;
+    };
+    let Ok(sherpa) = Sherpa::shared(&lib_dir) else {
+        println!("skipping cold start: cannot load sherpa runtime");
+        return;
+    };
+    if !store.ready_for_dictation(true, true) {
+        println!("skipping cold start: dictation models not installed");
+        return;
+    }
+    let Ok(sample) = read_wav(&store.home().join("sample.wav")) else {
+        return;
+    };
+    let samples = to_target_rate(sample);
+    let threads = local_voice::pipeline::default_threads();
+    println!("-- cold start model loading --");
+    let mut min_ms = f64::MAX;
+    for _ in 0..2 {
+        let start = Instant::now();
+        let loaded = (|| -> anyhow::Result<_> {
+            let online = load_streaming(&sherpa, &store, threads)?;
+            let final_parts = load_final(&sherpa, &store, threads)?;
+            Ok((online, final_parts))
+        })();
+        if let Ok(loaded) = loaded {
+            min_ms = min_ms.min(start.elapsed().as_secs_f64() * 1000.0);
+            drop(loaded);
+        } else {
+            println!("skipping cold start: sequential load failed");
+            return;
+        }
+    }
+    println!(
+        "{name:<34} {min_ms:>8.1} ms (fastest of 2 rounds)",
+        name = "load sequential"
+    );
+    let mut best = f64::MAX;
+    for round in 0..3 {
+        let start = Instant::now();
+        let loaded = std::thread::scope(|scope| {
+            let handle = scope.spawn(|| load_streaming(&sherpa, &store, threads));
+            let final_parts = load_final(&sherpa, &store, threads);
+            (handle.join().expect("streaming load thread"), final_parts)
+        });
+        let Ok((online, (recognizer, _vad, _speaker))) =
+            (|| -> anyhow::Result<_> { Ok((loaded.0?, loaded.1?)) })()
+        else {
+            println!("skipping cold start: parallel load failed");
+            return;
+        };
+        best = best.min(start.elapsed().as_secs_f64() * 1000.0);
+        if round == 0 {
+            let offline_len = recognizer
+                .transcribe(&samples, SAMPLE_RATE)
+                .map(|r| r.text.chars().count())
+                .unwrap_or(0);
+            let stream = online.create_stream().expect("online stream");
+            for chunk in samples.chunks(3_200) {
+                stream.accept(chunk, SAMPLE_RATE);
+                stream.decode_ready();
+            }
+            stream.finish();
+            println!(
+                "   parallel validation: offline chars={offline_len} online chars={}",
+                stream.text().chars().count()
+            );
+        }
+        drop((online, recognizer, _vad, _speaker));
+    }
+    println!(
+        "{name:<34} {best:>8.1} ms (fastest of 3 rounds)",
+        name = "load parallel"
+    );
+    let speedup = if best > 0.0 { min_ms / best } else { 1.0 };
+    println!("   parallel speedup: {speedup:.2}x");
+}
+
 fn bench_streaming_feed_only() {
     let samples = long_recording(30.0, TARGET_RATE);
     let seconds = samples.len() as f64 / TARGET_RATE as f64;
@@ -323,4 +443,5 @@ fn main() {
     bench_long_recording();
     bench_streaming_feed_only();
     bench_streaming_decode();
+    bench_cold_start();
 }

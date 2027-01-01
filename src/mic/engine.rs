@@ -42,23 +42,42 @@ pub(in crate::mic) fn spawn_engine(
     result_gen: Arc<AtomicU64>,
 ) -> Result<LoadedEngine> {
     emit_event(emit, Event::Status("正在加载模型…".to_string()));
+    // One Store migration before loading; the streaming recognizer is then
+    // created on a background thread while the final model, VAD and speaker
+    // load on this thread. Both share the already-loaded sherpa runtime.
+    let store = Store::with_models_dir(config.home.clone(), config.models_dir.clone());
+    let (streaming, loaded) = std::thread::scope(|scope| {
+        let stream_handle = if config.streaming {
+            Some(scope.spawn(|| load_streaming_with_store(config, &store, emit)))
+        } else {
+            None
+        };
+        let loaded = load_engine_with_store(config, &store, need_speaker, true);
+        let streaming = stream_handle
+            .map(|handle| match handle.join() {
+                Ok(loaded) => loaded,
+                Err(_) => {
+                    emit_event(
+                        emit,
+                        Event::Status("X-ASR 流式模型加载失败：加载线程异常退出".to_string()),
+                    );
+                    None
+                }
+            })
+            .unwrap_or(None);
+        (streaming, loaded)
+    });
     // The streaming model only draws live drafts (and feeds long-dictation
     // splits / pause precompute); SenseVoice always recognizes the final
     // text, in either mode. `config.streaming` is already false when nothing
     // reads drafts, so the model is not loaded at all then. Without X-ASR
     // the drafts fall back to SenseVoice previews.
-    let streaming = if config.streaming {
-        let loaded = load_streaming(config, emit);
-        if loaded.is_none() {
-            emit_event(
-                emit,
-                Event::Status("X-ASR 流式模型不可用，草稿改用 SenseVoice".to_string()),
-            );
-        }
-        loaded
-    } else {
-        None
-    };
+    if config.streaming && streaming.is_none() {
+        emit_event(
+            emit,
+            Event::Status("X-ASR 流式模型不可用，草稿改用 SenseVoice".to_string()),
+        );
+    }
     let streaming_on = streaming.is_some();
     let LoadedParts {
         parts,
@@ -66,7 +85,7 @@ pub(in crate::mic) fn spawn_engine(
         voiceprint,
         version,
         asr_model: loaded_asr,
-    } = load_engine(config, need_speaker, true)?;
+    } = loaded?;
     let requested = AsrModel::from_id(&config.asr_model);
     if let Some(model) = loaded_asr {
         if model != requested {
@@ -114,11 +133,20 @@ pub(in crate::mic) fn spawn_engine(
     })
 }
 
+#[allow(dead_code)]
 pub(in crate::mic) fn load_streaming(
     config: &SessionConfig,
     emit: &SharedEmit,
 ) -> Option<OnlineRecognizer> {
     let store = Store::with_models_dir(config.home.clone(), config.models_dir.clone());
+    load_streaming_with_store(config, &store, emit)
+}
+
+fn load_streaming_with_store(
+    config: &SessionConfig,
+    store: &Store,
+    emit: &SharedEmit,
+) -> Option<OnlineRecognizer> {
     if !store.ready_for_streaming() {
         return None;
     }
@@ -261,19 +289,29 @@ pub(in crate::mic) struct LoadedParts {
     pub(in crate::mic) asr_model: Option<AsrModel>,
 }
 
+#[allow(dead_code)]
 pub(in crate::mic) fn load_engine(
     config: &SessionConfig,
     need_speaker: bool,
     need_asr: bool,
 ) -> Result<LoadedParts> {
     let store = Store::with_models_dir(config.home.clone(), config.models_dir.clone());
+    load_engine_with_store(config, &store, need_speaker, need_asr)
+}
+
+fn load_engine_with_store(
+    config: &SessionConfig,
+    store: &Store,
+    need_speaker: bool,
+    need_asr: bool,
+) -> Result<LoadedParts> {
     let voiceprint = match &config.voiceprint {
         Some(path) => Some(Voiceprint::load(path)?),
         None => None,
     };
     let engine = Engine::new(EngineOptions {
         lib_dir: config.lib_dir.as_deref(),
-        store: &store,
+        store,
         language: config.language.as_deref(),
         threads: config.threads.max(1),
         need_vad: true,
