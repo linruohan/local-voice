@@ -41,6 +41,9 @@ pub(super) struct CaptureArgs<'a> {
     pub(super) auto_stop_silence_ms: u32,
     pub(super) short_hold_ms: u32,
     pub(super) tail_grace_ms: u32,
+    pub(super) pipeline: &'a mut ChunkPipeline,
+    pub(super) raw: &'a mut Vec<f32>,
+    pub(super) chunk: &'a mut Vec<f32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,11 +113,14 @@ pub(super) fn capture(args: CaptureArgs<'_>) -> Result<CaptureFollowup> {
         auto_stop_silence_ms,
         short_hold_ms,
         tail_grace_ms,
+        pipeline,
+        raw,
+        chunk,
     } = args;
 
     let mut resampler = StreamResampler::new(mic.sample_rate, TARGET_RATE);
     vad.reset();
-    let mut pipeline = ChunkPipeline::new();
+    pipeline.reset();
     let started_gen = result_gen.load(Ordering::Relaxed);
     if seg_tx.send(RecogMsg::Begin { gen: started_gen }).is_err() {
         bail!("识别线程已退出");
@@ -123,8 +129,6 @@ pub(super) fn capture(args: CaptureArgs<'_>) -> Result<CaptureFollowup> {
         partial_tx.send(PreviewMsg::Reset);
     }
 
-    let mut raw = Vec::new();
-    let mut chunk = Vec::new();
     let mut last_partial = Instant::now();
     let mut last_preview_len = 0usize;
     let mut last_segment_end: Option<usize> = None;
@@ -168,18 +172,18 @@ pub(super) fn capture(args: CaptureArgs<'_>) -> Result<CaptureFollowup> {
             );
         }
 
-        mic.wait_drain_into(IDLE_TIMEOUT, &mut raw);
+        mic.wait_drain_into(IDLE_TIMEOUT, raw);
         if press_id.load(Ordering::Relaxed) != started_id {
-            mic.unread(&mut raw);
+            mic.unread(raw);
             break;
         }
 
-        resampler.push_into(&raw, &mut chunk);
+        resampler.push_into(raw, chunk);
         if !chunk.is_empty() {
             let gate_active = auto_stop_silence_ms > 0 && !use_vad;
             let push_session = !forwarded_any || wav_debug;
             let stats = pipeline.ingest(
-                &chunk,
+                chunk,
                 vad,
                 use_vad,
                 gate_active,
@@ -221,7 +225,7 @@ pub(super) fn capture(args: CaptureArgs<'_>) -> Result<CaptureFollowup> {
                 PartialMode::Skip
             };
             pipeline.publish(
-                &chunk,
+                chunk,
                 streaming,
                 partial_tx,
                 partial_mode,
@@ -287,8 +291,8 @@ pub(super) fn capture(args: CaptureArgs<'_>) -> Result<CaptureFollowup> {
         mic,
         resampler: &mut resampler,
         vad,
-        raw: &mut raw,
-        chunk: &mut chunk,
+        raw,
+        chunk,
         use_vad,
         emit,
         press_id,
@@ -296,7 +300,7 @@ pub(super) fn capture(args: CaptureArgs<'_>) -> Result<CaptureFollowup> {
         cancelled,
         streaming,
         partial_tx,
-        pipeline: &mut pipeline,
+        pipeline,
         held_for: hold_started.elapsed(),
         short_hold_ms,
         tail_grace_ms,

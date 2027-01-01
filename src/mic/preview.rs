@@ -9,7 +9,7 @@ use super::PREVIEW_AUDIO_CAP;
 /// Only small streaming blocks belong in the reuse pool. Larger buffers are
 /// preview snapshots (up to several seconds of audio); pooling them would keep
 /// hundreds of KB each alive long after the preview was discarded.
-const MAX_POOLED_SAMPLES: usize = 4_096;
+const MAX_POOLED_SAMPLES: usize = 1_024;
 
 /// Shared wake-up signal for the recognition worker. Both the request queue
 /// and the preview bus bump the epoch and notify the condvar, so the worker

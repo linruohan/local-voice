@@ -169,6 +169,9 @@ impl MicInput {
     }
 
     pub fn take_error(&self) -> Option<String> {
+        if !self.has_error() {
+            return None;
+        }
         self.shared
             .error
             .lock()

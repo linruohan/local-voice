@@ -26,6 +26,14 @@ impl StreamChunker {
         }
     }
 
+    /// Clear the pending audio between captures while keeping the buffer's
+    /// capacity for reuse.
+    pub(in crate::mic) fn reset(&mut self) {
+        self.pending.clear();
+        self.offset = 0;
+        self.startup_remaining = STARTUP_SAMPLES;
+    }
+
     pub(in crate::mic) fn realign(&mut self) {
         self.startup_remaining = STARTUP_SAMPLES;
     }

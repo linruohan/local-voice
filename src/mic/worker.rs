@@ -6,6 +6,7 @@ use std::time::Duration;
 use crate::capture::MicInput;
 use crate::gate;
 
+use super::chunk::ChunkPipeline;
 use super::engine::{spawn_engine, LoadedEngine, Preroll};
 use super::listen::{capture, CaptureArgs, CaptureFollowup};
 use super::recognize::RecogMsg;
@@ -37,6 +38,9 @@ pub(super) fn worker(args: WorkerArgs) {
     let mut loaded: Option<LoadedEngine> = None;
     let mut mic: Option<MicInput> = None;
     let mut preroll = Preroll::new();
+    let mut pipeline = ChunkPipeline::new();
+    let mut raw = Vec::new();
+    let mut chunk = Vec::new();
 
     loop {
         let warm = config.preroll_ms > 0 && loaded.is_some();
@@ -173,6 +177,9 @@ pub(super) fn worker(args: WorkerArgs) {
                         auto_stop_silence_ms: config.auto_stop_silence_ms,
                         short_hold_ms: config.short_hold_ms,
                         tail_grace_ms: config.tail_grace_ms,
+                        pipeline: &mut pipeline,
+                        raw: &mut raw,
+                        chunk: &mut chunk,
                     });
                     if press_id.load(Ordering::Relaxed) == started_id {
                         recording.store(false, Ordering::Relaxed);

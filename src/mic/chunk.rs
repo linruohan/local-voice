@@ -54,6 +54,18 @@ impl ChunkPipeline {
         }
     }
 
+    /// Reset per-capture state while keeping the allocated buffers for the
+    /// next press.
+    pub(in crate::mic) fn reset(&mut self) {
+        self.partial_buffer.clear();
+        self.session_audio.clear();
+        self.stream_chunks.reset();
+        self.preview_hp = HighPass::new(TARGET_RATE, Params::default().high_pass_hz);
+        self.preview_buf.clear();
+        self.speech_gate.reset();
+        self.speaking = false;
+    }
+
     /// Run VAD and energy tracking for one chunk and store it in the session
     /// buffer. `gate_active` uses the speech gate for auto-stop detection
     /// (only when VAD is off) so the chunk is scanned once.
