@@ -7,11 +7,10 @@ use anyhow::{bail, Result};
 use crate::abi::Vad;
 use crate::audio::{StreamResampler, TARGET_RATE};
 use crate::capture::MicInput;
-use crate::dsp::HighPass;
 
-use super::preview::{PreviewMsg, PreviewTx};
+use super::chunk::{ChunkPipeline, PartialMode};
+use super::preview::PreviewTx;
 use super::recognize::{RecogMsg, RecogTx};
-use super::stream::{send_filtered_stream_audio, StreamChunker};
 use super::{
     emit_event, Event, SharedEmit, CONTINUE_GAP_SAMPLES, LONG_TAIL_LIMIT, SHORT_HOLD,
     SHORT_TAIL_LIMIT, TAIL_DRAIN_MS, TAIL_QUIET_MS, TAIL_STEP,
@@ -41,8 +40,6 @@ pub(super) struct TailArgs<'a> {
     pub(super) mic: &'a MicInput,
     pub(super) resampler: &'a mut StreamResampler,
     pub(super) vad: &'a Vad,
-    pub(super) partial_buffer: &'a mut TrimBuffer,
-    pub(super) session_audio: &'a mut TrimBuffer,
     pub(super) raw: &'a mut Vec<f32>,
     pub(super) chunk: &'a mut Vec<f32>,
     pub(super) use_vad: bool,
@@ -52,14 +49,14 @@ pub(super) struct TailArgs<'a> {
     pub(super) cancelled: &'a AtomicBool,
     pub(super) streaming: bool,
     pub(super) partial_tx: &'a PreviewTx,
-    pub(super) stream_chunks: &'a mut StreamChunker,
-    pub(super) preview_hp: &'a mut HighPass,
-    pub(super) preview_buf: &'a mut Vec<f32>,
+    pub(super) pipeline: &'a mut ChunkPipeline,
     pub(super) held_for: Duration,
     pub(super) short_hold_ms: u32,
     pub(super) tail_grace_ms: u32,
     pub(super) force_drain: bool,
     pub(super) already_quiet_ms: u32,
+    pub(super) keep_session: bool,
+    pub(super) keep_partial: bool,
 }
 
 /// Keep reading the microphone briefly after release so the last syllable is
@@ -69,8 +66,6 @@ pub(super) fn collect_tail(args: TailArgs<'_>) {
         mic,
         resampler,
         vad,
-        partial_buffer,
-        session_audio,
         raw,
         chunk,
         use_vad,
@@ -80,14 +75,14 @@ pub(super) fn collect_tail(args: TailArgs<'_>) {
         cancelled,
         streaming,
         partial_tx,
-        stream_chunks,
-        preview_hp,
-        preview_buf,
+        pipeline,
         held_for,
         short_hold_ms,
         tail_grace_ms,
         force_drain,
         already_quiet_ms,
+        keep_session,
+        keep_partial,
     } = args;
     let short_hold = if short_hold_ms == 0 {
         SHORT_HOLD
@@ -108,6 +103,11 @@ pub(super) fn collect_tail(args: TailArgs<'_>) {
     let mut hard_deadline = Instant::now() + tail_limit;
     let mut quiet_ms = already_quiet_ms;
     let mut peak = 0.0f32;
+    let partial_mode = if keep_partial {
+        PartialMode::All
+    } else {
+        PartialMode::Skip
+    };
     while Instant::now() < hard_deadline && press_id.load(Ordering::Relaxed) == started_id {
         if cancelled.load(Ordering::Relaxed) {
             break;
@@ -137,20 +137,9 @@ pub(super) fn collect_tail(args: TailArgs<'_>) {
         if chunk.is_empty() {
             continue;
         }
-        let rms = chunk_rms(chunk);
-        peak = peak.max(rms);
-        let active = if use_vad {
-            vad.accept(chunk);
-            vad.detected() && rms > 0.008_f32.max(peak * 0.08)
-        } else {
-            rms > 0.008_f32.max(peak * 0.08)
-        };
-        partial_buffer.push(chunk);
-        session_audio.push(chunk);
-        if streaming {
-            send_filtered_stream_audio(partial_tx, stream_chunks, preview_hp, chunk, preview_buf);
-        }
-        if active {
+        let stats = pipeline.ingest(chunk, vad, use_vad, false, keep_session, &mut peak);
+        pipeline.publish(chunk, streaming, partial_tx, partial_mode, false, false);
+        if stats.active {
             quiet_ms = 0;
             if drain_only {
                 // Speech resumed after a quiet release; keep the normal tail.
@@ -168,7 +157,7 @@ pub(super) fn collect_tail(args: TailArgs<'_>) {
         } else {
             // Once the audio goes quiet the tail ends, so a normal release
             // adds a short pause instead of a fixed multi-hundred-ms wait.
-            quiet_ms += (chunk.len() as u32 * 1000) / TARGET_RATE;
+            quiet_ms += stats.chunk_ms;
             // A release that was already quiet still drains leftover frames
             // until the short deadline; otherwise stop once quiet is long enough.
             if !drain_only && quiet_ms >= TAIL_QUIET_MS {
@@ -182,19 +171,11 @@ pub(super) fn collect_tail(args: TailArgs<'_>) {
     }
     resampler.flush_into(chunk);
     if !chunk.is_empty() {
-        if use_vad {
-            vad.accept(chunk);
-        }
-        partial_buffer.push(chunk);
-        session_audio.push(chunk);
-        if streaming {
-            send_filtered_stream_audio(partial_tx, stream_chunks, preview_hp, chunk, preview_buf);
-        }
+        pipeline.ingest(chunk, vad, use_vad, false, keep_session, &mut peak);
+        pipeline.publish(chunk, streaming, partial_tx, partial_mode, false, false);
     }
     if streaming {
-        if let Some(rest) = stream_chunks.flush() {
-            partial_tx.send(PreviewMsg::Audio(rest));
-        }
+        pipeline.flush_stream(partial_tx);
     }
 }
 

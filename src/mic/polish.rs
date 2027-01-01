@@ -24,9 +24,7 @@ pub(in crate::mic) fn finish_text(
     raw: &str,
 ) -> String {
     let dictionary = read_dictionary(dictionary);
-    let mut without = options.clone();
-    without.speech_repair = false;
-    let base = rewrite::polish(raw, &dictionary, &without);
+    let base = rewrite::polish_base(raw, &dictionary, options);
     let (text, repaired) = if options.speech_repair {
         match crate::repair::retract(&base) {
             Some(repaired) if repaired != base => (repaired, true),

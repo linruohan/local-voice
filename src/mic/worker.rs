@@ -59,7 +59,7 @@ pub(super) fn worker(args: WorkerArgs) {
         }
 
         let command = if warm && mic.is_some() {
-            match commands.recv_timeout(Duration::from_millis(20)) {
+            match commands.recv_timeout(Duration::from_millis(40)) {
                 Ok(command) => command,
                 Err(RecvTimeoutError::Timeout) => continue,
                 Err(RecvTimeoutError::Disconnected) => break,

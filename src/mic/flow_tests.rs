@@ -115,7 +115,7 @@ fn start(long_dictation: bool) -> Option<(Harness, Vec<f32>)> {
     let LoadedParts { parts, .. } = load_engine(&config, false, true).expect("SenseVoice model");
     let dictionary = Arc::new(RwLock::new(Default::default()));
     let context_terms = Arc::new(RwLock::new(Vec::new()));
-    let polish = Arc::new(RwLock::new(Default::default()));
+    let polish = super::shared_polish(Default::default());
     let result_gen = Arc::new(AtomicU64::new(1));
     let (raw_seg_tx, seg_rx) = std::sync::mpsc::channel();
     let wake = Wake::new();

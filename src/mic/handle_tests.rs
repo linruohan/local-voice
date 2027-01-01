@@ -46,6 +46,7 @@ impl Flow {
                     recognizer: None,
                     extractor: None,
                     clean: true,
+                    scratch: Default::default(),
                 },
                 streaming: None,
                 dictionary: Arc::new(RwLock::new(Dictionary::default())),

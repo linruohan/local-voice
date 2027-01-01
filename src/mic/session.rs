@@ -1,6 +1,6 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -12,7 +12,8 @@ use crate::rewrite::PolishOptions;
 
 use super::worker::{worker, WorkerArgs};
 use super::{
-    Command, Event, SessionConfig, SharedContext, SharedDictionary, SharedEmit, SharedPolish,
+    shared_polish, Command, Event, SessionConfig, SharedContext, SharedDictionary, SharedEmit,
+    SharedPolish,
 };
 
 pub struct Session {
@@ -43,7 +44,7 @@ impl Session {
         let result_flag = Arc::clone(&result_gen);
         let dictionary = Arc::clone(&config.dictionary);
         let context_terms = Arc::clone(&config.context_terms);
-        let polish = Arc::new(RwLock::new(config.polish.clone()));
+        let polish = shared_polish(config.polish.clone());
         let polish_thread = Arc::clone(&polish);
         let shared: SharedEmit = Arc::new(Mutex::new(Box::new(emit)));
         let shared_thread = Arc::clone(&shared);
@@ -88,11 +89,7 @@ impl Session {
 
     /// Swap polish options without reloading the models.
     pub fn set_polish(&self, polish: PolishOptions) {
-        let mut guard = self
-            .polish
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *guard = polish;
+        self.polish.set(polish);
     }
 
     pub fn set_context_terms(&self, terms: Vec<String>) {

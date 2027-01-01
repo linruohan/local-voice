@@ -7,21 +7,18 @@ use anyhow::{bail, Result};
 use crate::abi::Vad;
 use crate::audio::{StreamResampler, TARGET_RATE};
 use crate::capture::MicInput;
-use crate::dsp::{HighPass, Params};
 use crate::gate::GateThresholds;
-use crate::pipeline::VAD_BUFFER_SECONDS;
 
+use super::chunk::{ChunkPipeline, PartialMode};
 use super::preview::{PreviewMsg, PreviewTx};
 use super::recognize::{RecogMsg, RecogTx};
-use super::stream::{send_filtered_stream_audio, RmsGate, StreamChunker};
 use super::tail::{
-    chunk_rms, collect_tail, forward_segments, maybe_write_session_wav, short_utterance, TailArgs,
-    TrimBuffer,
+    collect_tail, forward_segments, maybe_write_session_wav, short_utterance, TailArgs,
 };
 use super::{
     emit_event, wait_recog_done, Command, Event, SharedEmit, DISCARD_WAIT, FINISH_WAIT,
     IDLE_TIMEOUT, PARTIAL_GROW_SECONDS, PARTIAL_INTERVAL, PARTIAL_MIN_SECONDS,
-    PARTIAL_WINDOW_SECONDS, PREVIEW_DECODE_SECONDS,
+    PREVIEW_DECODE_SECONDS,
 };
 
 pub(super) struct CaptureArgs<'a> {
@@ -117,9 +114,7 @@ pub(super) fn capture(args: CaptureArgs<'_>) -> Result<CaptureFollowup> {
 
     let mut resampler = StreamResampler::new(mic.sample_rate, TARGET_RATE);
     vad.reset();
-    let mut stream_chunks = StreamChunker::new();
-    let mut preview_hp = HighPass::new(TARGET_RATE, Params::default().high_pass_hz);
-    let mut preview_buf = Vec::new();
+    let mut pipeline = ChunkPipeline::new();
     let started_gen = result_gen.load(Ordering::Relaxed);
     if seg_tx.send(RecogMsg::Begin { gen: started_gen }).is_err() {
         bail!("识别线程已退出");
@@ -128,13 +123,10 @@ pub(super) fn capture(args: CaptureArgs<'_>) -> Result<CaptureFollowup> {
         partial_tx.send(PreviewMsg::Reset);
     }
 
-    let mut partial_buffer = TrimBuffer::new(PARTIAL_WINDOW_SECONDS);
-    let mut session_audio = TrimBuffer::new(VAD_BUFFER_SECONDS);
     let mut raw = Vec::new();
     let mut chunk = Vec::new();
     let mut last_partial = Instant::now();
     let mut last_preview_len = 0usize;
-    let mut speaking = false;
     let mut last_segment_end: Option<usize> = None;
     // Whether any VAD segment of this capture reached the recognizer. The
     // whole-session fallback only runs when nothing was forwarded, so the
@@ -149,8 +141,9 @@ pub(super) fn capture(args: CaptureArgs<'_>) -> Result<CaptureFollowup> {
     let mut tail_quiet_ms: u32 = 0;
     let mut tail_peak = 0.0f32;
     let mut silence_peak = 0.0f32;
-    let mut speech_gate = RmsGate::default();
     let mut auto_stopped = false;
+    let wav_debug = cfg!(debug_assertions) && std::env::var_os("LOCAL_VOICE_CAPTURE_WAV").is_some();
+    let preview_buffer_needed = !streaming && live_preview;
 
     while recording.load(Ordering::Relaxed) && press_id.load(Ordering::Relaxed) == started_id {
         match poll_capture_commands(commands, recording, cancelled, started_id) {
@@ -183,78 +176,66 @@ pub(super) fn capture(args: CaptureArgs<'_>) -> Result<CaptureFollowup> {
 
         resampler.push_into(&raw, &mut chunk);
         if !chunk.is_empty() {
-            let was_speaking = speaking;
-            if use_vad {
-                vad.accept(&chunk);
-                speaking = vad.detected();
+            let gate_active = auto_stop_silence_ms > 0 && !use_vad;
+            let push_session = !forwarded_any || wav_debug;
+            let stats = pipeline.ingest(
+                &chunk,
+                vad,
+                use_vad,
+                gate_active,
+                push_session,
+                &mut tail_peak,
+            );
+            tail_quiet_ms = if stats.active {
+                0
             } else {
-                speaking = true;
-            }
-
-            session_audio.push(&chunk);
-
-            let tail_rms = chunk_rms(&chunk);
-            tail_peak = tail_peak.max(tail_rms);
-            let tail_active = if use_vad {
-                speaking && tail_rms > 0.008_f32.max(tail_peak * 0.08)
-            } else {
-                tail_rms > 0.008_f32.max(tail_peak * 0.08)
+                tail_quiet_ms.saturating_add(stats.chunk_ms)
             };
-            if tail_active {
-                tail_quiet_ms = 0;
-            } else {
-                let chunk_ms = (chunk.len() as u32 * 1000) / TARGET_RATE;
-                tail_quiet_ms = tail_quiet_ms.saturating_add(chunk_ms);
-            }
 
             if auto_stop_silence_ms > 0 {
-                let chunk_ms = (chunk.len() as u32 * 1000) / TARGET_RATE;
                 let voiced = if use_vad {
-                    speaking
+                    pipeline.speaking
                 } else {
-                    speech_gate.observe(&chunk);
-                    silence_peak = silence_peak.max(tail_rms);
-                    speech_gate.allows_preview() && tail_rms > 0.008_f32.max(silence_peak * 0.08)
+                    silence_peak = silence_peak.max(stats.rms);
+                    pipeline.speech_gate.allows_preview()
+                        && stats.rms > 0.008_f32.max(silence_peak * 0.08)
                 };
                 if voiced {
                     heard_speech = true;
                     quiet_ms = 0;
                 } else {
-                    quiet_ms = quiet_ms.saturating_add(chunk_ms);
+                    quiet_ms = quiet_ms.saturating_add(stats.chunk_ms);
                     if quiet_ms >= silence_stop_limit(auto_stop_silence_ms, heard_speech) {
                         auto_stopped = true;
                         emit_event(emit, Event::Status("静音后自动停止".to_string()));
                         break;
                     }
                 }
-            } else if speaking {
+            } else if pipeline.speaking {
                 heard_speech = true;
             }
 
-            if streaming {
-                send_filtered_stream_audio(
-                    partial_tx,
-                    &mut stream_chunks,
-                    &mut preview_hp,
-                    &chunk,
-                    &mut preview_buf,
-                );
+            let partial_mode = if preview_buffer_needed || !forwarded_any {
+                PartialMode::Speaking
+            } else {
+                PartialMode::Skip
+            };
+            pipeline.publish(
+                &chunk,
+                streaming,
+                partial_tx,
+                partial_mode,
+                true,
+                stats.speaking_started,
+            );
+            if pipeline.speaking && stats.speaking_started {
+                last_partial = Instant::now();
+                last_preview_len = 0;
             }
 
-            if speaking {
-                if !was_speaking {
-                    partial_buffer.clear();
-                    last_partial = Instant::now();
-                    last_preview_len = 0;
-                }
-                partial_buffer.push(&chunk);
-            }
-
-            if use_vad && !speech_repair && !short_utterance(&session_audio) {
+            if use_vad && !speech_repair && !short_utterance(&pipeline.session_audio) {
                 if streaming && !vad.is_empty() {
-                    if let Some(rest) = stream_chunks.flush() {
-                        partial_tx.send(PreviewMsg::Audio(rest));
-                    }
+                    pipeline.flush_stream(partial_tx);
                 }
                 let forwarded = forward_segments(
                     vad,
@@ -264,7 +245,7 @@ pub(super) fn capture(args: CaptureArgs<'_>) -> Result<CaptureFollowup> {
                     strictness.threshold,
                 )?;
                 if forwarded && streaming {
-                    stream_chunks.realign();
+                    pipeline.stream_chunks.realign();
                     partial_tx.send(PreviewMsg::Reset);
                 }
                 forwarded_any |= forwarded;
@@ -273,15 +254,15 @@ pub(super) fn capture(args: CaptureArgs<'_>) -> Result<CaptureFollowup> {
 
         if live_preview
             && !streaming
-            && speaking
+            && pipeline.speaking
             && last_partial.elapsed() >= PARTIAL_INTERVAL
-            && partial_buffer.len() >= (PARTIAL_MIN_SECONDS * TARGET_RATE as f32) as usize
-            && partial_buffer.len()
+            && pipeline.partial_buffer.len() >= (PARTIAL_MIN_SECONDS * TARGET_RATE as f32) as usize
+            && pipeline.partial_buffer.len()
                 >= last_preview_len + (PARTIAL_GROW_SECONDS * TARGET_RATE as f32) as usize
         {
             last_partial = Instant::now();
-            last_preview_len = partial_buffer.len();
-            let slice = partial_buffer.as_slice();
+            last_preview_len = pipeline.partial_buffer.len();
+            let slice = pipeline.partial_buffer.as_slice();
             let keep = (PREVIEW_DECODE_SECONDS * TARGET_RATE as f32) as usize;
             let start = slice.len().saturating_sub(keep);
             let mut snapshot = partial_tx.take_audio_buf(keep.min(slice.len()));
@@ -306,8 +287,6 @@ pub(super) fn capture(args: CaptureArgs<'_>) -> Result<CaptureFollowup> {
         mic,
         resampler: &mut resampler,
         vad,
-        partial_buffer: &mut partial_buffer,
-        session_audio: &mut session_audio,
         raw: &mut raw,
         chunk: &mut chunk,
         use_vad,
@@ -317,16 +296,16 @@ pub(super) fn capture(args: CaptureArgs<'_>) -> Result<CaptureFollowup> {
         cancelled,
         streaming,
         partial_tx,
-        stream_chunks: &mut stream_chunks,
-        preview_hp: &mut preview_hp,
-        preview_buf: &mut preview_buf,
+        pipeline: &mut pipeline,
         held_for: hold_started.elapsed(),
         short_hold_ms,
         tail_grace_ms,
         force_drain: auto_stopped,
         already_quiet_ms: tail_quiet_ms,
+        keep_session: !forwarded_any || wav_debug,
+        keep_partial: preview_buffer_needed || !forwarded_any,
     });
-    maybe_write_session_wav(session_audio.as_slice());
+    maybe_write_session_wav(pipeline.session_audio.as_slice());
 
     if cancelled.load(Ordering::Relaxed) && press_id.load(Ordering::Relaxed) == started_id {
         let (done_tx, done_rx) = mpsc::channel::<()>();
@@ -341,12 +320,10 @@ pub(super) fn capture(args: CaptureArgs<'_>) -> Result<CaptureFollowup> {
     // Short utterances (a single word) transcribe far better as one whole
     // clip, with their natural pauses, than as a VAD-trimmed fragment; the
     // whole-session fallback at Finish below handles those directly.
-    if use_vad && !speech_repair && !short_utterance(&session_audio) {
+    if use_vad && !speech_repair && !short_utterance(&pipeline.session_audio) {
         vad.flush();
         if streaming {
-            if let Some(rest) = stream_chunks.flush() {
-                partial_tx.send(PreviewMsg::Audio(rest));
-            }
+            pipeline.flush_stream(partial_tx);
         }
         let forwarded = forward_segments(
             vad,
@@ -356,25 +333,23 @@ pub(super) fn capture(args: CaptureArgs<'_>) -> Result<CaptureFollowup> {
             strictness.threshold,
         )?;
         if forwarded && streaming {
-            stream_chunks.realign();
+            pipeline.stream_chunks.realign();
             partial_tx.send(PreviewMsg::Reset);
         }
         forwarded_any |= forwarded;
     }
     if streaming {
-        if let Some(rest) = stream_chunks.flush() {
-            partial_tx.send(PreviewMsg::Audio(rest));
-        }
+        pipeline.flush_stream(partial_tx);
         partial_tx.send(PreviewMsg::Reset);
     }
 
     // When no segment was forwarded, fall back to recognizing the whole
     // session audio (up to the 30s window) in one pass.
     let fallback = if !forwarded_any {
-        let audio = if session_audio.len() >= (TARGET_RATE as usize * 2 / 5) {
-            session_audio.take_samples()
+        let audio = if pipeline.session_audio.len() >= (TARGET_RATE as usize * 2 / 5) {
+            pipeline.session_audio.take_samples()
         } else {
-            partial_buffer.take_samples()
+            pipeline.partial_buffer.take_samples()
         };
         if audio.len() >= (TARGET_RATE as usize / 4) {
             Some(audio)

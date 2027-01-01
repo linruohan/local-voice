@@ -156,6 +156,7 @@ impl Engine {
                 recognizer: self.recognizer,
                 extractor: self.extractor,
                 clean: self.clean,
+                scratch: Default::default(),
             },
             self.vad,
         )

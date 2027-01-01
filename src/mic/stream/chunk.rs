@@ -9,13 +9,19 @@ use crate::mic::{STARTUP_CHUNK, STARTUP_SAMPLES, STREAM_CHUNK};
 /// Re-chunk streaming audio so the first 1.6 s is fed in 30 ms blocks.
 pub(in crate::mic) struct StreamChunker {
     pub(in crate::mic) pending: Vec<f32>,
+    /// Logical start of the unread audio in `pending`; consumed samples are
+    /// compacted lazily instead of memmoved on every 40 ms block.
+    offset: usize,
     pub(in crate::mic) startup_remaining: usize,
 }
 
 impl StreamChunker {
+    const COMPACT_THRESHOLD: usize = 4_096;
+
     pub(in crate::mic) fn new() -> Self {
         Self {
             pending: Vec::new(),
+            offset: 0,
             startup_remaining: STARTUP_SAMPLES,
         }
     }
@@ -24,9 +30,17 @@ impl StreamChunker {
         self.startup_remaining = STARTUP_SAMPLES;
     }
 
+    fn live(&self) -> &[f32] {
+        &self.pending[self.offset..]
+    }
+
+    fn append(&mut self, samples: &[f32]) {
+        self.pending.extend_from_slice(samples);
+    }
+
     #[cfg(test)]
     pub(in crate::mic) fn push(&mut self, samples: &[f32]) -> Vec<Vec<f32>> {
-        self.pending.extend_from_slice(samples);
+        self.append(samples);
         let mut blocks = Vec::new();
         while let Some(block) = self.take_full() {
             blocks.push(block);
@@ -48,20 +62,30 @@ impl StreamChunker {
             0 => STREAM_CHUNK,
             remaining => remaining.min(STREAM_CHUNK),
         };
-        if self.pending.len() < size {
+        if self.live().len() < size {
             return Err(block);
         }
         self.startup_remaining = self.startup_remaining.saturating_sub(size);
         block.clear();
-        block.extend(self.pending.drain(..size));
+        block.extend_from_slice(&self.pending[self.offset..self.offset + size]);
+        self.offset += size;
+        if self.offset >= Self::COMPACT_THRESHOLD && self.offset * 2 >= self.pending.len() {
+            self.pending.drain(..self.offset);
+            self.offset = 0;
+        }
         Ok(block)
     }
 
     pub(in crate::mic) fn flush(&mut self) -> Option<Vec<f32>> {
-        if self.pending.is_empty() {
+        if self.live().is_empty() {
             None
-        } else {
+        } else if self.offset == 0 {
             Some(std::mem::take(&mut self.pending))
+        } else {
+            let rest = self.live().to_vec();
+            self.pending.clear();
+            self.offset = 0;
+            Some(rest)
         }
     }
 }
@@ -71,7 +95,7 @@ pub(in crate::mic) fn send_stream_audio(
     chunker: &mut StreamChunker,
     samples: &[f32],
 ) {
-    chunker.pending.extend_from_slice(samples);
+    chunker.append(samples);
     loop {
         let buf = tx.take_audio_buf(STREAM_CHUNK.max(STARTUP_CHUNK));
         match chunker.take_full_into(buf) {
@@ -116,12 +140,20 @@ impl RmsGate {
     }
 
     pub(in crate::mic) fn observe(&mut self, samples: &[f32]) {
+        self.observe_with_rms(samples);
+    }
+
+    /// Update the gate and return the whole chunk's RMS in one pass, so the
+    /// capture loop does not scan the same samples twice.
+    pub(in crate::mic) fn observe_with_rms(&mut self, samples: &[f32]) -> f32 {
         if samples.is_empty() {
-            return;
+            return 0.0;
         }
+        let mut total = 0.0f32;
         for chunk in samples.chunks(Self::CHUNK.max(1)) {
-            let energy = chunk.iter().map(|value| value * value).sum::<f32>() / chunk.len() as f32;
-            let loud = energy.sqrt() >= Self::THRESHOLD;
+            let sum = chunk.iter().map(|value| value * value).sum::<f32>();
+            total += sum;
+            let loud = (sum / chunk.len() as f32).sqrt() >= Self::THRESHOLD;
             if self.filled < 3 {
                 self.recent[self.filled] = loud;
                 self.filled += 1;
@@ -131,6 +163,7 @@ impl RmsGate {
                 self.recent[2] = loud;
             }
         }
+        (total / samples.len() as f32).sqrt()
     }
 
     pub(in crate::mic) fn allows_preview(&self) -> bool {

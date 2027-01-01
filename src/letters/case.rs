@@ -1,4 +1,4 @@
-use super::{spelled_run, trailing_open};
+use super::{has_ascii_letter, spelled_run, trailing_open};
 
 /// Whether a correction only joins letters the model spelled one by one.
 pub fn abbreviation_pair(original: &str, replacement: &str) -> bool {
@@ -44,6 +44,9 @@ pub fn join_spaced_uppercase_preview(text: &str) -> String {
 }
 
 fn join_spaced_uppercase_stage(text: &str, final_text: bool) -> String {
+    if !has_ascii_letter(text) || !text.bytes().any(|b| b == b' ' || b == b'\t') {
+        return text.to_string();
+    }
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
     let mut index = 0usize;

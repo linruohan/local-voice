@@ -3,7 +3,7 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::decode::{drain_streaming_preview, reopen_stream};
+use super::decode::{feed_streaming_preview, publish_streaming_preview, reopen_stream};
 use super::handle::handle_message;
 use super::preview::{PreviewMsg, PreviewRx, Wake};
 use super::stream::{open_stream, StreamDecode};
@@ -111,6 +111,7 @@ pub(in crate::mic) fn recognition_worker(
 ) {
     let wake = partial_rx.wake();
     let initial_polish = read_polish(&polish);
+    let mut polish_generation = polish.generation();
     let stream = match ctx.streaming.as_ref().map(|recognizer| {
         open_stream(
             recognizer,
@@ -140,7 +141,7 @@ pub(in crate::mic) fn recognition_worker(
         // A pending segment or finish always jumps ahead of preview
         // inference: once the capture ends, the finish must not wait behind
         // a preview whose result is about to be cleared anyway.
-        refresh_polish(&polish, &mut polish_now);
+        refresh_polish(&polish, &mut polish_now, &mut polish_generation);
         match seg_rx.try_recv() {
             Ok(message) => {
                 if !handle_message(message, &ctx, &polish_now, &mut state, &partial_rx) {
@@ -153,34 +154,38 @@ pub(in crate::mic) fn recognition_worker(
         }
 
         if state.stream.is_some() {
-            if !drain_streaming_preview(&ctx, &polish_now, &mut state, &partial_rx) {
-                // Channel closed.
-            }
-            match seg_rx.try_recv() {
-                Ok(message) => {
-                    if !handle_message(message, &ctx, &polish_now, &mut state, &partial_rx) {
-                        break;
+            if let Some(fed) = feed_streaming_preview(&ctx, &mut state, &partial_rx) {
+                // Check for a queued final segment/finish before spending a
+                // draft decode on audio whose preview is about to be cleared.
+                match seg_rx.try_recv() {
+                    Ok(message) => {
+                        if !handle_message(message, &ctx, &polish_now, &mut state, &partial_rx) {
+                            break;
+                        }
+                        continue;
                     }
+                    Err(TryRecvError::Disconnected) => break,
+                    Err(TryRecvError::Empty) => {}
+                }
+                // A Reset that arrives while this stream still holds audio belongs
+                // to the Segment/Finish handler. Consuming it here would reopen an
+                // empty stream and drop the sentence that is about to be finalized.
+                if !state.decode.stream_fed && partial_rx.take_reset() {
+                    reopen_stream(
+                        &mut state.stream,
+                        ctx.streaming.as_ref(),
+                        &ctx.dictionary,
+                        &ctx.context_terms,
+                        &polish_now.letter_words,
+                        polish_now.letter_hotwords,
+                    );
+                    state.decode.reset_utterance();
+                    clear_partial(&ctx.emit, &mut state.partial_shown);
                     continue;
                 }
-                Err(TryRecvError::Disconnected) => break,
-                Err(TryRecvError::Empty) => {}
-            }
-            // A Reset that arrives while this stream still holds audio belongs
-            // to the Segment/Finish handler. Consuming it here would reopen an
-            // empty stream and drop the sentence that is about to be finalized.
-            if !state.decode.stream_fed && partial_rx.take_reset() {
-                reopen_stream(
-                    &mut state.stream,
-                    ctx.streaming.as_ref(),
-                    &ctx.dictionary,
-                    &ctx.context_terms,
-                    &polish_now.letter_words,
-                    polish_now.letter_hotwords,
-                );
-                state.decode.reset_utterance();
-                clear_partial(&ctx.emit, &mut state.partial_shown);
-                continue;
+                if fed {
+                    publish_streaming_preview(&ctx, &polish_now, &mut state);
+                }
             }
         } else if ctx.live_preview {
             let dropped = partial_rx.take_dropped();

@@ -37,6 +37,24 @@ pub fn padded_for_asr(samples: &[f32], sample_rate: u32) -> Cow<'_, [f32]> {
     Cow::Owned(out)
 }
 
+/// Same as [`padded_for_asr`], but reuse `buf` when padding is needed.
+pub(in crate::pipeline) fn padded_for_asr_into<'a>(
+    samples: &'a [f32],
+    sample_rate: u32,
+    buf: &'a mut Vec<f32>,
+) -> Cow<'a, [f32]> {
+    let seconds = samples.len() as f32 / sample_rate.max(1) as f32;
+    if samples.is_empty() || seconds >= SHORT_CLIP_SECONDS {
+        return Cow::Borrowed(samples);
+    }
+    let lead = (PAD_LEAD_SECONDS * sample_rate as f32) as usize;
+    let trail = (PAD_TRAIL_SECONDS * sample_rate as f32) as usize;
+    buf.clear();
+    buf.resize(lead + samples.len() + trail, 0.0);
+    buf[lead..lead + samples.len()].copy_from_slice(samples);
+    Cow::Borrowed(buf.as_slice())
+}
+
 /// The raw audio under a speech clip (start in samples, length in samples),
 /// when it lies inside `raw`: the voiceprint gate reads this slice so it
 /// always scores the audio as it was recorded, not the cleaned copy.

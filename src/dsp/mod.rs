@@ -16,7 +16,7 @@ mod params;
 
 pub use energy::{analyze, measure, Analysis, Segment};
 pub use highpass::{HighPass, Limiter};
-pub use level::{process_file, process_high_passed, Report};
+pub use level::{process_file, process_file_with_scratch, process_high_passed, Report, Scratch};
 pub use params::{db_to_gain, Params, DEFAULT_RATE, MIN_DB};
 
 #[cfg(test)]

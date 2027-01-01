@@ -169,7 +169,7 @@ pub(in crate::mic) fn load_streaming(
 
 /// Audio kept from just before the key press so the first syllable is not
 /// lost to the device-open latency. While the engine is warm the worker polls
-/// the microphone every 20 ms; samples that fall out of the window are only
+/// the microphone every 40 ms; samples that fall out of the window are only
 /// compacted once a full second of dead audio has piled up (like
 /// `TrimBuffer`), and the drain scratch is reused between polls.
 pub(in crate::mic) struct Preroll {

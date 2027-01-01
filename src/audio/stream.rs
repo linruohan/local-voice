@@ -13,7 +13,6 @@ pub struct StreamResampler {
     /// Last consumed sample, used as the cubic `p0` at the live window edge.
     prev: f32,
     has_prev: bool,
-    filtered: Vec<f32>,
     /// Silence used to drain the interpolator; reused across captures.
     flush_pad: Vec<f32>,
     /// Anti-aliasing filter used when downsampling so high frequencies do not
@@ -42,7 +41,6 @@ impl StreamResampler {
             start: 0,
             prev: 0.0,
             has_prev: false,
-            filtered: Vec::new(),
             flush_pad: Vec::new(),
             low_pass,
         }
@@ -66,13 +64,9 @@ impl StreamResampler {
         }
 
         match &mut self.low_pass {
-            Some(filter) => filter.filter_into(samples, &mut self.filtered),
-            None => {
-                self.filtered.clear();
-                self.filtered.extend_from_slice(samples);
-            }
+            Some(filter) => filter.filter_append(samples, &mut self.buffer),
+            None => self.buffer.extend_from_slice(samples),
         }
-        self.buffer.extend_from_slice(&self.filtered);
         if self.step == 0 {
             return;
         }

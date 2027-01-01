@@ -1,13 +1,11 @@
-use super::{polish, Dictionary, PolishOptions};
+use super::{Dictionary, PolishOptions};
 
 /// True when speech repair actually changed the finished sentence.
 pub fn speech_repair_changed(raw: &str, dictionary: &Dictionary, options: &PolishOptions) -> bool {
     if !options.speech_repair || raw.trim().is_empty() {
         return false;
     }
-    let mut without = options.clone();
-    without.speech_repair = false;
-    let base = polish(raw, dictionary, &without);
+    let base = super::polish_base(raw, dictionary, options);
     crate::repair::retract(&base).is_some_and(|repaired| repaired != base)
 }
 
@@ -50,33 +48,33 @@ pub fn finish_sentence(text: &str, enabled: bool) -> String {
 
 /// Collapse the extra spaces streaming models leave around Chinese punctuation.
 pub fn tidy(text: &str) -> String {
-    let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
-    let mut index = 0usize;
-    while index < chars.len() {
-        let ch = chars[index];
+    let mut prev: Option<char> = None;
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
         if is_cjk_punct(ch) {
             out.push(ch);
-            index += 1;
-            while index < chars.len() && chars[index] == ' ' {
-                index += 1;
+            while matches!(chars.peek(), Some(' ')) {
+                chars.next();
             }
+            prev = Some(ch);
             continue;
         }
-        if ch == ' ' {
-            let prev = out.chars().last();
-            let next = chars.get(index + 1).copied();
-            if prev.map(is_cjk_or_punct).unwrap_or(false)
-                && next.map(is_cjk_or_punct).unwrap_or(false)
-            {
-                index += 1;
-                continue;
-            }
+        if ch == ' '
+            && prev.map(is_cjk_or_punct).unwrap_or(false)
+            && chars.peek().copied().map(is_cjk_or_punct).unwrap_or(false)
+        {
+            continue;
         }
         out.push(ch);
-        index += 1;
+        prev = Some(ch);
     }
-    out.trim().to_string()
+    let trimmed = out.trim();
+    if trimmed.len() == out.len() {
+        out
+    } else {
+        trimmed.to_string()
+    }
 }
 
 fn is_cjk_punct(ch: char) -> bool {

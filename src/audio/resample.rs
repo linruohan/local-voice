@@ -130,6 +130,12 @@ impl LowPass {
 
     pub(in crate::audio) fn filter_into(&mut self, samples: &[f32], out: &mut Vec<f32>) {
         out.clear();
+        self.filter_append(samples, out);
+    }
+
+    /// Append the filtered samples to `out` without clearing its existing
+    /// contents (used to filter straight into the resampler's live buffer).
+    pub(in crate::audio) fn filter_append(&mut self, samples: &[f32], out: &mut Vec<f32>) {
         out.reserve(samples.len());
         for &sample in samples {
             let first = self.stages[0].step(sample);

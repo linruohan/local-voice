@@ -12,26 +12,17 @@ use super::{
     emit_event, finish_text, polish_text, results_are_live, Event, SharedContext, SharedDictionary,
 };
 
-/// Feed the live X-ASR stream with draft audio and publish its text as a
-/// preview. The streaming model is a draft only: the final text is
-/// recognized again with SenseVoice from the same audio.
-pub(in crate::mic) fn drain_streaming_preview(
+/// Feed the live X-ASR stream with draft audio. Returns `None` when the
+/// preview channel closed, otherwise whether any audio reached the stream.
+/// Decoding/publishing is a separate step so a queued final segment or
+/// finish is handled before a draft decode that would delay it.
+pub(in crate::mic) fn feed_streaming_preview(
     ctx: &RecogContext,
-    polish: &PolishOptions,
     state: &mut RecogState,
     partial_rx: &PreviewRx,
-) -> bool {
-    let RecogState {
-        stream,
-        decode,
-        partial_shown,
-    } = state;
-    let dictionary = &ctx.dictionary;
-    let context_terms = &ctx.context_terms;
-    let recognizer = ctx.streaming.as_ref();
-    let live_preview = ctx.live_preview;
+) -> Option<bool> {
+    let RecogState { stream, decode, .. } = state;
     let emit = &ctx.emit;
-    let result_gen = &ctx.result_gen;
     let mut fed = false;
     let dropped = partial_rx.take_dropped();
     if dropped > 0 {
@@ -66,64 +57,83 @@ pub(in crate::mic) fn drain_streaming_preview(
                 partial_rx.recycle_audio(buffer);
             }
             Err(TryRecvError::Empty) => break,
-            Err(TryRecvError::Disconnected) => return false,
+            Err(TryRecvError::Disconnected) => return None,
         }
     }
-    if fed {
-        let Some(current) = stream.as_ref() else {
-            return true;
-        };
-        current.decode_ready();
-        if !decode.preview_text_due(live_preview) {
-            return true;
-        }
-        decode.last_preview_at = Some(std::time::Instant::now());
-        let raw = current.text().trim().to_string();
-        if decode.pause_precompute {
-            let changed = raw != decode.last_raw;
-            decode
-                .pause
-                .observe(&decode.pause_pending, changed, &raw, false, || {
-                    finish_text(dictionary, polish, &raw)
-                });
-            decode.pause_pending.clear();
-        }
-        let raw_unchanged = !preview_raw_changed(&raw, &decode.last_raw);
-        decode.last_raw = raw.clone();
-        if decode.long.should_split(&raw, current.is_endpoint()) {
-            decode.long.commit(&raw);
-            decode.pause.reset();
-            decode.last_raw.clear();
-            reopen_stream(
-                stream,
-                recognizer,
-                dictionary,
-                context_terms,
-                &polish.letter_words,
-                polish.letter_hotwords,
-            );
-        }
-        if raw_unchanged && decode.last_raw == raw {
-            return true;
-        }
-        let preview_raw = decode.long.finish_raw(&decode.last_raw);
-        let text = polish_text(dictionary, polish, preview_raw.trim(), false);
-        if text != decode.last_text {
-            decode.last_text = text.clone();
-            if !live_preview {
-                // Live drafts are off; the audio still feeds the stream only
-                // so the preview bookkeeping stays ready if they turn on.
-            } else if !decode.rms.allows_preview() {
-                // Quiet audio still feeds the stream; the draft waits for speech.
-            } else if text.is_empty() {
-                clear_partial(emit, partial_shown);
-            } else if results_are_live(decode.gen, result_gen) {
-                *partial_shown = true;
-                emit_event(emit, Event::Partial(text));
-            }
+    Some(fed)
+}
+
+/// Decode the fed draft audio and publish its text as a preview. The
+/// streaming model is a draft only: the final text is recognized again with
+/// SenseVoice from the same audio.
+pub(in crate::mic) fn publish_streaming_preview(
+    ctx: &RecogContext,
+    polish: &PolishOptions,
+    state: &mut RecogState,
+) {
+    let RecogState {
+        stream,
+        decode,
+        partial_shown,
+    } = state;
+    let dictionary = &ctx.dictionary;
+    let context_terms = &ctx.context_terms;
+    let recognizer = ctx.streaming.as_ref();
+    let live_preview = ctx.live_preview;
+    let emit = &ctx.emit;
+    let result_gen = &ctx.result_gen;
+    let Some(current) = stream.as_ref() else {
+        return;
+    };
+    current.decode_ready();
+    if !decode.preview_text_due(live_preview) {
+        return;
+    }
+    decode.last_preview_at = Some(std::time::Instant::now());
+    let raw = current.text().trim().to_string();
+    if decode.pause_precompute {
+        let changed = raw != decode.last_raw;
+        decode
+            .pause
+            .observe(&decode.pause_pending, changed, &raw, false, || {
+                finish_text(dictionary, polish, &raw)
+            });
+        decode.pause_pending.clear();
+    }
+    let raw_unchanged = !preview_raw_changed(&raw, &decode.last_raw);
+    decode.last_raw = raw.clone();
+    if decode.long.should_split(&raw, current.is_endpoint()) {
+        decode.long.commit(&raw);
+        decode.pause.reset();
+        decode.last_raw.clear();
+        reopen_stream(
+            stream,
+            recognizer,
+            dictionary,
+            context_terms,
+            &polish.letter_words,
+            polish.letter_hotwords,
+        );
+    }
+    if raw_unchanged && decode.last_raw == raw {
+        return;
+    }
+    let preview_raw = decode.long.finish_raw(&decode.last_raw);
+    let text = polish_text(dictionary, polish, preview_raw.trim(), false);
+    if text != decode.last_text {
+        decode.last_text = text.clone();
+        if !live_preview {
+            // Live drafts are off; the audio still feeds the stream only
+            // so the preview bookkeeping stays ready if they turn on.
+        } else if !decode.rms.allows_preview() {
+            // Quiet audio still feeds the stream; the draft waits for speech.
+        } else if text.is_empty() {
+            clear_partial(emit, partial_shown);
+        } else if results_are_live(decode.gen, result_gen) {
+            *partial_shown = true;
+            emit_event(emit, Event::Partial(text));
         }
     }
-    true
 }
 
 pub(in crate::mic) fn reopen_stream(

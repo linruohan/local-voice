@@ -10,6 +10,7 @@ use crate::dictionary::Dictionary;
 use crate::gate::Voiceprint;
 use crate::rewrite::PolishOptions;
 
+mod chunk;
 mod decode;
 mod engine;
 mod handle;
@@ -78,21 +79,63 @@ pub(super) fn read_dictionary(
 }
 
 pub(super) type SharedContext = Arc<RwLock<Vec<String>>>;
-pub(super) type SharedPolish = Arc<RwLock<PolishOptions>>;
 
-pub(super) fn read_polish(polish: &SharedPolish) -> PolishOptions {
-    polish
-        .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone()
+/// Polish options shared with the recognition thread. A generation counter
+/// lets the hot loop skip the full (vector-comparing) options check unless
+/// the settings were actually replaced.
+pub(super) struct PolishState {
+    options: RwLock<PolishOptions>,
+    generation: AtomicU64,
 }
 
-pub(super) fn refresh_polish(polish: &SharedPolish, current: &mut PolishOptions) {
-    let guard = polish
-        .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if *guard != *current {
-        *current = guard.clone();
+impl PolishState {
+    pub(super) fn new(options: PolishOptions) -> Self {
+        Self {
+            options: RwLock::new(options),
+            generation: AtomicU64::new(0),
+        }
+    }
+
+    pub(super) fn set(&self, options: PolishOptions) {
+        let mut guard = self
+            .options
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = options;
+        self.generation.fetch_add(1, Ordering::Release);
+    }
+
+    pub(super) fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    pub(super) fn snapshot(&self) -> PolishOptions {
+        self.options
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+}
+
+pub(super) type SharedPolish = Arc<PolishState>;
+
+pub(super) fn shared_polish(options: PolishOptions) -> SharedPolish {
+    Arc::new(PolishState::new(options))
+}
+
+pub(super) fn read_polish(polish: &SharedPolish) -> PolishOptions {
+    polish.snapshot()
+}
+
+pub(super) fn refresh_polish(
+    polish: &SharedPolish,
+    current: &mut PolishOptions,
+    seen_generation: &mut u64,
+) {
+    let generation = polish.generation();
+    if generation != *seen_generation {
+        *current = polish.snapshot();
+        *seen_generation = generation;
     }
 }
 

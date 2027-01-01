@@ -13,13 +13,19 @@ mod options;
 pub use options::PolishOptions;
 
 pub fn polish(text: &str, dictionary: &Dictionary, options: &PolishOptions) -> String {
-    polish_stage(text, dictionary, options, true)
+    polish_stage(text, dictionary, options, true, options.speech_repair)
+}
+
+/// Same pipeline as [`polish`], without the speech-repair pass (used to get
+/// the base text before repairing, so callers do not clone the options).
+pub fn polish_base(text: &str, dictionary: &Dictionary, options: &PolishOptions) -> String {
+    polish_stage(text, dictionary, options, true, false)
 }
 
 /// Same pipeline as [`polish`], but a trailing spelled-letter run stays open
 /// so a live draft can still grow (`M A` → `M A S`).
 pub fn polish_preview(text: &str, dictionary: &Dictionary, options: &PolishOptions) -> String {
-    polish_stage(text, dictionary, options, false)
+    polish_stage(text, dictionary, options, false, false)
 }
 
 thread_local! {
@@ -68,6 +74,7 @@ fn polish_stage(
     dictionary: &Dictionary,
     options: &PolishOptions,
     final_text: bool,
+    speech_repair: bool,
 ) -> String {
     if text.is_empty() {
         return String::new();
@@ -112,7 +119,7 @@ fn polish_stage(
     if final_text && options.remove_fillers {
         text = remove_isolated_fillers(&text);
     }
-    if final_text && options.speech_repair {
+    if final_text && speech_repair {
         if let Some(repaired) = repair::retract(&text) {
             text = repaired;
         }

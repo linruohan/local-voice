@@ -28,7 +28,7 @@ pub fn join_preview(text: &str, mode: &str, extra: &[String]) -> String {
 }
 
 fn join_stage(text: &str, mode: &str, extra: &[String], final_text: bool) -> String {
-    if text.is_empty() || mode == "off" {
+    if text.is_empty() || mode == "off" || !has_ascii_letter(text) {
         return text.to_string();
     }
     let table = cached_table(extra);
@@ -61,6 +61,10 @@ fn join_stage(text: &str, mode: &str, extra: &[String], final_text: bool) -> Str
         index += 1;
     }
     out
+}
+
+pub(super) fn has_ascii_letter(text: &str) -> bool {
+    text.bytes().any(|byte| byte.is_ascii_alphabetic())
 }
 
 pub(super) fn trailing_open(chars: &[char], end: usize) -> bool {

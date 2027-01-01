@@ -87,9 +87,19 @@ pub fn frame_peak_db(frame: &[f32]) -> f64 {
     }
 }
 
+/// Reusable scratch for [`analyze_with`] and [`measure_with`], so repeated
+/// clips do not allocate the frame, floor and peak buffers every time.
+#[derive(Default)]
+pub(in crate::dsp) struct EnergyScratch {
+    pub(in crate::dsp) levels: Vec<f64>,
+    pub(in crate::dsp) signal: Vec<f64>,
+    pub(in crate::dsp) recent: Vec<f64>,
+    pub(in crate::dsp) peaks: Vec<f64>,
+}
+
 /// The streaming detector the whole-clip analysis runs over the frame
 /// levels (Voxt's `vad.Detector`).
-struct Detector {
+struct Detector<'a> {
     frame: usize,
     onset_n: usize,
     hang_n: usize,
@@ -97,7 +107,7 @@ struct Detector {
     floor: f64,
     peak: f64,
     pos: usize,
-    recent: Vec<f64>,
+    recent: &'a mut Vec<f64>,
     recent_pos: usize,
     recent_n: usize,
     speaking: bool,
@@ -109,8 +119,11 @@ struct Detector {
     segments: Vec<Segment>,
 }
 
-impl Detector {
-    fn new(rate: u32) -> Self {
+impl<'a> Detector<'a> {
+    fn new(rate: u32, recent: &'a mut Vec<f64>) -> Self {
+        let window = frames(STATIONARY_MS);
+        recent.clear();
+        recent.resize(window, 0.0);
         Self {
             frame: frame_len(rate),
             onset_n: frames(ONSET_MS),
@@ -119,7 +132,7 @@ impl Detector {
             floor: INIT_FLOOR_DB,
             peak: MIN_DB,
             pos: 0,
-            recent: vec![0.0; frames(STATIONARY_MS)],
+            recent,
             recent_pos: 0,
             recent_n: 0,
             speaking: false,
@@ -218,13 +231,29 @@ impl Detector {
 /// `INIT_FLOOR_DB`, so speech at the very start is found too. A segment
 /// still open at the end ends with the clip.
 pub fn analyze(samples: &[f32], rate: u32) -> Analysis {
+    let mut scratch = EnergyScratch::default();
+    analyze_with(samples, rate, &mut scratch)
+}
+
+pub(in crate::dsp) fn analyze_with(
+    samples: &[f32],
+    rate: u32,
+    scratch: &mut EnergyScratch,
+) -> Analysis {
     let rate = rate.max(1);
-    let mut detector = Detector::new(rate);
-    let frame = detector.frame;
-    let levels: Vec<f64> = samples.chunks_exact(frame).map(frame_level).collect();
+    let EnergyScratch {
+        levels,
+        signal,
+        recent,
+        peaks: _,
+    } = scratch;
+    let frame = frame_len(rate);
+    levels.clear();
+    levels.extend(samples.chunks_exact(frame).map(frame_level));
     let min_flat = frames(STATIONARY_OFFLINE_MS);
-    detector.floor = initial_floor(&levels, INIT_FLOOR_DB, min_flat);
-    for level in &levels {
+    let mut detector = Detector::new(rate, recent);
+    detector.floor = initial_floor(levels, INIT_FLOOR_DB, min_flat, signal);
+    for level in levels.iter() {
         detector.step(*level);
     }
     let mut segments = detector.segments;
@@ -248,12 +277,14 @@ pub fn analyze(samples: &[f32], rate: u32) -> Analysis {
 /// flat for at least `min_flat` frames, keep its noise level: a recording of
 /// stationary noise (an air conditioner, white noise) has no pauses for the
 /// floor to track.
-fn initial_floor(levels: &[f64], init: f64, min_flat: usize) -> f64 {
-    let mut signal: Vec<f64> = levels
-        .iter()
-        .copied()
-        .filter(|level| *level > DIGITAL_SILENCE_DB)
-        .collect();
+fn initial_floor(levels: &[f64], init: f64, min_flat: usize, signal: &mut Vec<f64>) -> f64 {
+    signal.clear();
+    signal.extend(
+        levels
+            .iter()
+            .copied()
+            .filter(|level| *level > DIGITAL_SILENCE_DB),
+    );
     if signal.is_empty() {
         return init;
     }
@@ -273,10 +304,20 @@ fn initial_floor(levels: &[f64], init: f64, min_flat: usize) -> f64 {
 /// percentile of their peaks; −120 for both when none counts. A lone click
 /// does not hold the gain down.
 pub fn measure(samples: &[f32], rate: u32, analysis: &Analysis) -> (f64, f64) {
+    let mut peaks = Vec::new();
+    measure_with(samples, rate, analysis, &mut peaks)
+}
+
+pub(in crate::dsp) fn measure_with(
+    samples: &[f32],
+    rate: u32,
+    analysis: &Analysis,
+    peaks: &mut Vec<f64>,
+) -> (f64, f64) {
     let frame = frame_len(rate);
     let n = samples.len();
     let mut sum = 0.0f64;
-    let mut peaks: Vec<f64> = Vec::new();
+    peaks.clear();
     for segment in &analysis.segments {
         let mut at = segment.start;
         let end = segment.end.min(n);
