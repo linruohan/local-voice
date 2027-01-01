@@ -226,19 +226,14 @@ fn bench_streaming_decode() {
         "greedy_search"
     };
     println!("   decoding: {mode}, threads: {threads}");
-    let recognizer = match OnlineRecognizer::with_hotwords(
-        &sherpa,
-        &model,
-        threads,
-        vocab.as_deref(),
-        1.5,
-    ) {
-        Ok(r) => r,
-        Err(error) => {
-            println!("skipping streaming decode: {error:#}");
-            return;
-        }
-    };
+    let recognizer =
+        match OnlineRecognizer::with_hotwords(&sherpa, &model, threads, vocab.as_deref(), 1.5) {
+            Ok(r) => r,
+            Err(error) => {
+                println!("skipping streaming decode: {error:#}");
+                return;
+            }
+        };
     let params = Params::default();
     let mut final_len = 0usize;
     let mut chunks = 0usize;
