@@ -49,6 +49,7 @@ pub struct MicInput {
     /// Samples the consumer already popped but then handed back, so a newer
     /// capture can read them before the ring.
     unread: Mutex<Vec<f32>>,
+    has_unread: std::sync::atomic::AtomicBool,
     pub sample_rate: u32,
     pub label: String,
 }
@@ -109,6 +110,7 @@ impl MicInput {
             _stream: stream,
             shared,
             unread: Mutex::new(Vec::new()),
+            has_unread: std::sync::atomic::AtomicBool::new(false),
             sample_rate,
             label,
         })
@@ -151,14 +153,21 @@ impl MicInput {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if slot.is_empty() {
             std::mem::swap(&mut *slot, samples);
+            self.has_unread
+                .store(true, std::sync::atomic::Ordering::Release);
             return;
         }
         let mut combined = std::mem::take(samples);
         combined.append(&mut slot);
         *slot = combined;
+        self.has_unread
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     fn take_unread_into(&self, out: &mut Vec<f32>) {
+        if !self.has_unread.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
         let mut slot = self
             .unread
             .lock()
@@ -166,6 +175,8 @@ impl MicInput {
         if !slot.is_empty() {
             out.append(&mut slot);
         }
+        self.has_unread
+            .store(false, std::sync::atomic::Ordering::Release);
     }
 
     pub fn take_error(&self) -> Option<String> {
