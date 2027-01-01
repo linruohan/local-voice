@@ -9,8 +9,8 @@ use anyhow::{bail, Context, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
 /// Cap the pending microphone queue so a stalled consumer cannot grow without
-/// bound. 32 seconds of 48 kHz audio is far more than one hold-to-talk turn.
-const MAX_QUEUE_SECONDS: f32 = 32.0;
+/// bound. 8 seconds of 48 kHz audio already spans many capture poll intervals.
+const MAX_QUEUE_SECONDS: f32 = 8.0;
 
 /// WASAPI enumeration and stream setup are not safe to run from several
 /// threads at once. UI tests construct many apps together, and a refresh can

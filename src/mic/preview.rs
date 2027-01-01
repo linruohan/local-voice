@@ -6,6 +6,11 @@ use std::time::Duration;
 
 use super::PREVIEW_AUDIO_CAP;
 
+/// Only small streaming blocks belong in the reuse pool. Larger buffers are
+/// preview snapshots (up to several seconds of audio); pooling them would keep
+/// hundreds of KB each alive long after the preview was discarded.
+const MAX_POOLED_SAMPLES: usize = 4_096;
+
 /// Shared wake-up signal for the recognition worker. Both the request queue
 /// and the preview bus bump the epoch and notify the condvar, so the worker
 /// sleeps until real work arrives instead of polling on a timer.
@@ -175,7 +180,7 @@ impl PreviewBus {
     }
 
     fn recycle(&self, mut buf: Vec<f32>) {
-        if buf.capacity() == 0 {
+        if buf.capacity() == 0 || buf.capacity() > MAX_POOLED_SAMPLES {
             return;
         }
         buf.clear();

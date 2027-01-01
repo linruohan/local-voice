@@ -6,9 +6,9 @@ pub(in crate::mic) const PARTIAL_INTERVAL: Duration = Duration::from_millis(1_80
 pub(in crate::mic) const PARTIAL_MIN_SECONDS: f32 = 0.8;
 pub(in crate::mic) const PARTIAL_GROW_SECONDS: f32 = 0.35;
 pub(in crate::mic) const IDLE_TIMEOUT: Duration = Duration::from_millis(50);
-pub(in crate::mic) const PARTIAL_WINDOW_SECONDS: f32 = 12.0;
-/// Draft decoding only needs the latest stretch of speech. The 12 s buffer
-/// stays for the short-utterance fallback; the preview itself stays cheap.
+pub(in crate::mic) const PARTIAL_WINDOW_SECONDS: f32 = 4.5;
+/// Draft decoding only needs the latest stretch of speech; the partial window
+/// keeps just this much plus a little slack for the preview snapshot.
 pub(in crate::mic) const PREVIEW_DECODE_SECONDS: f32 = 4.0;
 /// Streaming drafts refresh at most this often. Audio still feeds the decoder
 /// on every chunk so the final transcript stays complete.
